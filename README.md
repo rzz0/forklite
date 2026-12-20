@@ -1,5 +1,7 @@
 # forklite
 
+[![crates.io](https://img.shields.io/crates/v/forklite.svg)](https://crates.io/crates/forklite)
+[![docs.rs](https://docs.rs/forklite/badge.svg)](https://docs.rs/forklite)
 [![ci](https://github.com/rzz0/forklite/actions/workflows/ci.yml/badge.svg)](https://github.com/rzz0/forklite/actions/workflows/ci.yml)
 ![license](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)
 
@@ -39,17 +41,22 @@ Windows and Linux.
 
 ## Install
 
-forklite is not on crates.io yet. Add it as a git dependency:
+```sh
+cargo add forklite
+```
+
+or, in `Cargo.toml`:
 
 ```toml
 [dependencies]
-forklite = { git = "https://github.com/rzz0/forklite" }
+forklite = "0.1"
 ```
 
 It needs Rust 1.95 or later and a C compiler, because SQLite is built from
 source (the MSVC build tools on Windows, `gcc` or `clang` elsewhere).
 `rusqlite` is re-exported as `forklite::rusqlite`, so you do not need to
-depend on it yourself.
+depend on it yourself. Its types are part of forklite's API, so a release
+that moves to a new major version of `rusqlite` is a breaking one.
 
 ## Quickstart
 

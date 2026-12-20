@@ -199,8 +199,8 @@ pub fn generate(path: &Path, target_bytes: u64, tables: u64) -> rusqlite::Result
     loop {
         let tx = conn.transaction()?;
         for t in 0..tables {
-            let mut insert =
-                tx.prepare(&format!("INSERT INTO t{t}(id, k, v, payload) VALUES (?1, ?2, ?3, ?4)"))?;
+            let mut insert = tx
+                .prepare(&format!("INSERT INTO t{t}(id, k, v, payload) VALUES (?1, ?2, ?3, ?4)"))?;
             for id in rows + 1..=rows + per_round {
                 let k = rng.below(1_000_000) as i64;
                 let v = rng.below(1_000) as i64;

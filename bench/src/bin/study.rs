@@ -67,7 +67,13 @@ fn nanos(since: Instant) -> u64 {
 /// Runs `op` until `budget` is spent, at least `min` and at most `max`
 /// times, after `warm` unrecorded runs. `op` returns its own duration, so
 /// that it can leave setup out.
-fn sample(warm: usize, budget: Duration, min: usize, max: usize, mut op: impl FnMut() -> u64) -> Vec<u64> {
+fn sample(
+    warm: usize,
+    budget: Duration,
+    min: usize,
+    max: usize,
+    mut op: impl FnMut() -> u64,
+) -> Vec<u64> {
     for _ in 0..warm {
         op();
     }
@@ -199,7 +205,8 @@ fn build(spec: SchemaSpec) -> Vec<u8> {
     let mut sql = String::from("BEGIN;");
     let mut inserts = String::new();
     for t in 0..spec.tables {
-        let mut columns = vec!["id INTEGER PRIMARY KEY".to_owned(), "v INTEGER NOT NULL".to_owned()];
+        let mut columns =
+            vec!["id INTEGER PRIMARY KEY".to_owned(), "v INTEGER NOT NULL".to_owned()];
         let mut values = vec!["i".to_owned(), "i % 1000".to_owned()];
         for c in 2..spec.columns {
             if c % 2 == 0 {
@@ -256,7 +263,8 @@ fn statistics_specs() -> Vec<(String, SchemaSpec)> {
     let mut specs = Vec::new();
     for (tables, indexes) in [(30, 1), (30, 4), (300, 4)] {
         for analyze in [0, 2, 1] {
-            specs.push(("statistics".to_owned(), SchemaSpec { tables, indexes, analyze, ..CENTER }));
+            specs
+                .push(("statistics".to_owned(), SchemaSpec { tables, indexes, analyze, ..CENTER }));
         }
     }
     specs
@@ -268,7 +276,10 @@ fn sample_specs() -> Vec<(String, SchemaSpec)> {
     let mut specs = Vec::new();
     for rows in [20, 200, 2_000, 20_000] {
         for analyze in [0, 1] {
-            specs.push(("samples".to_owned(), SchemaSpec { tables: 30, indexes: 4, rows, analyze, ..CENTER }));
+            specs.push((
+                "samples".to_owned(),
+                SchemaSpec { tables: 30, indexes: 4, rows, analyze, ..CENTER },
+            ));
         }
     }
     specs
@@ -345,7 +356,8 @@ fn cmd_schema(rounds: usize, mode: &str) {
             let mut conn = Connection::open_in_memory().unwrap();
             conn.deserialize_read_exact(MAIN_DB, &image[..], image.len(), true).unwrap();
             let count = |table: &str| -> i64 {
-                conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0)).unwrap_or(0)
+                conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+                    .unwrap_or(0)
             };
             println!(
                 "INFO\tstatistics\ttables={}\tindexes={}\trows={}\tanalyze={}\tstat1_rows={}\tstat4_rows={}",
@@ -369,7 +381,8 @@ fn cmd_schema(rounds: usize, mode: &str) {
             spec.analyze,
             image.len()
         );
-        let dbs = ["new", "reload", "reuse"].map(|v| Db::import_bytes(&image, options(v, 16, 16)).unwrap());
+        let dbs = ["new", "reload", "reuse"]
+            .map(|v| Db::import_bytes(&image, options(v, 16, 16)).unwrap());
         configs.push(Config {
             label,
             // One hot table, so that the statement cache always hits and
@@ -438,7 +451,9 @@ fn cmd_schema(rounds: usize, mode: &str) {
                     sample(3, budget, 20, 3000, || {
                         fork.conn().execute_batch("PRAGMA writable_schema=RESET").unwrap();
                         let t = Instant::now();
-                        drop(black_box(fork.conn().prepare("SELECT 1 FROM sqlite_schema LIMIT 0").unwrap()));
+                        drop(black_box(
+                            fork.conn().prepare("SELECT 1 FROM sqlite_schema LIMIT 0").unwrap(),
+                        ));
                         nanos(t)
                     })
                 }
@@ -447,8 +462,12 @@ fn cmd_schema(rounds: usize, mode: &str) {
                     fork.conn().execute_batch("SELECT 1 FROM sqlite_schema LIMIT 0").unwrap();
                     sample(3, budget, 20, 3000, || {
                         let t = Instant::now();
-                        drop(black_box(fork.conn().prepare("SELECT v FROM t0 WHERE id = ?1").unwrap()));
-                        drop(black_box(fork.conn().prepare("UPDATE t0 SET v = ?1 WHERE id = ?2").unwrap()));
+                        drop(black_box(
+                            fork.conn().prepare("SELECT v FROM t0 WHERE id = ?1").unwrap(),
+                        ));
+                        drop(black_box(
+                            fork.conn().prepare("UPDATE t0 SET v = ?1 WHERE id = ?2").unwrap(),
+                        ));
                         nanos(t)
                     })
                 }
@@ -464,7 +483,11 @@ fn cmd_schema(rounds: usize, mode: &str) {
                 }
                 _ => unreachable!(),
             };
-            println!("ROW\texp={experiment}\tround={round}\t{}\tmetric={metric}\t{}", config.label, summary(&mut samples));
+            println!(
+                "ROW\texp={experiment}\tround={round}\t{}\tmetric={metric}\t{}",
+                config.label,
+                summary(&mut samples)
+            );
         }
     }
 }
@@ -475,7 +498,12 @@ fn cmd_schema(rounds: usize, mode: &str) {
 
 /// `expand_node` with the statement lookups, the reads and the writes timed
 /// apart. Same statements, same random draws.
-fn expand_split(conn: &Connection, shape: Shape, rng: &mut Rng, parts: &mut [u64; 3]) -> rusqlite::Result<i64> {
+fn expand_split(
+    conn: &Connection,
+    shape: Shape,
+    rng: &mut Rng,
+    parts: &mut [u64; 3],
+) -> rusqlite::Result<i64> {
     let table = rng.below(shape.tables);
     let mut score = 0i64;
     let t = Instant::now();
@@ -528,7 +556,8 @@ fn cmd_decompose(path: &str, rounds: usize, block: usize) {
                 let t = Instant::now();
                 let parent = frontier.pick(rng);
                 select += nanos(t);
-                let (_, child) = parent.apply(|tx| expand_split(tx, shape, rng, &mut parts)).unwrap();
+                let (_, child) =
+                    parent.apply(|tx| expand_split(tx, shape, rng, &mut parts)).unwrap();
                 let t = Instant::now();
                 drop(parent);
                 drop(frontier.keep(child, rng));
@@ -580,7 +609,8 @@ fn toggle_side_table(conn: &Connection, rng: &mut Rng) -> rusqlite::Result<()> {
 
 fn cmd_ddl(path: &str, rounds: usize, expansions: usize) {
     let (image, shape) = load(path);
-    const VARIANTS: [&str; 6] = ["new", "reuse", "reload", "lineage-reload", "hash", "unique-checked"];
+    const VARIANTS: [&str; 6] =
+        ["new", "reuse", "reload", "lineage-reload", "hash", "unique-checked"];
     // Schema-changing expansions per thousand.
     const RATES: [u64; 6] = [0, 1, 10, 50, 250, 1000];
     let mut order_rng = Rng::new(4242);
@@ -784,7 +814,14 @@ fn cmd_breakeven(path: &str, rounds: usize) {
 // work: transaction size against what the storage layer costs
 // ---------------------------------------------------------------------------
 
-fn work(conn: &Connection, shape: Shape, rng: &mut Rng, reads: u64, writes: u64, scan: u64) -> rusqlite::Result<i64> {
+fn work(
+    conn: &Connection,
+    shape: Shape,
+    rng: &mut Rng,
+    reads: u64,
+    writes: u64,
+    scan: u64,
+) -> rusqlite::Result<i64> {
     let table = rng.below(shape.tables);
     let mut score = 0i64;
     if reads > 0 {
@@ -795,7 +832,8 @@ fn work(conn: &Connection, shape: Shape, rng: &mut Rng, reads: u64, writes: u64,
         }
     }
     if writes > 0 {
-        let mut write = conn.prepare_cached(&format!("UPDATE t{table} SET v = ?1 WHERE id = ?2"))?;
+        let mut write =
+            conn.prepare_cached(&format!("UPDATE t{table} SET v = ?1 WHERE id = ?2"))?;
         for _ in 0..writes {
             let id = rng.below(shape.rows) as i64 + 1;
             let value = rng.below(1_000) as i64;
@@ -805,7 +843,8 @@ fn work(conn: &Connection, shape: Shape, rng: &mut Rng, reads: u64, writes: u64,
     }
     if scan > 0 {
         let low = rng.below(shape.rows - scan) as i64 + 1;
-        let mut range = conn.prepare_cached(&format!("SELECT sum(v) FROM t{table} WHERE id BETWEEN ?1 AND ?2"))?;
+        let mut range = conn
+            .prepare_cached(&format!("SELECT sum(v) FROM t{table} WHERE id BETWEEN ?1 AND ?2"))?;
         score += range.query_row([low, low + scan as i64 - 1], |r| r.get::<_, i64>(0))?;
     }
     Ok(score)
@@ -832,7 +871,8 @@ fn cmd_work(path: &str, rounds: usize) {
     let (image, shape) = load(path);
     // Each pass of the cross-system sweep is a process of its own; the
     // script gives every pass another order.
-    let order_seed: u64 = std::env::var("STUDY_ORDER_SEED").ok().and_then(|s| s.parse().ok()).unwrap_or(55);
+    let order_seed: u64 =
+        std::env::var("STUDY_ORDER_SEED").ok().and_then(|s| s.parse().ok()).unwrap_or(55);
     let mut order_rng = Rng::new(order_seed);
     for round in 0..rounds {
         let mut cells: Vec<(&str, (u64, u64, u64))> = ["reuse", "new", "nofork", "stock"]
@@ -873,7 +913,8 @@ fn cmd_work(path: &str, rounds: usize) {
                     tx.commit().unwrap();
                 } else {
                     let parent = frontier.pick(&mut rng);
-                    let (_, child) = parent.apply(|tx| work(tx, shape, &mut rng, reads, writes, scan)).unwrap();
+                    let (_, child) =
+                        parent.apply(|tx| work(tx, shape, &mut rng, reads, writes, scan)).unwrap();
                     frontier.keep(child, &mut rng);
                 }
                 nanos(t)
@@ -948,18 +989,24 @@ fn unit_test(conn: &Connection, shape: Shape, rng: &mut Rng, kind: &str) -> rusq
 /// * `copy`: a full copy of the image into a new connection per test.
 fn cmd_reset(path: &str, rounds: usize) {
     let (image, shape) = load(path);
-    const ARMS: [&str; 7] = ["fork-reuse", "fork-new", "fork-discard", "rollback", "rollback-vfs", "commit", "copy"];
+    const ARMS: [&str; 7] =
+        ["fork-reuse", "fork-new", "fork-discard", "rollback", "rollback-vfs", "commit", "copy"];
     const KINDS: [&str; 3] = ["select", "delete", "update"];
     let mut order_rng = Rng::new(4242);
     for round in 0..rounds {
-        let mut cells: Vec<(&str, &str)> = ARMS.iter().flat_map(|a| KINDS.iter().map(move |k| (*a, *k))).collect();
+        let mut cells: Vec<(&str, &str)> =
+            ARMS.iter().flat_map(|a| KINDS.iter().map(move |k| (*a, *k))).collect();
         shuffle(&mut cells, &mut order_rng);
         for (arm, kind) in cells {
             let mut rng = Rng::new(13);
             let budget = Duration::from_millis(400);
             let mut samples = match arm {
                 "fork-reuse" | "fork-new" => {
-                    let db = Db::import_bytes(&image, options(if arm == "fork-new" { "new" } else { "reuse" }, 16, 64)).unwrap();
+                    let db = Db::import_bytes(
+                        &image,
+                        options(if arm == "fork-new" { "new" } else { "reuse" }, 16, 64),
+                    )
+                    .unwrap();
                     let root = db.head();
                     sample(50, budget, 12, 20_000, || {
                         let t = Instant::now();
@@ -1035,7 +1082,8 @@ fn cmd_stmtcache(path: &str, rounds: usize, expansions: usize) {
     let (image, shape) = load(path);
     let mut order_rng = Rng::new(808);
     for round in 0..rounds {
-        let mut cells: Vec<(&str, usize)> = vec![("reuse", 0), ("reuse", 16), ("reuse", 64), ("reuse", 1024), ("new", 16)];
+        let mut cells: Vec<(&str, usize)> =
+            vec![("reuse", 0), ("reuse", 16), ("reuse", 64), ("reuse", 1024), ("new", 16)];
         shuffle(&mut cells, &mut order_rng);
         for (variant, capacity) in cells {
             let db = Db::import_bytes(&image, options(variant, 16, capacity)).unwrap();
@@ -1099,7 +1147,9 @@ fn main() {
     disable_memory_accounting();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let number = |at: usize| -> usize {
-        args.get(at).and_then(|a| a.parse().ok()).unwrap_or_else(|| panic!("argument {at} must be a number"))
+        args.get(at)
+            .and_then(|a| a.parse().ok())
+            .unwrap_or_else(|| panic!("argument {at} must be a number"))
     };
     match args.first().map(String::as_str) {
         Some("info") => cmd_info(),
@@ -1114,7 +1164,9 @@ fn main() {
         Some("work") => cmd_work(&args[1], number(2)),
         Some("stmtcache") => cmd_stmtcache(&args[1], number(2), number(3)),
         _ => {
-            eprintln!("usage: study info | schema <rounds> | schema-stat <rounds> | decompose <db> <rounds> <block> | ddl <db> <rounds> <n> | pool <db> <rounds> <n> | breakeven <db> <rounds> | work <db> <rounds> | reset <db> <rounds> | stmtcache <db> <rounds> <n>");
+            eprintln!(
+                "usage: study info | schema <rounds> | schema-stat <rounds> | decompose <db> <rounds> <block> | ddl <db> <rounds> <n> | pool <db> <rounds> <n> | breakeven <db> <rounds> | work <db> <rounds> | reset <db> <rounds> | stmtcache <db> <rounds> <n>"
+            );
             std::process::exit(2);
         }
     }

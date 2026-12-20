@@ -28,21 +28,25 @@
 //! # Ok::<(), forklite::Error>(())
 //! ```
 
+#![warn(missing_docs)]
+
 mod db;
 pub mod page_table;
 #[doc(hidden)]
 pub mod probe;
 mod vfs;
 
-pub use db::{
-    ConnectHook, Db, Error, Fork, ForkId, ForkStats, HeadMoved, Options, Snapshot, Stats,
-};
 #[cfg(feature = "experimental")]
 #[doc(hidden)]
 pub use db::{CacheReset, Experiment, SchemaIdentity};
+pub use db::{
+    ConnectHook, Db, Error, Fork, ForkId, ForkStats, HeadMoved, Options, Snapshot, Stats,
+};
 pub use rusqlite;
 
-/// Compiles and runs the Rust examples in the README as tests.
+/// Compiles and runs the Rust examples in the README as tests. The manifest
+/// names the file, which sits one directory up in the repository and beside
+/// the manifest in the published crate.
 #[cfg(doctest)]
-#[doc = include_str!("../../README.md")]
+#[doc = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/", env!("CARGO_PKG_README")))]
 struct ReadmeExamples;

@@ -44,8 +44,11 @@ pub struct TableFull;
 /// table or snapshot, so it is the memory that dropping this table frees.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TableStats {
+    /// Pages only this table holds.
     pub unique_pages: usize,
+    /// Tree nodes only this table holds.
     pub unique_nodes: usize,
+    /// Length of the file in pages, shared or not.
     pub total_pages: u64,
 }
 
@@ -189,8 +192,8 @@ impl<T: Level> Level for Inner<T> {
     }
 
     fn slot_mut(&mut self, idx: u64) -> &mut Slot {
-        let child = self.children[(idx >> T::BITS) as usize]
-            .get_or_insert_with(|| Arc::new(T::empty()));
+        let child =
+            self.children[(idx >> T::BITS) as usize].get_or_insert_with(|| Arc::new(T::empty()));
         Arc::make_mut(child).slot_mut(idx & ((1 << T::BITS) - 1))
     }
 

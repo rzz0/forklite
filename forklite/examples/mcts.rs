@@ -70,8 +70,15 @@ fn main() -> Result<(), Error> {
 
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
     let untried = start.read(pending)?;
-    let mut tree =
-        vec![Node { state: start, parent: None, job: 0, children: vec![], untried, visits: 0.0, total: 0.0 }];
+    let mut tree = vec![Node {
+        state: start,
+        parent: None,
+        job: 0,
+        children: vec![],
+        untried,
+        visits: 0.0,
+        total: 0.0,
+    }];
 
     let mut best: (f64, Vec<i64>) = (-1.0, Vec::new());
     for _ in 0..ITERATIONS {
@@ -97,8 +104,15 @@ fn main() -> Result<(), Error> {
                 run_job(tx, job)?;
                 pending(tx)
             })?;
-            let child =
-                Node { state, parent: Some(at), job, children: vec![], untried, visits: 0.0, total: 0.0 };
+            let child = Node {
+                state,
+                parent: Some(at),
+                job,
+                children: vec![],
+                untried,
+                visits: 0.0,
+                total: 0.0,
+            };
             tree.push(child);
             let child_at = tree.len() - 1;
             tree[at].children.push(child_at);
@@ -140,12 +154,16 @@ fn main() -> Result<(), Error> {
     }
 
     // Replay the best schedule from the start and make it the head.
-    let (_, winner) = tree[0].state.apply(|tx| best.1.iter().try_for_each(|job| run_job(tx, *job)))?;
+    let (_, winner) =
+        tree[0].state.apply(|tx| best.1.iter().try_for_each(|job| run_job(tx, *job)))?;
     db.promote(&winner);
 
     let stats = db.stats();
     println!("{} tree nodes, each holding its own version of the database", tree.len());
-    println!("live memory: {} pages of 4 KiB and {} tree nodes", stats.live_pages, stats.live_nodes);
+    println!(
+        "live memory: {} pages of 4 KiB and {} tree nodes",
+        stats.live_pages, stats.live_nodes
+    );
     println!("best order found: {:?}", best.1);
     let earned = db.head().read(reward)?;
     println!("value earned: {:.0}% of the total", earned * 100.0);

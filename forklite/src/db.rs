@@ -266,9 +266,13 @@ pub struct ForkId(u64);
 /// Process-wide memory numbers plus this database's promotion count.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Stats {
+    /// 4 KiB pages allocated in this process, across every database.
     pub live_pages: usize,
+    /// Page tree nodes allocated in this process, across every database.
     pub live_nodes: usize,
+    /// Forks open in this process, across every database.
     pub live_forks: usize,
+    /// Times the head of this database was moved.
     pub promotions: u64,
     /// Idle connections waiting in this database's pool.
     pub pooled_connections: usize,
@@ -277,13 +281,18 @@ pub struct Stats {
 /// Memory a fork owns exclusively, which dropping it would free.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ForkStats {
+    /// Pages no snapshot or other fork shares.
     pub unique_pages: usize,
+    /// Page tree nodes no snapshot or other fork shares.
     pub unique_nodes: usize,
+    /// Size of the fork's database, in 4 KiB pages, shared or not.
     pub total_pages: u64,
 }
 
+/// What can go wrong in this crate.
 #[derive(Debug)]
 pub enum Error {
+    /// SQLite or `rusqlite` reported an error.
     Sqlite(rusqlite::Error),
     /// The fork has a write transaction in progress.
     TransactionOpen,
@@ -291,6 +300,7 @@ pub enum Error {
     InvalidImage(&'static str),
     /// The database would exceed the maximum size of 512 GiB.
     TooLarge,
+    /// Reading or writing a database file failed.
     Io(std::io::Error),
 }
 
@@ -699,6 +709,7 @@ impl Db {
         Ok(())
     }
 
+    /// Memory in use by the process and the state of this database's pool.
     pub fn stats(&self) -> Stats {
         Stats {
             live_pages: page_table::live_pages(),
@@ -779,10 +790,7 @@ impl Snapshot {
 
     /// Runs `f` against a private copy and discards any change it makes.
     /// The connection may be a reused one, as in [`Snapshot::apply`].
-    pub fn read<T>(
-        &self,
-        f: impl FnOnce(&Connection) -> rusqlite::Result<T>,
-    ) -> Result<T, Error> {
+    pub fn read<T>(&self, f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> Result<T, Error> {
         let lease = self.shared.checkout(self)?;
         let closure = probe::span(Phase::Closure);
         let result = f(&lease.conn);
@@ -831,6 +839,7 @@ pub struct Fork {
 }
 
 impl Fork {
+    /// The fork's identifier, unique among the forks open in the process.
     pub fn id(&self) -> ForkId {
         self.id
     }
@@ -887,6 +896,9 @@ impl Fork {
     /// Drops the fork and everything only it changed.
     pub fn discard(self) {}
 
+    /// How much of the database this fork owns alone. Walks the part of the
+    /// page tree the fork does not share, so the cost grows with how much
+    /// the fork has changed.
     pub fn stats(&self) -> ForkStats {
         let stats = self.file.table.lock().stats();
         ForkStats {

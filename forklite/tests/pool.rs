@@ -31,7 +31,8 @@ fn one_connection_serves_many_snapshots() -> Result<(), Error> {
     // are equal. Only the forced cache reset tells them apart.
     let mut siblings = Vec::new();
     for n in 0..50i64 {
-        let (_, child) = base.apply(|tx| tx.execute("UPDATE t SET v = v + ?1 WHERE id = 1", [n]))?;
+        let (_, child) =
+            base.apply(|tx| tx.execute("UPDATE t SET v = v + ?1 WHERE id = 1", [n]))?;
         siblings.push(child);
     }
     for (n, child) in siblings.iter().enumerate() {
@@ -75,7 +76,8 @@ fn branches_with_different_schemas_do_not_share_a_parsed_schema() -> Result<(), 
     }
     // Children keep working on their own branch's schema.
     let (_, deeper) = left.apply(|tx| tx.execute("INSERT INTO left_only VALUES ('M')", []))?;
-    let n: i64 = deeper.read(|c| c.query_row("SELECT count(*) FROM left_only", [], |r| r.get(0)))?;
+    let n: i64 =
+        deeper.read(|c| c.query_row("SELECT count(*) FROM left_only", [], |r| r.get(0)))?;
     assert_eq!(n, 2);
     Ok(())
 }
@@ -101,7 +103,9 @@ fn connection_state_does_not_leak_between_uses() -> Result<(), Error> {
     assert_eq!(base.read(|c| Ok(c.last_insert_rowid()))?, 0);
 
     // Temporary tables live in the connection, so it is not reused.
-    base.read(|c| c.execute_batch("CREATE TEMP TABLE scratch(x); INSERT INTO scratch VALUES (1);"))?;
+    base.read(|c| {
+        c.execute_batch("CREATE TEMP TABLE scratch(x); INSERT INTO scratch VALUES (1);")
+    })?;
     assert_eq!(db.stats().pooled_connections, 0);
     assert!(base.read(|c| c.prepare("SELECT * FROM scratch").map(|_| ())).is_err());
     assert_eq!(db.stats().pooled_connections, 1);

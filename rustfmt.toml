@@ -1,0 +1,2 @@
+# The code was written to this shape; the default heuristics would rewrap most of it.
+use_small_heuristics = "Max"

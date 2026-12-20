@@ -25,6 +25,27 @@ jobs:
       - run: cargo clippy -p forklite --lib -- -D warnings
       - run: cargo test --workspace
 
+  fmt:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --all -- --check
+
+  package:
+    # The crate as crates.io receives it: unpacked outside the workspace, it
+    # builds, and the tests and README examples it ships with pass.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo package -p forklite --locked
+      - run: tar -xzf target/package/forklite-*.crate -C "$RUNNER_TEMP"
+      - run: cargo test --manifest-path "$(echo "$RUNNER_TEMP"/forklite-*/Cargo.toml)"
+      - run: RUSTDOCFLAGS="-D warnings" cargo doc -p forklite --no-deps
+
   msrv:
     # The library builds with the oldest toolchain the manifest declares.
     runs-on: ubuntu-latest

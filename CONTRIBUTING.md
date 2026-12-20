@@ -10,7 +10,13 @@ Requires Rust 1.95 or later and a C compiler (SQLite is built from source).
 ```sh
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --all -- --check
 ```
+
+CI also builds the crate as crates.io receives it and runs its tests from
+there. The matrix in `tests/schema_reuse.rs` needs the `experimental`
+feature, which only the repository turns on, so the published crate skips
+that file.
 
 Longer runs:
 

@@ -41,9 +41,7 @@ fn main() -> AnyResult<()> {
         "baseline" => cmd_baseline(Path::new(arg(1))),
         "floor" => cmd_floor(Path::new(arg(1))),
         "fork" => cmd_fork(Path::new(arg(1))),
-        "search" => {
-            cmd_search(arg(1), arg(2), Path::new(arg(3)), arg(4).parse()?, arg(5).parse()?)
-        }
+        "search" => cmd_search(arg(1), arg(2), Path::new(arg(3)), arg(4).parse()?, arg(5).parse()?),
         "extra" => cmd_extra(Path::new(arg(1))),
         "parallel" => cmd_parallel(Path::new(arg(1)), arg(2).parse()?, arg(3).parse()?),
         _ => {
@@ -552,7 +550,12 @@ fn dfs_savepoint(
 
 const DFS_DEPTH: u32 = 5;
 
-fn run_shape<E: Engine>(engine: &mut E, shape: &str, frontier: usize, expansions: u64) -> AnyResult<Run> {
+fn run_shape<E: Engine>(
+    engine: &mut E,
+    shape: &str,
+    frontier: usize,
+    expansions: u64,
+) -> AnyResult<Run> {
     match shape {
         "beam" => beam(engine, frontier, expansions),
         "mcts" => mcts(engine, frontier, expansions),
@@ -600,7 +603,11 @@ fn cmd_search(
         }
         other => return Err(format!("unknown engine {other}").into()),
     };
-    let pool = if engine == "forklite" { format!("  pool {}", options().pool_size) } else { String::new() };
+    let pool = if engine == "forklite" {
+        format!("  pool {}", options().pool_size)
+    } else {
+        String::new()
+    };
     println!(
         "search {engine:<9} {shape_name:<4} {:<18} frontier {frontier:>5}  {:>6} expansions  {:>9.0} nodes/s  peak {:>10}  (database {}){pool}  checksum {}",
         path.file_name().unwrap().to_string_lossy(),
@@ -652,7 +659,6 @@ fn cmd_parallel(path: &Path, threads: usize, per_thread: u64) -> AnyResult<()> {
     Ok(())
 }
 
-
 fn one_row_update(conn: &Connection, shape: Shape, rng: &mut Rng) -> rusqlite::Result<usize> {
     let table = rng.below(shape.tables);
     conn.prepare_cached(&format!("UPDATE t{table} SET v = ?1 WHERE id = ?2"))?
@@ -683,7 +689,9 @@ fn tree_dfs(
 fn scan_twice(conn: &Connection) -> AnyResult<(Duration, Duration)> {
     let run = || -> AnyResult<Duration> {
         let t0 = Instant::now();
-        conn.query_row("SELECT count(*), sum(length(payload)) FROM t0", [], |r| r.get::<_, i64>(0))?;
+        conn.query_row("SELECT count(*), sum(length(payload)) FROM t0", [], |r| {
+            r.get::<_, i64>(0)
+        })?;
         Ok(t0.elapsed())
     };
     Ok((run()?, run()?))

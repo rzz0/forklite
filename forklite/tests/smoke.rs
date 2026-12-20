@@ -243,9 +243,8 @@ fn json_and_fts5_work_through_the_vfs() -> Result<(), Error> {
     let hits: i64 =
         conn.query_row("SELECT COUNT(*) FROM docs WHERE docs MATCH 'fork'", [], |r| r.get(0))?;
     assert_eq!(hits, 1);
-    let field: i64 = conn.query_row("SELECT json_extract('{\"a\":{\"b\":7}}', '$.a.b')", [], |r| {
-        r.get(0)
-    })?;
+    let field: i64 =
+        conn.query_row("SELECT json_extract('{\"a\":{\"b\":7}}', '$.a.b')", [], |r| r.get(0))?;
     assert_eq!(field, 7);
     integrity_ok(conn)?;
     Ok(())
@@ -258,8 +257,7 @@ fn forks_run_on_other_threads() -> Result<(), Error> {
         .map(|n| {
             let base = base.clone();
             std::thread::spawn(move || -> Result<i64, Error> {
-                let (_, snap) =
-                    base.apply(|tx| tx.execute("UPDATE t SET v = ?1", [n]))?;
+                let (_, snap) = base.apply(|tx| tx.execute("UPDATE t SET v = ?1", [n]))?;
                 snap.read(sum_v)
             })
         })

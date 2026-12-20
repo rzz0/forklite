@@ -1,0 +1,27 @@
+# Changelog
+
+Versions follow [semantic versioning](https://semver.org). Before 1.0, a
+minor version may break the API. `rusqlite` types appear in the API, so
+moving to a new major version of `rusqlite` counts as a breaking change.
+
+## 0.1.0
+
+First release. A research prototype: everything lives in memory.
+
+- `Db`, `Snapshot` and `Fork`: copy-on-write versions of an in-memory SQLite
+  database. `Snapshot::fork` opens a writable branch without copying data,
+  `Snapshot::apply` runs a closure on a branch and returns the new snapshot,
+  `Snapshot::read` queries a snapshot, `Db::promote` and
+  `Db::compare_and_promote` move the head.
+- A pool of connections that are pointed at one snapshot after another. A
+  connection keeps its parsed schema only while the snapshots it serves
+  share a schema lineage.
+- `Options`: page cache size, lookaside, pool size, and `on_connect` to
+  register functions, collations or pragmas on every connection.
+- `Db::import_file`, `Db::import_bytes`, `Snapshot::export_file` and
+  `Snapshot::export_bytes` to move a database in and out as a plain SQLite
+  file image.
+- `Db::stats` and `Fork::stats` to see how many pages the process holds and
+  how many a fork owns alone.
+- SQLite 3.55.0, bundled through `rusqlite` 0.44, which is re-exported as
+  `forklite::rusqlite`.

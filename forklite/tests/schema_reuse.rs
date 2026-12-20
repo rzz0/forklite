@@ -277,7 +277,8 @@ fn s00_data_only_siblings(opts: &Options) -> Check {
 /// Scenario 1: Siblings with different schemas and the same schema cookie.
 fn s01_siblings_same_cookie(opts: &Options) -> Check {
     let (_db, mut lab) = Lab::new(opts);
-    let a = lab.apply(0, &["CREATE TABLE x(p INTEGER, q TEXT)", "INSERT INTO x VALUES (1, 'a')"])?;
+    let a =
+        lab.apply(0, &["CREATE TABLE x(p INTEGER, q TEXT)", "INSERT INTO x VALUES (1, 'a')"])?;
     let b = lab.apply(0, &["CREATE TABLE y(r REAL)", "INSERT INTO y VALUES (2.5)"])?;
     // The premise: SQLite's own schema cookie cannot tell the two apart.
     // (The unique-cookie variant exists to break exactly this.)
@@ -314,7 +315,11 @@ fn s03_drop_and_recreate(opts: &Options) -> Check {
     let b = lab.apply(0, &["UPDATE t SET a = a + 1 WHERE id < 10"])?;
     lab.apply(a, &["INSERT INTO t VALUES ('again', 2)"])?;
     lab.apply(b, &["INSERT INTO t(a, b) VALUES (99, 'more')"])?;
-    lab.churn(&["SELECT * FROM t ORDER BY 1 LIMIT 5", "SELECT a FROM t WHERE a = 3", "SELECT z FROM t"])
+    lab.churn(&[
+        "SELECT * FROM t ORDER BY 1 LIMIT 5",
+        "SELECT a FROM t WHERE a = 3",
+        "SELECT z FROM t",
+    ])
 }
 
 /// Scenario 4: ALTER TABLE in siblings: added, renamed and dropped columns, renamed
@@ -344,7 +349,10 @@ fn s05_divergent_indexes(opts: &Options) -> Check {
     let b = lab.apply(0, &["CREATE UNIQUE INDEX i ON t(id, a)"])?;
     let c = lab.apply(0, &["DROP INDEX t_a"])?;
     for node in [a, b, c, 0] {
-        lab.apply(node, &["INSERT INTO t(id, a, b) VALUES (1000, 3, 'row7')", "DELETE FROM t WHERE a = 5"])?;
+        lab.apply(
+            node,
+            &["INSERT INTO t(id, a, b) VALUES (1000, 3, 'row7')", "DELETE FROM t WHERE a = 5"],
+        )?;
     }
     lab.churn(&[
         "SELECT id FROM t WHERE b = 'row7'",
@@ -374,7 +382,11 @@ fn s06_views_and_triggers(opts: &Options) -> Check {
     for node in [a, b, 0, b, a] {
         lab.apply(node, &["INSERT INTO t(a, b) VALUES (4, 'trig')"])?;
     }
-    lab.churn(&["SELECT * FROM v ORDER BY 1", "SELECT * FROM log", "SELECT a FROM t ORDER BY id DESC LIMIT 2"])
+    lab.churn(&[
+        "SELECT * FROM v ORDER BY 1",
+        "SELECT * FROM log",
+        "SELECT a FROM t ORDER BY id DESC LIMIT 2",
+    ])
 }
 
 /// Scenarios 7 and 8: The same statement text, prepared and cached on a connection,
@@ -402,10 +414,16 @@ fn s07_prepared_statements(opts: &Options) -> Check {
 /// failed statement.
 fn s09_ddl_rollback(opts: &Options) -> Check {
     let (_db, mut lab) = Lab::new(opts);
-    lab.apply_failing(0, &["CREATE TABLE gone(a)", "INSERT INTO gone VALUES (1)", "DROP TABLE log"])?;
+    lab.apply_failing(
+        0,
+        &["CREATE TABLE gone(a)", "INSERT INTO gone VALUES (1)", "DROP TABLE log"],
+    )?;
     lab.query(0, "SELECT * FROM gone")?;
     lab.query(0, "SELECT count(*) FROM log")?;
-    let a = lab.apply(0, &["CREATE TABLE kept(a)", "CREATE TABLE kept(b)", "INSERT INTO kept VALUES (1)"])?;
+    let a = lab.apply(
+        0,
+        &["CREATE TABLE kept(a)", "CREATE TABLE kept(b)", "INSERT INTO kept VALUES (1)"],
+    )?;
     lab.apply_failing(a, &["ALTER TABLE kept ADD COLUMN z", "UPDATE kept SET z = 5"])?;
     let b = lab.apply(0, &["CREATE TABLE other(a)"])?;
     lab.apply_failing(b, &["DROP TABLE other"])?;
@@ -431,11 +449,17 @@ fn s10_savepoints(opts: &Options) -> Check {
             "INSERT INTO log(msg) VALUES ('no ddl kept')",
         ],
     )?;
-    let c = lab.apply(0, &["SAVEPOINT s", "DROP TABLE log", "RELEASE s", "CREATE TABLE a2(z, w)"])?;
+    let c =
+        lab.apply(0, &["SAVEPOINT s", "DROP TABLE log", "RELEASE s", "CREATE TABLE a2(z, w)"])?;
     for node in [a, b, c, 0] {
         lab.apply(node, &["INSERT INTO t(a, b) VALUES (1, 'sp')"])?;
     }
-    lab.churn(&["SELECT * FROM a1", "SELECT * FROM a2", "SELECT * FROM b1", "SELECT count(*) FROM log"])
+    lab.churn(&[
+        "SELECT * FROM a1",
+        "SELECT * FROM a2",
+        "SELECT * FROM b1",
+        "SELECT count(*) FROM log",
+    ])
 }
 
 /// Scenario 11: VACUUM and changes to the file's structure: page size, auto-vacuum
@@ -450,9 +474,17 @@ fn s11_vacuum(opts: &Options) -> Check {
     let auto2 = lab.apply(auto, &["DELETE FROM t WHERE id > 20", "CREATE TABLE after_auto(a)"])?;
     let auto3 = lab.fork_exec(auto2, &["PRAGMA incremental_vacuum"])?;
     for node in [v, big, small, auto, auto2, auto3, a, 0] {
-        lab.apply(node, &["INSERT INTO t(a, b) VALUES (2, 'vac')", "UPDATE t SET b = b || '!' WHERE a = 3"])?;
+        lab.apply(
+            node,
+            &["INSERT INTO t(a, b) VALUES (2, 'vac')", "UPDATE t SET b = b || '!' WHERE a = 3"],
+        )?;
     }
-    lab.churn(&["SELECT count(*), sum(a) FROM t", "PRAGMA page_size", "PRAGMA auto_vacuum", "SELECT * FROM extra"])
+    lab.churn(&[
+        "SELECT count(*), sum(a) FROM t",
+        "PRAGMA page_size",
+        "PRAGMA auto_vacuum",
+        "SELECT * FROM extra",
+    ])
 }
 
 /// Scenario 12: Several levels of ancestry with schema changes at different depths.
@@ -465,7 +497,10 @@ fn s12_ancestry(opts: &Options) -> Check {
             let plain = lab.apply(tip, &["INSERT INTO log(msg) VALUES ('plain')"])?;
             let ddl = lab.apply(
                 tip,
-                &[&format!("CREATE TABLE d{depth}_{i}(a, b)"), &format!("INSERT INTO d{depth}_{i} VALUES ({depth}, {i})")],
+                &[
+                    &format!("CREATE TABLE d{depth}_{i}(a, b)"),
+                    &format!("INSERT INTO d{depth}_{i} VALUES ({depth}, {i})"),
+                ],
             )?;
             next.push(plain);
             if next.len() < 6 {
@@ -517,7 +552,10 @@ fn s14_concurrent_branches(opts: &Options) -> Check {
                         tip = if step % 3 == (thread % 3) as usize {
                             lab.apply(
                                 tip,
-                                &[&format!("CREATE TABLE c{step}(a, th{thread})"), &format!("INSERT INTO c{step} VALUES ({step}, {thread})")],
+                                &[
+                                    &format!("CREATE TABLE c{step}(a, th{thread})"),
+                                    &format!("INSERT INTO c{step} VALUES ({step}, {thread})"),
+                                ],
                             )?
                         } else {
                             lab.apply(tip, &["INSERT INTO t(a, b) VALUES (5, 'conc')"])?
@@ -558,7 +596,13 @@ fn s15_random_walk(opts: &Options) -> Check {
                     lab.apply(node, &[stmt, &format!("INSERT INTO w{n} VALUES (1, 2)")])?;
                 }
                 4..=6 => {
-                    lab.apply(node, &[&format!("INSERT INTO w{n} VALUES ('x')"), "UPDATE t SET a = a + 1 WHERE id = 3"])?;
+                    lab.apply(
+                        node,
+                        &[
+                            &format!("INSERT INTO w{n} VALUES ('x')"),
+                            "UPDATE t SET a = a + 1 WHERE id = 3",
+                        ],
+                    )?;
                 }
                 _ => {
                     lab.query(node, &format!("SELECT * FROM w{n}"))?;
@@ -730,7 +774,10 @@ fn default_mode_passes_every_scenario() {
         let opts = Options { pool_size, ..Options::default() };
         for (name, scenario) in SCENARIOS {
             if let Err(why) = run(*scenario, &opts) {
-                panic!("scenario {name} failed with pool {pool_size} ({:?}): {why}", opts.experiment);
+                panic!(
+                    "scenario {name} failed with pool {pool_size} ({:?}): {why}",
+                    opts.experiment
+                );
             }
         }
     }
@@ -756,7 +803,12 @@ fn variant_matrix() {
         ("G  pool, RESET_CACHE, schema reload", 1, FileControl, AlwaysReload),
         ("J  pool, RESET_CACHE, unique cookie", 1, FileControl, UniqueCookie),
         ("J' pool, forged counter, unique cookie", 1, Counter, UniqueCookie),
-        ("K  pool, RESET_CACHE, unique cookie + reload on mismatch", 1, FileControl, UniqueCookieChecked),
+        (
+            "K  pool, RESET_CACHE, unique cookie + reload on mismatch",
+            1,
+            FileControl,
+            UniqueCookieChecked,
+        ),
         ("H  pool, RESET_CACHE, schema content hash", 1, FileControl, ContentHash),
         ("L  pool, RESET_CACHE, schema id + reload on mismatch", 1, FileControl, LineageReload),
         ("L16 as L with a pool of 16", 16, FileControl, LineageReload),
@@ -884,8 +936,12 @@ fn minimal_counterexamples() {
     let (made, with_m) = base.apply(|tx| Ok(run_sql(tx, "CREATE TABLE m(a, b)"))).unwrap();
     show("4 unique cookie: CREATE TABLE m on the first branch", made);
     match base.apply(|tx| Ok(run_sql(tx, "CREATE TABLE m(a, b)"))) {
-        Ok((again, _)) => show("4 unique cookie: the same cached statement on a sibling of that branch", again),
-        Err(e) => println!("REPRO\t4 unique cookie: the same cached statement on a sibling: the transaction fails\t{e:?}"),
+        Ok((again, _)) => {
+            show("4 unique cookie: the same cached statement on a sibling of that branch", again)
+        }
+        Err(e) => println!(
+            "REPRO\t4 unique cookie: the same cached statement on a sibling: the transaction fails\t{e:?}"
+        ),
     }
     let fresh = Db::import_bytes(&with_m.export_bytes(), Options::default()).unwrap().head();
     show(

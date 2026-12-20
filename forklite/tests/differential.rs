@@ -5,8 +5,8 @@
 //! both. A snapshot must always hold exactly what its twin holds, no matter
 //! what happened to any other fork since.
 
-use forklite::rusqlite::types::Value;
 use forklite::rusqlite::backup::Backup;
+use forklite::rusqlite::types::Value;
 use forklite::rusqlite::{self, Connection};
 use forklite::{Db, Options, Snapshot};
 
@@ -118,10 +118,8 @@ fn rows(conn: &Connection, sql: &str) -> rusqlite::Result<Vec<Vec<Value>>> {
 type Dump = Vec<(String, Vec<Vec<Value>>)>;
 
 fn dump(conn: &Connection) -> rusqlite::Result<Dump> {
-    let schema = rows(
-        conn,
-        "SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY type, name",
-    )?;
+    let schema =
+        rows(conn, "SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY type, name")?;
     let mut out = Vec::new();
     for object in &schema {
         if let (Value::Text(kind), Value::Text(name)) = (&object[0], &object[1])
@@ -215,7 +213,8 @@ impl Harness {
         twin.execute_batch("BEGIN").unwrap();
         let expected = run(&twin, &work);
         twin.execute_batch("COMMIT").unwrap();
-        let (outcome, snapshot) = self.nodes[parent].snapshot.apply(|tx| Ok(run(tx, &work))).unwrap();
+        let (outcome, snapshot) =
+            self.nodes[parent].snapshot.apply(|tx| Ok(run(tx, &work))).unwrap();
         self.same_outcome("apply", &outcome, &expected, &work);
         self.nodes.push(Node { snapshot, twin });
         self.verify(self.nodes.len() - 1);
@@ -350,7 +349,13 @@ fn explore(seed: u64, opts: Options, rows: u64, steps: u64, max_nodes: usize) {
 #[test]
 fn forks_match_deep_copies_with_a_connection_pool() {
     for seed in 1..=6 {
-        explore(seed, Options { cache_pages: 256, lookaside: true, pool_size: 4, ..Options::default() }, 150, 160, 24);
+        explore(
+            seed,
+            Options { cache_pages: 256, lookaside: true, pool_size: 4, ..Options::default() },
+            150,
+            160,
+            24,
+        );
     }
 }
 
@@ -359,14 +364,26 @@ fn forks_match_deep_copies_with_a_pool_of_one() {
     // Every `apply` and `read` reuses the same connection, so each one has
     // to drop the pages cached by the one before.
     for seed in 11..=14 {
-        explore(seed, Options { cache_pages: 256, lookaside: true, pool_size: 1, ..Options::default() }, 150, 160, 24);
+        explore(
+            seed,
+            Options { cache_pages: 256, lookaside: true, pool_size: 1, ..Options::default() },
+            150,
+            160,
+            24,
+        );
     }
 }
 
 #[test]
 fn forks_match_deep_copies_without_a_pool() {
     for seed in 21..=24 {
-        explore(seed, Options { cache_pages: 256, lookaside: false, pool_size: 0, ..Options::default() }, 150, 160, 24);
+        explore(
+            seed,
+            Options { cache_pages: 256, lookaside: false, pool_size: 0, ..Options::default() },
+            150,
+            160,
+            24,
+        );
     }
 }
 
@@ -375,7 +392,13 @@ fn forks_match_deep_copies_when_the_cache_spills() {
     // Eight pages of cache: dirty pages reach the page table in the middle
     // of a transaction, so rollbacks have to restore them from the journal.
     for seed in 31..=34 {
-        explore(seed, Options { cache_pages: 8, lookaside: true, pool_size: 2, ..Options::default() }, 150, 160, 24);
+        explore(
+            seed,
+            Options { cache_pages: 8, lookaside: true, pool_size: 2, ..Options::default() },
+            150,
+            160,
+            24,
+        );
     }
 }
 
@@ -383,7 +406,13 @@ fn forks_match_deep_copies_when_the_cache_spills() {
 fn forks_match_deep_copies_on_a_multi_level_tree() {
     // Past 2 MiB the page table has more than one level.
     for seed in 41..=42 {
-        explore(seed, Options { cache_pages: 64, lookaside: true, pool_size: 4, ..Options::default() }, 6_000, 60, 12);
+        explore(
+            seed,
+            Options { cache_pages: 64, lookaside: true, pool_size: 4, ..Options::default() },
+            6_000,
+            60,
+            12,
+        );
     }
 }
 

@@ -25,7 +25,8 @@ fn dropping_everything_frees_every_page_and_node() -> Result<(), Error> {
         // A tree of snapshots: 20 children, each with 5 grandchildren.
         let mut frontier = Vec::new();
         for n in 0..20i64 {
-            let (_, child) = base.apply(|tx| tx.execute("UPDATE t SET v = v + 1 WHERE id = ?1", [n]))?;
+            let (_, child) =
+                base.apply(|tx| tx.execute("UPDATE t SET v = v + 1 WHERE id = ?1", [n]))?;
             for m in 0..5i64 {
                 let (_, grandchild) = child
                     .apply(|tx| tx.execute("UPDATE t SET v = v + 1 WHERE id = ?1", [1_000 + m]))?;
@@ -60,7 +61,9 @@ fn dropping_everything_frees_every_page_and_node() -> Result<(), Error> {
                 fork.conn().execute("UPDATE t SET v = v + 1 WHERE id = ?1", [cycle % 5_000])?;
                 fork.discard();
             } else {
-                base.apply(|tx| tx.execute("UPDATE t SET v = v + 1 WHERE id = ?1", [cycle % 5_000]))?;
+                base.apply(|tx| {
+                    tx.execute("UPDATE t SET v = v + 1 WHERE id = ?1", [cycle % 5_000])
+                })?;
             }
             if cycle == 1_000 {
                 // SAFETY: reads a counter; no preconditions.

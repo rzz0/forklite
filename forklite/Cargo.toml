@@ -1,10 +1,17 @@
 [package]
 name = "forklite"
-version = "0.0.0"
-description = "Embedded in-memory SQLite with O(1) copy-on-write fork and snapshot"
-keywords = ["sqlite", "fork", "snapshot", "copy-on-write", "branching"]
-readme = "../README.md"
+version = "0.1.0"
+description = "Forkable in-memory SQLite databases with copy-on-write snapshots for Rust"
+keywords = [
+    "sqlite",
+    "database",
+    "snapshot",
+    "copy-on-write",
+    "branching"
+]
 categories = ["database-implementations"]
+readme = "../README.md"
+
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -23,7 +30,12 @@ rusqlite = { workspace = true }
 parking_lot = { workspace = true }
 
 [dev-dependencies]
-# The tests compare the default with the experimental variants.
+# The tests compare the default with the experimental variants. Cargo leaves
+# this entry out of the published crate, where schema_reuse is then skipped.
 forklite = { path = ".", features = ["experimental"] }
 proptest = { workspace = true }
 rusqlite = { workspace = true, features = ["serialize", "backup"] }
+
+[[test]]
+name = "schema_reuse"
+required-features = ["experimental"]

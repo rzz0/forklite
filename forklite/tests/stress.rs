@@ -153,7 +153,8 @@ fn threads_fork_write_and_discard_without_interfering() -> Result<(), Error> {
             verify(node, true);
         }
         // The head is one of the promoted nodes and is still consistent.
-        let rows: i64 = db.head().read(|c| c.query_row("SELECT count(*) FROM t", [], |r| r.get(0)))?;
+        let rows: i64 =
+            db.head().read(|c| c.query_row("SELECT count(*) FROM t", [], |r| r.get(0)))?;
         assert!(rows >= ROWS);
         assert_eq!(db.stats().live_forks, 0);
         assert!(db.stats().pooled_connections <= threads / 2);
