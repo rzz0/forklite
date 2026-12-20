@@ -4,7 +4,10 @@ Versions follow [semantic versioning](https://semver.org). Before 1.0, a
 minor version may break the API. `rusqlite` types appear in the API, so
 moving to a new major version of `rusqlite` counts as a breaking change.
 
-## Unreleased
+## 0.1.1
+
+The library is the same as in 0.1.0. This version brings the new examples
+and the README that describes them to crates.io and docs.rs.
 
 - Examples `candidates` (candidate migrations tried on branches of one
   database) and `fixtures` (tests that commit, from one preloaded
