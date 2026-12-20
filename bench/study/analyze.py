@@ -3,12 +3,20 @@
 
     python bench/study/analyze.py [step ...]
 
-Reads   bench/results/study/*.txt
-Writes  bench/results/tables/*.md   (tables)
-        docs/figures/*.svg           (figures)
+Works on one results directory: bench/out by default, the place where the
+run scripts put a new run, or the one named by STUDY_OUT.
 
-With STUDY_PLATFORM=linux it reads bench/results/linux/study and writes
-bench/results/linux/tables and bench/results/linux/figures instead.
+Reads   <results>/study/*.txt
+Writes  <results>/tables/*.md    (tables)
+        <results>/figures/*.svg  (figures)
+
+The recorded runs are in bench/results (Windows) and bench/results/linux:
+
+    STUDY_OUT=bench/results python bench/study/analyze.py
+    STUDY_OUT=bench/results/linux python bench/study/analyze.py
+
+For bench/results the figures go to docs/figures, where the documentation
+uses them.
 
 Standard library only. A cell's value is the median over rounds of the
 per-round value; the interval is a 95% bootstrap interval of that median
@@ -24,12 +32,16 @@ import random
 import statistics
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-# Unset, the Windows run is read; STUDY_PLATFORM=linux selects the Linux run.
-PLATFORM = os.environ.get("STUDY_PLATFORM", "")
-RESULTS = os.path.join(HERE, "..", "results", PLATFORM)
+ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
+RECORDED = os.path.join(ROOT, "bench", "results")
+# A relative STUDY_OUT is relative to the repository root, as in the run scripts.
+RESULTS = os.path.normpath(os.path.join(ROOT, os.environ.get("STUDY_OUT") or os.path.join("bench", "out")))
 RAW = os.path.join(RESULTS, "study")
 OUT = os.path.join(RESULTS, "tables")
-FIGURES = os.path.join(RESULTS, "figures") if PLATFORM else os.path.join(HERE, "..", "..", "docs", "figures")
+if os.path.normcase(RESULTS) == os.path.normcase(RECORDED):
+    FIGURES = os.path.join(ROOT, "docs", "figures")
+else:
+    FIGURES = os.path.join(RESULTS, "figures")
 
 
 # --------------------------------------------------------------------------
@@ -859,7 +871,9 @@ def stmtcache():
 if __name__ == "__main__":
     import sys
 
-    # With arguments, only the named steps run (the Linux run has no peer sweep, so no `work`).
+    if not glob.glob(os.path.join(RAW, "*.txt")):
+        sys.exit(f"no raw rows in {RAW}; run bench/study/run_study.sh first, or set STUDY_OUT")
+    # With arguments, only the named steps run. A step with no rows is skipped.
     for step in (schema, schema_stat, schema_rows, decompose, ddl, pool, breakeven, work, reset, stmtcache):
         if not sys.argv[1:] or step.__name__ in sys.argv[1:]:
             step()

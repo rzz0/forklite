@@ -1,6 +1,6 @@
 """Merge several runs of run_matrix.sh into one report.
 
-    python bench/summarize.py bench/results/run1.txt bench/results/run2.txt ...
+    python bench/summarize.py bench/out/run1.txt bench/out/run2.txt ...
 
 The runs must have the same lines in the same order. Every number that
 differs between runs is replaced by `median [min .. max]`.

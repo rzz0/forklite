@@ -2,7 +2,9 @@
 # Runs the peer comparison once and writes the raw output to a file.
 # Needs Go; it builds both programs first. Run it from the repository root.
 #
-#   bench/run_peers.sh bench/results/peers_run1.txt
+#   bench/run_peers.sh bench/out/peers_run1.txt
+#
+# Every run needs a file of its own: an existing file is not overwritten.
 #
 # Engines, all on the same datasets, workload and random sequence:
 #   forklite            pooled connections (the default)
@@ -13,6 +15,10 @@
 # Lines that print the same checksum ran the same reads and writes.
 set -euo pipefail
 out=${1:?usage: run_peers.sh <output file>}
+if [ -e "$out" ]; then
+  echo "$out already exists; give every run a file of its own" >&2
+  exit 1
+fi
 case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) EXE=.exe ;; *) EXE= ;; esac
 export PATH="$HOME/.cargo/bin:/c/Program Files/Go/bin:$PATH"
 cargo build --release -p forklite-bench

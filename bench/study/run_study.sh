@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# Runs the cost study and stores raw rows under bench/results/study/
-# (bench/results/<name>/study/ when STUDY_PLATFORM=<name> is set).
+# Runs the cost study and stores raw rows under bench/out/study/, or under
+# $STUDY_OUT/study/ when STUDY_OUT is set. A file that already holds rows
+# is never added to: rows of two runs in one file would be analysed as one
+# run. bench/results/ holds the recorded runs; keep new ones out of it.
 #
 #   bash bench/study/run_study.sh [experiment ...]
 #
@@ -17,7 +19,7 @@ case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) EXE=.exe ;; *) EXE= ;; esac
 cd "$(dirname "$0")/../.."
 export PATH="$HOME/.cargo/bin:$PATH"
 
-out=bench/results/${STUDY_PLATFORM:+$STUDY_PLATFORM/}study
+out=${STUDY_OUT:-bench/out}/study
 mkdir -p "$out"
 
 cargo build --release -p forklite-bench --bin study
@@ -28,8 +30,18 @@ plain=target/release/study_plain$EXE
 probe=target/release/study_probe$EXE
 
 stamp() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+started=""
 run() { # name, binary, args...
   local name=$1 bin=$2; shift 2
+  case " $started " in
+    *" $name "*) ;;
+    *)
+      if [ -e "$out/$name.txt" ]; then
+        echo "$out/$name.txt already holds a run; set STUDY_OUT to an empty directory" >&2
+        exit 1
+      fi
+      started="$started $name" ;;
+  esac
   echo "# $(stamp) $bin $*" >> "$out/$name.txt"
   "$bin" "$@" >> "$out/$name.txt"
   echo "$(stamp) done $name: $*"

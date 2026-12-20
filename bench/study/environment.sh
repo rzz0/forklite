@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Records the machine and toolchain the experiments ran on.
-#   bash bench/study/environment.sh > bench/results/environment.txt
+#   bash bench/study/environment.sh > bench/out/environment.txt
 cd "$(dirname "$0")/../.."
 export PATH="$HOME/.cargo/bin:/c/Program Files/Go/bin:$PATH"
 echo "recorded: $(date -u +%Y-%m-%dT%H:%M:%SZ)"

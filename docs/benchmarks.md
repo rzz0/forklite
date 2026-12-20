@@ -693,34 +693,42 @@ run alternately:
 
 ## Reproducing
 
+New runs go to `bench/out/`, which git ignores. `bench/results/` holds the
+recorded runs this page quotes and is not written to: the scripts refuse to
+overwrite a file or to add rows to one that already has them. To keep
+several runs, set `STUDY_OUT` to another empty directory for each.
+
 ```sh
 cargo build --release -p forklite-bench
 for spec in "10 5" "100 20" "100 200" "1000 20"; do
   target/release/forklite-bench gen $spec
 done
 
-# The matrix of the first sections (one output file per run)
-bench/run_matrix.sh bench/results/run1.txt
-python bench/summarize.py bench/results/run*.txt > bench/results/summary.txt
+# The matrix of the first sections: three runs, then their medians
+for i in 1 2 3; do bench/run_matrix.sh bench/out/run$i.txt; done
+python bench/summarize.py bench/out/run*.txt > bench/out/summary.txt
 
 # The comparison with the Go implementation; needs Go, builds it first
-bench/run_peers.sh bench/results/peers_run1.txt
-python bench/summarize.py bench/results/peers_run*.txt > bench/results/peers_summary.txt
+for i in 1 2 3; do bench/run_peers.sh bench/out/peers_run$i.txt; done
+python bench/summarize.py bench/out/peers_run*.txt > bench/out/peers_summary.txt
 
 # The experiments from "Where the time of one step goes" on (about 40 minutes)
 bash bench/study/run_study.sh
 bash bench/study/run_peer_work.sh     # needs Go
-python bench/study/analyze.py         # tables and figures
+python bench/study/analyze.py         # tables and figures in bench/out/
 
-# The correctness matrix of docs/correctness.md (a few minutes)
-bash bench/study/run_correctness.sh   # overwrites bench/results/correctness/
+# The correctness matrix of docs/correctness.md (under a minute)
+bash bench/study/run_correctness.sh
 python bench/study/correctness_matrix.py
 ```
 
-The scripts are bash; on Windows they run under Git Bash. Each of them
-writes over the recorded files it names, so a rerun replaces the numbers
-quoted on this page. With `STUDY_PLATFORM=linux` set, `run_study.sh` and
-`analyze.py` use `bench/results/linux/` instead.
+The scripts are bash; on Windows they run under Git Bash. Run them from the
+repository root. The tables and figures of the recorded runs are rebuilt
+from their raw rows with
+`STUDY_OUT=bench/results python bench/study/analyze.py` (Windows) and
+`STUDY_OUT=bench/results/linux python bench/study/analyze.py` (Linux).
+
+The recorded files:
 
 | Path | Content |
 |---|---|
@@ -731,6 +739,11 @@ quoted on this page. With `STUDY_PLATFORM=linux` set, `run_study.sh` and
 | `bench/results/environment.txt`, `build_info.txt` | machine, toolchain, compile options |
 | `bench/results/linux/` | the same raw files for the Linux run |
 | `docs/figures/` | generated figures |
+
+The Windows files `run1.txt` to `run3.txt` were recorded before the harness
+printed a checksum at the end of each search line; the Linux files and the
+peer files have it. `summarize.py` needs runs with the same lines, so the
+recorded Windows runs cannot be merged with new ones.
 
 How to read the numbers:
 

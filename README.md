@@ -8,8 +8,9 @@ branches of a database in microseconds, using copy-on-write snapshots, a
 custom SQLite VFS and a connection pool that follows schema changes.
 
 A fork is a full, independent copy of the database as far as SQL can tell,
-but it shares every unchanged page with its origin, so its cost does not
-depend on how big the database is.
+but creating one copies a pointer, not data. Writes made afterwards copy
+only the pages they touch, so creating a fork of a 1 GB database takes the
+same time as creating one of a 10 MB database.
 
 ## What it is for
 
@@ -27,7 +28,8 @@ With stock SQLite the choices are to copy the database for every branch,
 which is slow and takes memory in proportion to its size, or to use
 savepoints, which only work for one branch at a time. forklite keeps
 thousands of versions alive at once: **ten thousand versions of a 1 GB
-database, each a few rows away from its parent, fit in 1.55 GiB.**
+database, each a few rows away from its parent, fit in 1.55 GiB of
+allocated memory.**
 
 **Status: research prototype.** Everything lives in memory: no durability,
 no network, no server, no merging of branches. The API will change. The
@@ -144,12 +146,16 @@ transaction, keep the result as a new snapshot.
 
 | | forklite | Copying the database (`sqlite3_serialize`) |
 |---|---|---|
-| Read one row of any snapshot, 1 GB | 2.3 µs | 158 ms |
-| One step, 100 MB | 25 µs | 13 ms for the copy alone |
-| Tree search, 100 MB, 1,000 snapshots alive | 24,300 steps/s in 193 MiB | 49 steps/s; would need about 100 GiB |
+| Read one row of any snapshot, 1 GB | 2.3 µs, on a pooled connection | 158 ms: copy the database, then query it |
+| One step, 100 MB | 25 µs | 13 ms for the copy and one query |
+| Tree search, 100 MB | 24,300 steps/s with 1,000 snapshots alive, in 193 MiB | 49 steps/s with 40 alive, in 4.04 GiB; 1,000 alive would need about 100 GiB |
 | Tree search, 1 GB, 10,000 snapshots alive | 19,500 steps/s in 1.55 GiB | does not fit |
 | Same search on six threads, 100 MB | 109,000 steps/s | |
 | Memory per snapshot that changed 10 rows | 131 KiB | the whole database |
+
+The copy column could not keep as many snapshots alive as forklite, so its
+search rows were measured with fewer, as stated in each cell. Memory is what
+the Rust and SQLite allocators report, not the resident size of the process.
 
 AMD Ryzen 5 5600X, Windows 11, median of three runs; on Linux the forklite
 column is 3 to 26% faster. [docs/benchmarks.md](docs/benchmarks.md) has every

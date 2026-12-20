@@ -1,15 +1,24 @@
 #!/usr/bin/env python3
-"""Turns bench/results/correctness/variant_matrix.txt into a pass/fail table.
+"""Turns correctness/variant_matrix.txt into a pass/fail table.
 
     python bench/study/correctness_matrix.py
+
+Works on bench/out, where run_correctness.sh puts a new run, or on the
+directory named by STUDY_OUT (bench/results for the recorded run).
 """
 import collections
 import os
+import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
+RESULTS = os.path.normpath(os.path.join(ROOT, os.environ.get("STUDY_OUT") or os.path.join("bench", "out")))
+SOURCE = os.path.join(RESULTS, "correctness", "variant_matrix.txt")
+if not os.path.exists(SOURCE):
+    sys.exit(f"{SOURCE} not found; run bench/study/run_correctness.sh first, or set STUDY_OUT")
 cells = collections.OrderedDict()
 scenarios = []
-with open(os.path.join(HERE, "..", "results", "correctness", "variant_matrix.txt"), encoding="utf-8") as handle:
+with open(SOURCE, encoding="utf-8") as handle:
     for line in handle:
         if not line.startswith("MATRIX\t"):
             continue
@@ -35,7 +44,7 @@ for variant, row in cells.items():
         outcome, why = row[scenario]
         if outcome != "pass":
             lines.append(f"- **{variant.strip()}**, {scenario}: `{why[:230]}`")
-os.makedirs(os.path.join(HERE, "..", "results", "tables"), exist_ok=True)
-with open(os.path.join(HERE, "..", "results", "tables", "correctness_matrix.md"), "w", encoding="utf-8", newline="\n") as handle:
+os.makedirs(os.path.join(RESULTS, "tables"), exist_ok=True)
+with open(os.path.join(RESULTS, "tables", "correctness_matrix.md"), "w", encoding="utf-8", newline="\n") as handle:
     handle.write("\n".join(lines) + "\n")
 print("\n".join(lines[6:28]))

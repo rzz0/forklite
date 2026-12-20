@@ -8,15 +8,24 @@
 # its own storage layer, and on SQLite's own in-memory database.
 #
 # Also records what a fair comparison has to match (SQLite version, compile
-# options, pragmas of both builds) in bench/results/build_info.txt.
+# options, pragmas of both builds) in build_info.txt.
+#
+# Output goes to bench/out/, or to $STUDY_OUT when it is set, and is never
+# added to the files of an earlier run.
 set -euo pipefail
 case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) EXE=.exe ;; *) EXE= ;; esac
 cd "$(dirname "$0")/../.."
 export PATH="$HOME/.cargo/bin:/c/Program Files/Go/bin:$PATH"
 db=${1:-data/100mb_20t.db}
 rounds=${2:-5}
-out=bench/results${STUDY_PLATFORM:+/$STUDY_PLATFORM}
+out=${STUDY_OUT:-bench/out}
 mkdir -p "$out/study"
+for name in work_plain work_peer work_probe; do
+  if [ -e "$out/study/$name.txt" ]; then
+    echo "$out/study/$name.txt already holds a run; set STUDY_OUT to an empty directory" >&2
+    exit 1
+  fi
+done
 
 cargo build --release -p forklite-bench --bin study
 cp target/release/study$EXE target/release/study_plain$EXE

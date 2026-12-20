@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
 # Runs the correctness matrix of docs/correctness.md and stores its output.
 #
-#   bash bench/study/run_correctness.sh [output directory]
+#   bash bench/study/run_correctness.sh
 #
-# Default output directory: bench/results/correctness. The files there are
-# overwritten; bench/study/correctness_matrix.py turns variant_matrix.txt
-# into the table.
+# Output goes to bench/out/correctness/, or to $STUDY_OUT/correctness/ when
+# STUDY_OUT is set; files there are replaced. correctness_matrix.py turns
+# variant_matrix.txt into the table.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 export PATH="$HOME/.cargo/bin:$PATH"
-out=${1:-bench/results/correctness}
+out=${STUDY_OUT:-bench/out}/correctness
 mkdir -p "$out"
 
 # The test harness prints "test <name> ... " in front of a test's first line.

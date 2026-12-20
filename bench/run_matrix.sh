@@ -5,11 +5,18 @@
 #   for mb_tables in "10 5" "100 20" "100 200" "1000 20"; do
 #     target/release/forklite-bench gen $mb_tables
 #   done
-#   bench/run_matrix.sh bench/results/run1.txt
+#   bench/run_matrix.sh bench/out/run1.txt
+#
+# Every run needs a file of its own: an existing file is not overwritten.
+# bench/results/ holds the recorded runs; keep new ones out of it.
 #
 # The copy baselines use frontiers that fit in about 5 GiB of free memory.
 set -euo pipefail
 out=${1:?usage: run_matrix.sh <output file>}
+if [ -e "$out" ]; then
+  echo "$out already exists; give every run a file of its own" >&2
+  exit 1
+fi
 B=target/release/forklite-bench
 mkdir -p "$(dirname "$out")"
 {

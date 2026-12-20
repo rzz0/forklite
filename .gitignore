@@ -5,3 +5,4 @@
 /bench/peers/**/*.exe
 /bench/results/linux/tables/
 /bench/results/linux/figures/
+/bench/out/
