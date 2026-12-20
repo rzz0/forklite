@@ -1,0 +1,13 @@
+sqlite 3.50.4
+b parses the two-column schema:
+  'SELECT * FROM n'                             -> [(1, 2)]
+a added a column; b, still holding the old schema:
+  'INSERT INTO n VALUES (5, 6, 7)'              -> ERROR table n has 2 columns but 3 values were supplied
+  'INSERT INTO n VALUES (5, 6, 7)'              -> ERROR table n has 2 columns but 3 values were supplied
+a statement of b that runs makes it reload:
+  'SELECT count(*) FROM n'                      -> [(1,)]
+  'INSERT INTO n VALUES (5, 6, 7)'              -> []
+  'SELECT count(*) FROM n'                      -> [(2,)]
+a dropped index i; b, still holding it:
+  'CREATE INDEX i ON n(y)'                      -> ERROR index i already exists
+  'CREATE INDEX i ON n(y)'                      -> ERROR index i already exists

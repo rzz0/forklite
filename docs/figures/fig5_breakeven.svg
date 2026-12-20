@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 440" width="760" height="440" role="img" aria-label="Throughput gained against work done outside the database (100 MB)">
+<rect width="760" height="440" fill="#ffffff"/>
+<text x="70" y="26" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="15" font-weight="600" fill="#191919">Throughput gained against work done outside the database (100 MB)</text>
+<text x="70" y="43" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#666666">1 = no gain. An LLM call per node sits at the right edge and beyond.</text>
+<line x1="70" x2="545" y1="382.0" y2="382.0" stroke="#e6e6e6" stroke-width="1"/>
+<text x="62" y="386.0" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#666666" text-anchor="end">1x</text>
+<line x1="70" x2="545" y1="300.5" y2="300.5" stroke="#e6e6e6" stroke-width="1"/>
+<text x="62" y="304.5" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#666666" text-anchor="end">10x</text>
+<line x1="70" x2="545" y1="219.0" y2="219.0" stroke="#e6e6e6" stroke-width="1"/>
+<text x="62" y="223.0" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#666666" text-anchor="end">100x</text>
+<line x1="70" x2="545" y1="137.5" y2="137.5" stroke="#e6e6e6" stroke-width="1"/>
+<text x="62" y="141.5" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#666666" text-anchor="end">1000x</text>
+<line x1="70" x2="545" y1="56.0" y2="56.0" stroke="#e6e6e6" stroke-width="1"/>
+<text x="62" y="60.0" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#666666" text-anchor="end">10000x</text>
+<text x="70.0" y="400" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#666666" text-anchor="middle">1</text>
+<text x="137.9" y="400" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#666666" text-anchor="middle">10</text>
+<text x="205.7" y="400" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#666666" text-anchor="middle">100</text>
+<text x="273.6" y="400" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#666666" text-anchor="middle">1k</text>
+<text x="341.4" y="400" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#666666" text-anchor="middle">10k</text>
+<text x="409.3" y="400" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#666666" text-anchor="middle">100k</text>
+<text x="477.1" y="400" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#666666" text-anchor="middle">1M</text>
+<text x="545.0" y="400" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#666666" text-anchor="middle">10M</text>
+<line x1="70" x2="545" y1="382" y2="382" stroke="#666666" stroke-width="1"/>
+<text x="307.5" y="426" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="12" fill="#666666" text-anchor="middle">external work per node, microseconds</text>
+<text transform="translate(16 219.0) rotate(-90)" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="12" fill="#666666" text-anchor="middle">throughput ratio (model from measured costs)</text>
+<path d="M70.0,134.4 L137.9,144.9 L205.7,189.8 L273.6,263.1 L341.4,334.4 L409.3,373.1 L477.1,381.0 L545.0,381.9" fill="none" stroke="#257de0" stroke-width="2" stroke-linejoin="round"/>
+<circle cx="70.0" cy="134.4" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="137.9" cy="144.9" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="205.7" cy="189.8" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="273.6" cy="263.1" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="341.4" cy="334.4" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="409.3" cy="373.1" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="477.1" cy="381.0" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="545.0" cy="381.9" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<path d="M70.0,323.0 L137.9,331.3 L205.7,359.4 L273.6,378.3 L341.4,381.6 L409.3,382.0 L477.1,382.0 L545.0,382.0" fill="none" stroke="#f47230" stroke-width="2" stroke-linejoin="round"/>
+<circle cx="70.0" cy="323.0" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<circle cx="137.9" cy="331.3" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<circle cx="205.7" cy="359.4" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<circle cx="273.6" cy="378.3" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<circle cx="341.4" cy="381.6" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<circle cx="409.3" cy="382.0" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<circle cx="477.1" cy="382.0" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<circle cx="545.0" cy="382.0" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<rect x="555" y="362.0" width="10" height="10" rx="2" fill="#257de0"/>
+<text x="570" y="371.0" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#191919">full copy, replaced by fork and reuse</text>
+<rect x="555" y="377.0" width="10" height="10" rx="2" fill="#f47230"/>
+<text x="570" y="386.0" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#191919">new connection, replaced by reuse</text>
+</svg>

@@ -1,0 +1,860 @@
+//! Public API: [`Db`], [`Snapshot`] and [`Fork`].
+
+use std::cell::Cell;
+use std::fmt;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+use parking_lot::Mutex;
+use rusqlite::{Connection, OpenFlags, TransactionState, ffi};
+
+use crate::page_table::{self, PageTable};
+use crate::probe::{self, Phase};
+use crate::vfs::{self, ForkFile};
+
+const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
+/// Header value at bytes 18 and 19 that marks a WAL-mode database.
+const WAL_FORMAT: u8 = 2;
+/// Offset of the schema cookie in the database header. SQLite increments it
+/// on every schema change.
+const SCHEMA_COOKIE_OFFSET: u64 = 40;
+
+static LIVE_FORKS: AtomicUsize = AtomicUsize::new(0);
+static NEXT_SCHEMA_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Identifies one exact schema: two snapshots with the same id have
+/// identical `sqlite_schema` contents. A connection that parsed the schema of
+/// one can be pointed at the other without reparsing.
+///
+/// A child keeps its parent's id when the schema cookie did not change, and
+/// gets a fresh id when it did. Ids are never reused, so two branches that
+/// each ran DDL get different ids even if their cookies are equal.
+type SchemaId = u64;
+
+fn fresh_schema_id() -> SchemaId {
+    NEXT_SCHEMA_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Schema id of a connection whose parsed schema matches no snapshot.
+const UNKNOWN_SCHEMA: SchemaId = u64::MAX;
+
+/// Distance between the cookies handed out by `fresh_unique_cookie`. SQLite
+/// adds one to the cookie for every schema-changing statement, so a
+/// transaction may run this many of them before its own cookie could reach
+/// the next handed-out value.
+const UNIQUE_COOKIE_STRIDE: u32 = 1 << 12;
+static NEXT_UNIQUE_COOKIE: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0x4000_0000);
+
+/// A schema cookie no other snapshot in the process carries. Used only by
+/// [`SchemaIdentity::UniqueCookie`].
+fn fresh_unique_cookie() -> u32 {
+    NEXT_UNIQUE_COOKIE.fetch_add(UNIQUE_COOKIE_STRIDE, Ordering::Relaxed)
+}
+
+/// How a reused connection is made to drop the pages it cached from the
+/// snapshot it served before. Experiment switch, not part of the API.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CacheReset {
+    /// Answer SQLite's next version read with an impossible value (default).
+    Counter,
+    /// Call `SQLITE_FCNTL_RESET_CACHE`.
+    FileControl,
+    /// Do nothing. Incorrect; exists to show what goes wrong.
+    None,
+}
+
+/// How a reused connection is kept from using a schema it parsed from a
+/// different snapshot. Experiment switch, not part of the API.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SchemaIdentity {
+    /// Schema ids assigned by lineage; a connection only serves snapshots
+    /// with the id it parsed (default).
+    Lineage,
+    /// Lineage ids, but a connection that parsed another schema is not
+    /// passed over: it is taken and its schema discarded. A new connection
+    /// is opened only when the pool is empty.
+    LineageReload,
+    /// No identity: any connection serves any snapshot and SQLite's own
+    /// schema-cookie check is all there is. Incorrect when branches change
+    /// the schema; exists to show what goes wrong.
+    CookieOnly,
+    /// Any connection serves any snapshot, and its schema is discarded and
+    /// parsed again on every reuse.
+    AlwaysReload,
+    /// Every snapshot whose schema changed gets a process-unique schema
+    /// cookie written into its header, and SQLite's own cookie check is
+    /// trusted to notice. Any connection serves any snapshot. Incorrect:
+    /// SQLite checks a statement's cookie when the statement runs, not the
+    /// connection's schema when it is prepared.
+    UniqueCookie,
+    /// As `UniqueCookie`, and the schema is discarded explicitly whenever
+    /// the connection last parsed another cookie. The identity lives in the
+    /// file header instead of beside the snapshot.
+    UniqueCookieChecked,
+    /// The id is a hash of the schema table (root pages included) and of
+    /// the page size, encoding and auto-vacuum mode, computed whenever the
+    /// cookie changed. Branches that reach the same schema independently
+    /// share connections; the price is one pass over the schema per
+    /// schema-changing commit.
+    ContentHash,
+}
+
+impl SchemaIdentity {
+    fn rewrites_cookie(self) -> bool {
+        matches!(self, SchemaIdentity::UniqueCookie | SchemaIdentity::UniqueCookieChecked)
+    }
+}
+
+/// Hash for [`SchemaIdentity::ContentHash`]: FNV-1a over the schema table
+/// and the file-format settings a connection caches.
+fn schema_hash(conn: &Connection) -> rusqlite::Result<SchemaId> {
+    fn mix(hash: &mut u64, bytes: &[u8]) {
+        for byte in bytes.iter().chain(&[0xFF]) {
+            *hash = (*hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01B3);
+        }
+    }
+    let mut hash = 0xCBF2_9CE4_8422_2325_u64;
+    for pragma in ["page_size", "auto_vacuum", "encoding"] {
+        let value: rusqlite::types::Value =
+            conn.query_row(&format!("PRAGMA {pragma}"), [], |row| row.get(0))?;
+        mix(&mut hash, format!("{value:?}").as_bytes());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT type, name, tbl_name, rootpage, coalesce(sql, '') FROM sqlite_schema ORDER BY rowid",
+    )?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        for column in [0, 1, 2, 4] {
+            mix(&mut hash, row.get_ref(column)?.as_bytes()?);
+        }
+        mix(&mut hash, &row.get::<_, i64>(3)?.to_be_bytes());
+    }
+    // Never the reserved value.
+    Ok(hash.min(UNKNOWN_SCHEMA - 1))
+}
+
+/// Experiment switches. Not part of the API. The defaults are the
+/// library's behaviour; `FORKLITE_CACHE_RESET` (`counter`, `fcntl`, `none`)
+/// and `FORKLITE_SCHEMA_IDENTITY` (`lineage`, `cookie`, `reload`, `unique`,
+/// `unique-checked`, `hash`, `lineage-reload`)
+/// change them for a whole process.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Experiment {
+    pub cache_reset: CacheReset,
+    pub schema_identity: SchemaIdentity,
+}
+
+impl Default for Experiment {
+    fn default() -> Self {
+        let var = |name: &str| std::env::var(name).unwrap_or_default();
+        Experiment {
+            cache_reset: match var("FORKLITE_CACHE_RESET").as_str() {
+                "fcntl" => CacheReset::FileControl,
+                "none" => CacheReset::None,
+                _ => CacheReset::Counter,
+            },
+            schema_identity: match var("FORKLITE_SCHEMA_IDENTITY").as_str() {
+                "cookie" => SchemaIdentity::CookieOnly,
+                "reload" => SchemaIdentity::AlwaysReload,
+                "unique" => SchemaIdentity::UniqueCookie,
+                "unique-checked" => SchemaIdentity::UniqueCookieChecked,
+                "hash" => SchemaIdentity::ContentHash,
+                "lineage-reload" => SchemaIdentity::LineageReload,
+                _ => SchemaIdentity::Lineage,
+            },
+        }
+    }
+}
+
+fn schema_cookie(table: &PageTable) -> u32 {
+    let mut raw = [0u8; 4];
+    // A short read leaves zeros, which is the cookie of an empty database.
+    table.read_at(SCHEMA_COOKIE_OFFSET, &mut raw);
+    u32::from_be_bytes(raw)
+}
+
+/// Runs once on every connection a database opens, after the pragmas this
+/// crate sets itself.
+pub type ConnectHook = Arc<dyn Fn(&Connection) -> rusqlite::Result<()> + Send + Sync>;
+
+/// Settings applied to every connection a database opens.
+#[derive(Clone)]
+pub struct Options {
+    /// SQLite page cache size, in pages, for each connection.
+    pub cache_pages: u32,
+    /// Keep SQLite's per-connection lookaside allocator. Turning it off
+    /// saves memory per open connection at some cost in speed.
+    pub lookaside: bool,
+    /// How many idle connections [`Snapshot::apply`] and [`Snapshot::read`]
+    /// keep for reuse. Reuse skips reparsing the schema, which is most of
+    /// the cost of a fork. Zero opens a new connection every time.
+    pub pool_size: usize,
+    /// Connection setup of your own: `PRAGMA foreign_keys=ON`, registered
+    /// functions, and so on. This is the place for it, because closures
+    /// passed to [`Snapshot::apply`] and [`Snapshot::read`] run on reused
+    /// connections and must not change connection settings.
+    pub on_connect: Option<ConnectHook>,
+    /// Experiment switches; leave at the default.
+    #[doc(hidden)]
+    pub experiment: Experiment,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options {
+            cache_pages: 256,
+            lookaside: true,
+            pool_size: 16,
+            on_connect: None,
+            experiment: Experiment::default(),
+        }
+    }
+}
+
+impl fmt::Debug for Options {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Options")
+            .field("cache_pages", &self.cache_pages)
+            .field("lookaside", &self.lookaside)
+            .field("pool_size", &self.pool_size)
+            .field("on_connect", &self.on_connect.as_ref().map(|_| "set"))
+            .field("experiment", &self.experiment)
+            .finish()
+    }
+}
+
+/// Identifies an open [`Fork`] within the process.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct ForkId(u64);
+
+/// Process-wide memory numbers plus this database's promotion count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stats {
+    pub live_pages: usize,
+    pub live_nodes: usize,
+    pub live_forks: usize,
+    pub promotions: u64,
+    /// Idle connections waiting in this database's pool.
+    pub pooled_connections: usize,
+}
+
+/// Memory a fork owns exclusively, which dropping it would free.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ForkStats {
+    pub unique_pages: usize,
+    pub unique_nodes: usize,
+    pub total_pages: u64,
+}
+
+#[derive(Debug)]
+pub enum Error {
+    Sqlite(rusqlite::Error),
+    /// The fork has a write transaction in progress.
+    TransactionOpen,
+    /// The bytes are not a database this crate can load.
+    InvalidImage(&'static str),
+    /// The database would exceed the maximum size of 512 GiB.
+    TooLarge,
+    Io(std::io::Error),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Sqlite(e) => write!(f, "sqlite: {e}"),
+            Error::TransactionOpen => {
+                write!(f, "the fork has an open write transaction; commit or roll back first")
+            }
+            Error::InvalidImage(why) => write!(f, "invalid database image: {why}"),
+            Error::TooLarge => write!(f, "database exceeds the maximum size of 512 GiB"),
+            Error::Io(e) => write!(f, "io: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Error::Sqlite(e) => Some(e),
+            Error::Io(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl From<rusqlite::Error> for Error {
+    fn from(e: rusqlite::Error) -> Self {
+        Error::Sqlite(e)
+    }
+}
+
+impl From<std::io::Error> for Error {
+    fn from(e: std::io::Error) -> Self {
+        Error::Io(e)
+    }
+}
+
+/// Returned by [`Db::compare_and_promote`] when another promotion won.
+#[derive(Clone)]
+pub struct HeadMoved {
+    /// The head at the time of the failed call.
+    pub current: Snapshot,
+}
+
+impl fmt::Debug for HeadMoved {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HeadMoved").finish_non_exhaustive()
+    }
+}
+
+impl fmt::Display for HeadMoved {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "the head changed since the expected snapshot was taken")
+    }
+}
+
+impl std::error::Error for HeadMoved {}
+
+/// Opens a connection whose main database file is `table`.
+fn open_connection(
+    table: PageTable,
+    opts: &Options,
+) -> Result<(Connection, Arc<ForkFile>, u64), Error> {
+    let _probe = probe::span(Phase::Open);
+    let file = ForkFile::new(table);
+    let (id, name) = vfs::publish(file.clone());
+    let opened = Connection::open_with_flags_and_vfs(
+        &name,
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_CREATE
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        vfs::VFS_NAME,
+    );
+    vfs::unpublish(id);
+    let conn = opened?;
+    if !opts.lookaside {
+        // SAFETY: called on a fresh connection before any statement, as
+        // SQLITE_DBCONFIG_LOOKASIDE requires. A null buffer with zero slots
+        // disables lookaside.
+        unsafe {
+            ffi::sqlite3_db_config(
+                conn.handle(),
+                ffi::SQLITE_DBCONFIG_LOOKASIDE,
+                std::ptr::null_mut::<std::ffi::c_void>(),
+                0 as std::ffi::c_int,
+                0 as std::ffi::c_int,
+            );
+        }
+    }
+    // The rollback journal must stay in memory: the VFS has no journal
+    // files. Durability settings are meaningless here.
+    conn.execute_batch(&format!(
+        "PRAGMA journal_mode=MEMORY;\
+         PRAGMA synchronous=OFF;\
+         PRAGMA temp_store=MEMORY;\
+         PRAGMA cache_size={};",
+        opts.cache_pages
+    ))?;
+    if let Some(hook) = &opts.on_connect {
+        hook(&conn)?;
+    }
+    Ok((conn, file, id))
+}
+
+/// A connection borrowed from the pool for one `apply` or `read`.
+struct Lease {
+    // Declared first so the connection closes before the file is released.
+    conn: Connection,
+    file: Arc<ForkFile>,
+    /// The schema this connection has parsed, or will parse on first use.
+    schema_id: SchemaId,
+    /// Schema cookie of the snapshot the lease was bound to.
+    cookie: u32,
+}
+
+impl Lease {
+    /// The committed contents as a snapshot, with the right schema id.
+    fn freeze(&mut self, shared: &Arc<Shared>) -> Result<Snapshot, Error> {
+        let _probe = probe::span(Phase::Freeze);
+        if self.conn.transaction_state(None::<&str>)? == TransactionState::Write {
+            return Err(Error::TransactionOpen);
+        }
+        let mut table = self.file.table.lock().clone();
+        let cookie = schema_cookie(&table);
+        let mut schema_id = self.schema_id;
+        if cookie != self.cookie {
+            // The closure changed the schema, and this connection has
+            // already reloaded it.
+            self.cookie = cookie;
+            match shared.opts.experiment.schema_identity {
+                SchemaIdentity::Lineage | SchemaIdentity::LineageReload => {
+                    self.schema_id = fresh_schema_id();
+                    schema_id = self.schema_id;
+                }
+                SchemaIdentity::CookieOnly | SchemaIdentity::AlwaysReload => {}
+                SchemaIdentity::ContentHash => {
+                    self.schema_id = schema_hash(&self.conn)?;
+                    schema_id = self.schema_id;
+                }
+                SchemaIdentity::UniqueCookie | SchemaIdentity::UniqueCookieChecked => {
+                    let unique = fresh_unique_cookie();
+                    table
+                        .write_at(SCHEMA_COOKIE_OFFSET, &unique.to_be_bytes())
+                        .map_err(|_| Error::TooLarge)?;
+                    schema_id = SchemaId::from(unique);
+                    // This connection remembers the cookie SQLite wrote,
+                    // which no snapshot carries.
+                    self.schema_id = UNKNOWN_SCHEMA;
+                }
+            }
+        }
+        Ok(Snapshot { table, schema_id, shared: shared.clone() })
+    }
+
+    /// True when nothing from the last use can leak into the next one.
+    fn is_reusable(&self) -> bool {
+        let _probe = probe::span(Phase::Reusable);
+        // No lock means no transaction, no running statement and no
+        // exclusive locking mode: the pager will revalidate on next use.
+        if !self.file.is_unlocked() || !self.conn.is_autocommit() || self.conn.is_busy() {
+            return false;
+        }
+        // SAFETY: the handle is valid for the life of `conn`. Index 2 is the
+        // first attached database; null means there is none.
+        if !unsafe { ffi::sqlite3_db_name(self.conn.handle(), 2) }.is_null() {
+            return false;
+        }
+        // Temporary tables, views and triggers live in the connection.
+        let has_temp_objects = self
+            .conn
+            .prepare_cached("SELECT 1 FROM sqlite_temp_schema LIMIT 1")
+            .and_then(|mut stmt| stmt.exists([]));
+        matches!(has_temp_objects, Ok(false))
+    }
+}
+
+struct Pool {
+    idle: Mutex<Vec<Lease>>,
+    capacity: usize,
+}
+
+struct Shared {
+    opts: Options,
+    pool: Pool,
+}
+
+impl Shared {
+    /// A connection bound to `snapshot`: a pooled one that already parsed
+    /// the same schema, or a new one.
+    fn checkout(&self, snapshot: &Snapshot) -> Result<Lease, Error> {
+        let experiment = self.opts.experiment;
+        let pooled = {
+            let _probe = probe::span(Phase::PoolTake);
+            let mut idle = self.pool.idle.lock();
+            let exact = idle.iter().rposition(|lease| lease.schema_id == snapshot.schema_id);
+            let at = match experiment.schema_identity {
+                // Any connection is safe: SQLite reloads on a cookie
+                // mismatch. An exact match only saves that reload.
+                identity if identity.rewrites_cookie() => exact.or(idle.len().checked_sub(1)),
+                SchemaIdentity::LineageReload => exact.or(idle.len().checked_sub(1)),
+                _ => exact,
+            };
+            at.map(|at| idle.swap_remove(at))
+        };
+        if let Some(mut lease) = pooled {
+            {
+                let _probe = probe::span(Phase::Rebind);
+                lease
+                    .file
+                    .rebind(snapshot.table.clone(), experiment.cache_reset == CacheReset::Counter);
+            }
+            if experiment.cache_reset == CacheReset::FileControl {
+                let _probe = probe::span(Phase::CacheReset);
+                // SAFETY: the handle is valid for the life of `conn`, the
+                // name is a NUL-terminated string and this opcode takes no
+                // argument. The lease is idle, so no transaction is open and
+                // SQLite does purge the cache.
+                let rc = unsafe {
+                    ffi::sqlite3_file_control(
+                        lease.conn.handle(),
+                        c"main".as_ptr(),
+                        ffi::SQLITE_FCNTL_RESET_CACHE,
+                        std::ptr::null_mut(),
+                    )
+                };
+                debug_assert_eq!(rc, ffi::SQLITE_OK);
+            }
+            let reload = match experiment.schema_identity {
+                SchemaIdentity::AlwaysReload => true,
+                SchemaIdentity::UniqueCookieChecked | SchemaIdentity::LineageReload => {
+                    lease.schema_id != snapshot.schema_id
+                }
+                _ => false,
+            };
+            if reload {
+                let _probe = probe::span(Phase::SchemaReload);
+                lease.conn.execute_batch("PRAGMA writable_schema=RESET")?;
+            }
+            lease.schema_id = snapshot.schema_id;
+            lease.cookie = schema_cookie(&snapshot.table);
+            // SAFETY: the handle is valid for the life of `conn`.
+            unsafe { ffi::sqlite3_set_last_insert_rowid(lease.conn.handle(), 0) };
+            return Ok(lease);
+        }
+        let (conn, file, _) = open_connection(snapshot.table.clone(), &self.opts)?;
+        Ok(Lease {
+            conn,
+            file,
+            schema_id: snapshot.schema_id,
+            cookie: schema_cookie(&snapshot.table),
+        })
+    }
+
+    /// Returns a connection for reuse, or closes it if it is not clean.
+    fn checkin(&self, lease: Lease) {
+        let _probe = probe::span(Phase::Checkin);
+        if self.pool.capacity == 0 || !lease.is_reusable() {
+            return;
+        }
+        // A `read` closure may have changed the schema; `apply` records such
+        // a change in `freeze`. The connection then no longer matches the
+        // schema id it is filed under.
+        if schema_cookie(&lease.file.table.lock()) != lease.cookie {
+            return;
+        }
+        // An idle connection must not keep any snapshot's pages alive.
+        lease.file.rebind(PageTable::new(), true);
+        let evicted = {
+            let mut idle = self.pool.idle.lock();
+            let evicted = (idle.len() >= self.pool.capacity).then(|| idle.remove(0));
+            idle.push(lease);
+            evicted
+        };
+        // Close the evicted connection outside the lock.
+        drop(evicted);
+    }
+}
+
+struct DbInner {
+    head: Mutex<(PageTable, SchemaId)>,
+    promotions: AtomicU64,
+    shared: Arc<Shared>,
+}
+
+/// A database: a named pointer to the current [`Snapshot`], the head.
+///
+/// The head is never modified in place. All work happens in forks, and
+/// [`Db::promote`] makes a snapshot the new head.
+#[derive(Clone)]
+pub struct Db {
+    inner: Arc<DbInner>,
+}
+
+impl Db {
+    /// An empty database.
+    pub fn new(opts: Options) -> Result<Db, Error> {
+        Self::with_table(PageTable::new(), opts)
+    }
+
+    /// Loads an existing SQLite database file into memory.
+    pub fn import_file(path: impl AsRef<Path>, opts: Options) -> Result<Db, Error> {
+        let image = std::fs::read(path)?;
+        Self::import_bytes(&image, opts)
+    }
+
+    /// Loads a SQLite database image, as produced by `sqlite3_serialize` or
+    /// read from a database file.
+    pub fn import_bytes(image: &[u8], opts: Options) -> Result<Db, Error> {
+        if !image.is_empty() {
+            if image.len() < 100 || &image[..16] != SQLITE_MAGIC {
+                return Err(Error::InvalidImage("not a SQLite database file"));
+            }
+            if image[18] == WAL_FORMAT || image[19] == WAL_FORMAT {
+                return Err(Error::InvalidImage(
+                    "database is in WAL mode; run `PRAGMA journal_mode=DELETE` on it first",
+                ));
+            }
+        }
+        let table = PageTable::from_bytes(image).map_err(|_| Error::TooLarge)?;
+        Self::with_table(table, opts)
+    }
+
+    fn with_table(mut table: PageTable, opts: Options) -> Result<Db, Error> {
+        vfs::register().map_err(|rc| {
+            Error::Sqlite(rusqlite::Error::SqliteFailure(
+                ffi::Error::new(rc),
+                Some("could not register the forklite VFS".to_owned()),
+            ))
+        })?;
+        let pool = Pool { idle: Mutex::new(Vec::new()), capacity: opts.pool_size };
+        let schema_id = match opts.experiment.schema_identity {
+            SchemaIdentity::ContentHash => {
+                let (conn, _file, _id) = open_connection(table.clone(), &opts)?;
+                schema_hash(&conn)?
+            }
+            identity if identity.rewrites_cookie() && table.size() >= 100 => {
+                let unique = fresh_unique_cookie();
+                table
+                    .write_at(SCHEMA_COOKIE_OFFSET, &unique.to_be_bytes())
+                    .map_err(|_| Error::TooLarge)?;
+                SchemaId::from(unique)
+            }
+            // An empty database has cookie zero, which no handed-out
+            // cookie equals.
+            identity if identity.rewrites_cookie() => 0,
+            _ => fresh_schema_id(),
+        };
+        Ok(Db {
+            inner: Arc::new(DbInner {
+                head: Mutex::new((table, schema_id)),
+                promotions: AtomicU64::new(0),
+                shared: Arc::new(Shared { opts, pool }),
+            }),
+        })
+    }
+
+    /// The current head. O(1).
+    pub fn head(&self) -> Snapshot {
+        let (table, schema_id) = self.inner.head.lock().clone();
+        Snapshot { table, schema_id, shared: self.inner.shared.clone() }
+    }
+
+    /// Shorthand for `self.head().fork()`.
+    pub fn fork(&self) -> Result<Fork, Error> {
+        self.head().fork()
+    }
+
+    /// Makes `winner` the head unconditionally and returns the previous head.
+    pub fn promote(&self, winner: &Snapshot) -> Snapshot {
+        let (table, schema_id) = std::mem::replace(
+            &mut *self.inner.head.lock(),
+            (winner.table.clone(), winner.schema_id),
+        );
+        self.inner.promotions.fetch_add(1, Ordering::Relaxed);
+        Snapshot { table, schema_id, shared: self.inner.shared.clone() }
+    }
+
+    /// Makes `winner` the head only if the head is still `expected`.
+    pub fn compare_and_promote(
+        &self,
+        expected: &Snapshot,
+        winner: &Snapshot,
+    ) -> Result<(), HeadMoved> {
+        let mut head = self.inner.head.lock();
+        if !head.0.ptr_eq(&expected.table) {
+            return Err(HeadMoved {
+                current: Snapshot {
+                    table: head.0.clone(),
+                    schema_id: head.1,
+                    shared: self.inner.shared.clone(),
+                },
+            });
+        }
+        *head = (winner.table.clone(), winner.schema_id);
+        self.inner.promotions.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    pub fn stats(&self) -> Stats {
+        Stats {
+            live_pages: page_table::live_pages(),
+            live_nodes: page_table::live_nodes(),
+            live_forks: LIVE_FORKS.load(Ordering::Relaxed),
+            promotions: self.inner.promotions.load(Ordering::Relaxed),
+            pooled_connections: self.inner.shared.pool.idle.lock().len(),
+        }
+    }
+}
+
+/// An immutable version of the database. Cloning and holding one costs a
+/// pointer; it keeps alive only the pages that no other version shares.
+#[derive(Clone)]
+pub struct Snapshot {
+    table: PageTable,
+    schema_id: SchemaId,
+    shared: Arc<Shared>,
+}
+
+impl Snapshot {
+    /// Opens a writable private copy with its own connection. O(1) in the
+    /// size of the database.
+    ///
+    /// Use this when you need to hold the connection or change its settings.
+    /// For one unit of work, [`Snapshot::apply`] is faster because it reuses
+    /// connections.
+    pub fn fork(&self) -> Result<Fork, Error> {
+        let (conn, file, id) = open_connection(self.table.clone(), &self.shared.opts)?;
+        LIVE_FORKS.fetch_add(1, Ordering::Relaxed);
+        Ok(Fork {
+            conn,
+            file,
+            shared: self.shared.clone(),
+            id: ForkId(id),
+            schema: Cell::new((schema_cookie(&self.table), self.schema_id)),
+        })
+    }
+
+    /// Forks, runs `f` inside one transaction, commits, and returns the
+    /// result with the new snapshot. If `f` fails nothing is kept.
+    ///
+    /// The connection may be a reused one. `f` must not change connection
+    /// settings (pragmas, registered functions); use [`Snapshot::fork`] for
+    /// that.
+    pub fn apply<T>(
+        &self,
+        f: impl FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<T>,
+    ) -> Result<(T, Snapshot), Error> {
+        let mut lease = self.shared.checkout(self)?;
+        let result = {
+            let begin = probe::span(Phase::Begin);
+            let tx = lease.conn.transaction();
+            drop(begin);
+            match tx {
+                Ok(tx) => {
+                    let closure = probe::span(Phase::Closure);
+                    let out = f(&tx);
+                    drop(closure);
+                    out.and_then(|out| {
+                        let _probe = probe::span(Phase::Commit);
+                        tx.commit().map(|()| out)
+                    })
+                }
+                Err(e) => Err(e),
+            }
+        };
+        // A failed closure has been rolled back by now. `checkin` keeps the
+        // connection only if that left it clean, so an ordinary SQL error
+        // does not cost the next caller a schema parse.
+        let outcome = match result {
+            Ok(out) => lease.freeze(&self.shared).map(|snapshot| (out, snapshot)),
+            Err(e) => Err(Error::Sqlite(e)),
+        };
+        self.shared.checkin(lease);
+        outcome
+    }
+
+    /// Runs `f` against a private copy and discards any change it makes.
+    /// The connection may be a reused one, as in [`Snapshot::apply`].
+    pub fn read<T>(
+        &self,
+        f: impl FnOnce(&Connection) -> rusqlite::Result<T>,
+    ) -> Result<T, Error> {
+        let lease = self.shared.checkout(self)?;
+        let closure = probe::span(Phase::Closure);
+        let result = f(&lease.conn);
+        drop(closure);
+        self.shared.checkin(lease);
+        Ok(result?)
+    }
+
+    /// True when both snapshots are the same version.
+    pub fn ptr_eq(&self, other: &Snapshot) -> bool {
+        self.table.ptr_eq(&other.table)
+    }
+
+    /// Database size in 4 KiB units.
+    pub fn page_count(&self) -> u64 {
+        self.table.stats().total_pages
+    }
+
+    /// The database as a SQLite file image.
+    pub fn export_bytes(&self) -> Vec<u8> {
+        self.table.to_bytes()
+    }
+
+    /// Writes the database to a regular SQLite file.
+    pub fn export_file(&self, path: impl AsRef<Path>) -> Result<(), Error> {
+        std::fs::write(path, self.export_bytes())?;
+        Ok(())
+    }
+}
+
+/// A writable private copy of a snapshot, with its own SQLite connection.
+/// Dropping it discards its changes.
+pub struct Fork {
+    // Declared first so the connection closes before the file is released.
+    conn: Connection,
+    file: Arc<ForkFile>,
+    shared: Arc<Shared>,
+    id: ForkId,
+    /// Schema cookie and schema id as of the last snapshot taken.
+    schema: Cell<(u32, SchemaId)>,
+}
+
+impl Fork {
+    pub fn id(&self) -> ForkId {
+        self.id
+    }
+
+    /// The fork's SQLite connection.
+    pub fn conn(&self) -> &Connection {
+        &self.conn
+    }
+
+    /// Mutable access, needed for `Connection::transaction`.
+    pub fn conn_mut(&mut self) -> &mut Connection {
+        &mut self.conn
+    }
+
+    /// Freezes the committed state of this fork. O(1). Fails while a write
+    /// transaction is in progress.
+    pub fn snapshot(&self) -> Result<Snapshot, Error> {
+        if self.conn.transaction_state(None::<&str>)? == TransactionState::Write {
+            return Err(Error::TransactionOpen);
+        }
+        let mut table = self.file.table.lock().clone();
+        let (known_cookie, mut schema_id) = self.schema.get();
+        let cookie = schema_cookie(&table);
+        let identity = self.shared.opts.experiment.schema_identity;
+        if cookie != known_cookie {
+            schema_id = match identity {
+                SchemaIdentity::Lineage | SchemaIdentity::LineageReload => fresh_schema_id(),
+                SchemaIdentity::CookieOnly | SchemaIdentity::AlwaysReload => schema_id,
+                SchemaIdentity::ContentHash => schema_hash(&self.conn)?,
+                _ => SchemaId::from(fresh_unique_cookie()),
+            };
+            self.schema.set((cookie, schema_id));
+        }
+        if identity.rewrites_cookie() && SchemaId::from(cookie) != schema_id {
+            // The fork's own file keeps the cookie SQLite wrote; the
+            // snapshot carries the unique one.
+            table
+                .write_at(SCHEMA_COOKIE_OFFSET, &(schema_id as u32).to_be_bytes())
+                .map_err(|_| Error::TooLarge)?;
+        }
+        Ok(Snapshot { table, schema_id, shared: self.shared.clone() })
+    }
+
+    /// Like [`Fork::snapshot`], then closes the fork.
+    pub fn into_snapshot(self) -> Result<Snapshot, Error> {
+        self.snapshot()
+    }
+
+    /// Shorthand for `self.snapshot()?.fork()`.
+    pub fn fork(&self) -> Result<Fork, Error> {
+        self.snapshot()?.fork()
+    }
+
+    /// Drops the fork and everything only it changed.
+    pub fn discard(self) {}
+
+    pub fn stats(&self) -> ForkStats {
+        let stats = self.file.table.lock().stats();
+        ForkStats {
+            unique_pages: stats.unique_pages,
+            unique_nodes: stats.unique_nodes,
+            total_pages: stats.total_pages,
+        }
+    }
+}
+
+impl Drop for Fork {
+    fn drop(&mut self) {
+        LIVE_FORKS.fetch_sub(1, Ordering::Relaxed);
+    }
+}

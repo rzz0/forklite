@@ -1,0 +1,441 @@
+MATRIX	A  new connection per use	00 data-only siblings	pass	
+MATRIX	A  new connection per use	01 siblings, same cookie	pass	
+MATRIX	A  new connection per use	02 independent CREATE TABLE	pass	
+MATRIX	A  new connection per use	03 DROP and recreate	pass	
+MATRIX	A  new connection per use	04 ALTER TABLE	pass	
+MATRIX	A  new connection per use	05 divergent indexes	pass	
+MATRIX	A  new connection per use	06 views and triggers	pass	
+MATRIX	A  new connection per use	07-08 prepared statements	pass	
+MATRIX	A  new connection per use	09 DDL rolled back	pass	
+MATRIX	A  new connection per use	10 savepoints	pass	
+MATRIX	A  new connection per use	11 VACUUM, page size	pass	
+MATRIX	A  new connection per use	12 ancestry levels	pass	
+MATRIX	A  new connection per use	13 converging migrations	pass	
+MATRIX	A  new connection per use	14 concurrent branches	pass	
+MATRIX	A  new connection per use	15 random walk	pass	
+MATRIX	A  new connection per use	16 residual state	pass	
+MATRIX	A  new connection per use	X17 cookie rewound by pragma	pass	
+MATRIX	A  new connection per use	X18 ANALYZE, plan only	pass	
+MATRIX	A  new connection per use	X19 settings changed in closure	pass	
+MATRIX	A  new connection per use	X20 exclusive locking mode set in closure	pass	
+SUMMARY	A  new connection per use	0 of 16 scenarios fail
+MATRIX	B  pool, no cache reset, schema id	00 data-only siblings	FAIL	node 4: SELECT b FROM t WHERE id = 5: got Ok([[Text("B")]]) want Ok([[Text("D")]])
+MATRIX	B  pool, no cache reset, schema id	01 siblings, same cookie	pass	
+MATRIX	B  pool, no cache reset, schema id	02 independent CREATE TABLE	pass	
+MATRIX	B  pool, no cache reset, schema id	03 DROP and recreate	pass	
+MATRIX	B  pool, no cache reset, schema id	04 ALTER TABLE	pass	
+MATRIX	B  pool, no cache reset, schema id	05 divergent indexes	pass	
+MATRIX	B  pool, no cache reset, schema id	06 views and triggers	pass	
+MATRIX	B  pool, no cache reset, schema id	07-08 prepared statements	pass	
+MATRIX	B  pool, no cache reset, schema id	09 DDL rolled back	pass	
+MATRIX	B  pool, no cache reset, schema id	10 savepoints	pass	
+MATRIX	B  pool, no cache reset, schema id	11 VACUUM, page size	pass	
+MATRIX	B  pool, no cache reset, schema id	12 ancestry levels	pass	
+MATRIX	B  pool, no cache reset, schema id	13 converging migrations	pass	
+MATRIX	B  pool, no cache reset, schema id	14 concurrent branches	pass	
+MATRIX	B  pool, no cache reset, schema id	15 random walk	pass	
+MATRIX	B  pool, no cache reset, schema id	16 residual state	pass	
+MATRIX	B  pool, no cache reset, schema id	X17 cookie rewound by pragma	FAIL	node 2: SELECT * FROM z: got Err("no such table: z") want Ok([[Integer(1)]])
+MATRIX	B  pool, no cache reset, schema id	X18 ANALYZE, plan only	FAIL	node 2: SELECT id FROM t WHERE a = 1 AND b = 'same' ORDER BY id: got Ok([[Integer(1)]]) want Ok([])
+MATRIX	B  pool, no cache reset, schema id	X19 settings changed in closure	FAIL	PRAGMA recursive_triggers = ON leaked to the next user: Ok([[Integer(0)]]) became Ok([[Integer(1)]])
+MATRIX	B  pool, no cache reset, schema id	X20 exclusive locking mode set in closure	FAIL	node 1: SELECT id, a FROM t WHERE id = 1: got Ok([[Integer(1), Integer(222)]]) want Ok([[Integer(1), Integer(111)]])
+SUMMARY	B  pool, no cache reset, schema id	1 of 16 scenarios fail
+MATRIX	B' pool, no cache reset, no schema id	00 data-only siblings	FAIL	node 4: SELECT b FROM t WHERE id = 5: got Ok([[Text("B")]]) want Ok([[Text("D")]])
+MATRIX	B' pool, no cache reset, no schema id	01 siblings, same cookie	FAIL	node 2: SELECT * FROM x: got Ok([[Integer(1), Text("a")]]) want Err("no such table: x")
+MATRIX	B' pool, no cache reset, no schema id	02 independent CREATE TABLE	FAIL	INSERT INTO n VALUES (5, 6): got Err("table n has 3 columns but 2 values were supplied") want Ok([])
+MATRIX	B' pool, no cache reset, no schema id	03 DROP and recreate	FAIL	INSERT INTO t VALUES ('again', 2): got Err("table t has 3 columns but 2 values were supplied") want Ok([])
+MATRIX	B' pool, no cache reset, no schema id	04 ALTER TABLE	FAIL	UPDATE t SET c = id WHERE id < 5: got Err("no such column: c") want Ok([])
+MATRIX	B' pool, no cache reset, no schema id	05 divergent indexes	FAIL	CREATE UNIQUE INDEX i ON t(id, a): got Err("index i already exists") want Ok([])
+MATRIX	B' pool, no cache reset, no schema id	06 views and triggers	FAIL	node 6: SELECT * FROM v ORDER BY 1: got Ok([[Integer(0), Integer(11)], [Integer(1), Integer(12)], [Integer(2), Integer(12)], [Integer(3), Integer(12)], [Integer(4), Integer(13)], [Integer(5), Integer( want Ok([[Text("row1")], [Text("row2")], [Text("row3")], [Text("row4")]])
+MATRIX	B' pool, no cache reset, no schema id	07-08 prepared statements	FAIL	node 2: SELECT * FROM p: got Ok([[Integer(10), Null]]) want Ok([[Integer(10)]])
+MATRIX	B' pool, no cache reset, no schema id	09 DDL rolled back	FAIL	node 2: SELECT * FROM kept: got Ok([[Integer(1)]]) want Err("no such table: kept")
+MATRIX	B' pool, no cache reset, no schema id	10 savepoints	FAIL	node 5: SELECT * FROM a2: got Ok([]) want Err("no such table: a2")
+MATRIX	B' pool, no cache reset, no schema id	11 VACUUM, page size	FAIL	apply failed: sqlite: database disk image is malformed
+MATRIX	B' pool, no cache reset, no schema id	12 ancestry levels	FAIL	node 45: SELECT name FROM sqlite_schema ORDER BY 1: got Ok([[Text("d1_0")], [Text("d4_4")], [Text("log")], [Text("t")], [Text("t_a")]]) want Ok([[Text("d0_0")], [Text("d2_2")], [Text("log")], [Text("t")], [Text("t_a")]])
+MATRIX	B' pool, no cache reset, no schema id	13 converging migrations	FAIL	apply failed: sqlite: database disk image is malformed
+MATRIX	B' pool, no cache reset, no schema id	14 concurrent branches	FAIL	node 11: SELECT name FROM sqlite_schema ORDER BY 1: got Ok([[Text("c1")], [Text("c10")], [Text("c4")], [Text("c7")], [Text("log")], [Text("t")], [Text("t_a")]]) want Ok([[Text("c0")], [Text("c3")], [Text("c6")], [Text("c9")], [Text("log")], [Text("t")], [Text("t_a")]])
+MATRIX	B' pool, no cache reset, no schema id	15 random walk	FAIL	INSERT INTO w0 VALUES ('x'): got Err("table w0 has 2 columns but 1 values were supplied") want Err("no such table: w0")
+MATRIX	B' pool, no cache reset, no schema id	16 residual state	pass	
+MATRIX	B' pool, no cache reset, no schema id	X17 cookie rewound by pragma	FAIL	node 2: SELECT * FROM z: got Err("no such table: z") want Ok([[Integer(1)]])
+MATRIX	B' pool, no cache reset, no schema id	X18 ANALYZE, plan only	FAIL	node 2: SELECT id FROM t WHERE a = 1 AND b = 'same' ORDER BY id: got Ok([[Integer(1)]]) want Ok([])
+MATRIX	B' pool, no cache reset, no schema id	X19 settings changed in closure	FAIL	PRAGMA recursive_triggers = ON leaked to the next user: Ok([[Integer(0)]]) became Ok([[Integer(1)]])
+MATRIX	B' pool, no cache reset, no schema id	X20 exclusive locking mode set in closure	FAIL	node 1: SELECT id, a FROM t WHERE id = 1: got Ok([[Integer(1), Integer(222)]]) want Ok([[Integer(1), Integer(111)]])
+SUMMARY	B' pool, no cache reset, no schema id	15 of 16 scenarios fail
+MATRIX	C  pool, RESET_CACHE, no schema id	00 data-only siblings	pass	
+MATRIX	C  pool, RESET_CACHE, no schema id	01 siblings, same cookie	FAIL	node 2: SELECT * FROM x: got Ok([[Real(2.5), Null]]) want Err("no such table: x")
+MATRIX	C  pool, RESET_CACHE, no schema id	02 independent CREATE TABLE	FAIL	INSERT INTO n VALUES (5, 6): got Err("table n has 3 columns but 2 values were supplied") want Ok([])
+MATRIX	C  pool, RESET_CACHE, no schema id	03 DROP and recreate	FAIL	INSERT INTO t VALUES ('again', 2): got Err("table t has 3 columns but 2 values were supplied") want Ok([])
+MATRIX	C  pool, RESET_CACHE, no schema id	04 ALTER TABLE	FAIL	UPDATE t SET c = id WHERE id < 5: got Err("no such column: c") want Ok([])
+MATRIX	C  pool, RESET_CACHE, no schema id	05 divergent indexes	FAIL	CREATE UNIQUE INDEX i ON t(id, a): got Err("index i already exists") want Ok([])
+MATRIX	C  pool, RESET_CACHE, no schema id	06 views and triggers	FAIL	node 7: SELECT * FROM v ORDER BY 1: got Ok([[Integer(-1), Integer(1)], [Integer(0), Integer(11)], [Integer(1), Integer(12)], [Integer(2), Integer(12)], [Integer(3), Integer(12)], [Integer(4), Integer( want Ok([[Integer(0), Integer(11)], [Integer(1), Integer(12)], [Integer(2), Integer(12)], [Integer(3), Integer(12)], [Integer(4), Integer(13)], [Integer(5), Integer(
+MATRIX	C  pool, RESET_CACHE, no schema id	07-08 prepared statements	FAIL	node 2: SELECT * FROM p: got Ok([[Integer(10), Null]]) want Ok([[Integer(10)]])
+MATRIX	C  pool, RESET_CACHE, no schema id	09 DDL rolled back	FAIL	node 2: SELECT * FROM kept: got Ok([]) want Err("no such table: kept")
+MATRIX	C  pool, RESET_CACHE, no schema id	10 savepoints	pass	
+MATRIX	C  pool, RESET_CACHE, no schema id	11 VACUUM, page size	FAIL	apply failed: sqlite: database disk image is malformed
+MATRIX	C  pool, RESET_CACHE, no schema id	12 ancestry levels	FAIL	node 45: SELECT * FROM d0_0: got Err("no such table: d0_0") want Ok([[Integer(0), Integer(0)]])
+MATRIX	C  pool, RESET_CACHE, no schema id	13 converging migrations	FAIL	apply failed: sqlite: database disk image is malformed
+MATRIX	C  pool, RESET_CACHE, no schema id	14 concurrent branches	FAIL	node 3: SELECT * FROM "c0" ORDER BY 1: got Err("no such table: c0") want Ok([[Integer(0), Integer(0)]])
+MATRIX	C  pool, RESET_CACHE, no schema id	15 random walk	FAIL	INSERT INTO w0 VALUES ('x'): got Err("table w0 has 2 columns but 1 values were supplied") want Err("no such table: w0")
+MATRIX	C  pool, RESET_CACHE, no schema id	16 residual state	pass	
+MATRIX	C  pool, RESET_CACHE, no schema id	X17 cookie rewound by pragma	FAIL	node 2: SELECT * FROM z: got Err("no such table: z") want Ok([[Integer(1)]])
+MATRIX	C  pool, RESET_CACHE, no schema id	X18 ANALYZE, plan only	FAIL	node 2: EXPLAIN QUERY PLAN SELECT id FROM t WHERE a = 1 AND b = 'same': got Ok([[Integer(3), Integer(0), Integer(36), Text("SEARCH t USING INDEX t_a (a=?)")]]) want Ok([[Integer(3), Integer(0), Integer(38), Text("SEARCH t USING INDEX t_b (b=?)")]])
+MATRIX	C  pool, RESET_CACHE, no schema id	X19 settings changed in closure	FAIL	PRAGMA recursive_triggers = ON leaked to the next user: Ok([[Integer(0)]]) became Ok([[Integer(1)]])
+MATRIX	C  pool, RESET_CACHE, no schema id	X20 exclusive locking mode set in closure	pass	
+SUMMARY	C  pool, RESET_CACHE, no schema id	13 of 16 scenarios fail
+MATRIX	D  pool, forged counter, no schema id	00 data-only siblings	pass	
+MATRIX	D  pool, forged counter, no schema id	01 siblings, same cookie	FAIL	node 2: SELECT * FROM x: got Ok([[Real(2.5), Null]]) want Err("no such table: x")
+MATRIX	D  pool, forged counter, no schema id	02 independent CREATE TABLE	FAIL	INSERT INTO n VALUES (5, 6): got Err("table n has 3 columns but 2 values were supplied") want Ok([])
+MATRIX	D  pool, forged counter, no schema id	03 DROP and recreate	FAIL	INSERT INTO t VALUES ('again', 2): got Err("table t has 3 columns but 2 values were supplied") want Ok([])
+MATRIX	D  pool, forged counter, no schema id	04 ALTER TABLE	FAIL	UPDATE t SET c = id WHERE id < 5: got Err("no such column: c") want Ok([])
+MATRIX	D  pool, forged counter, no schema id	05 divergent indexes	FAIL	CREATE UNIQUE INDEX i ON t(id, a): got Err("index i already exists") want Ok([])
+MATRIX	D  pool, forged counter, no schema id	06 views and triggers	FAIL	node 7: SELECT * FROM v ORDER BY 1: got Ok([[Integer(-1), Integer(1)], [Integer(0), Integer(11)], [Integer(1), Integer(12)], [Integer(2), Integer(12)], [Integer(3), Integer(12)], [Integer(4), Integer( want Ok([[Integer(0), Integer(11)], [Integer(1), Integer(12)], [Integer(2), Integer(12)], [Integer(3), Integer(12)], [Integer(4), Integer(13)], [Integer(5), Integer(
+MATRIX	D  pool, forged counter, no schema id	07-08 prepared statements	FAIL	node 2: SELECT * FROM p: got Ok([[Integer(10), Null]]) want Ok([[Integer(10)]])
+MATRIX	D  pool, forged counter, no schema id	09 DDL rolled back	FAIL	node 2: SELECT * FROM kept: got Ok([]) want Err("no such table: kept")
+MATRIX	D  pool, forged counter, no schema id	10 savepoints	pass	
+MATRIX	D  pool, forged counter, no schema id	11 VACUUM, page size	FAIL	apply failed: sqlite: database disk image is malformed
+MATRIX	D  pool, forged counter, no schema id	12 ancestry levels	FAIL	node 45: SELECT * FROM d0_0: got Err("no such table: d0_0") want Ok([[Integer(0), Integer(0)]])
+MATRIX	D  pool, forged counter, no schema id	13 converging migrations	FAIL	apply failed: sqlite: database disk image is malformed
+MATRIX	D  pool, forged counter, no schema id	14 concurrent branches	FAIL	node 6: SELECT * FROM "c3" ORDER BY 1: got Err("no such table: c3") want Ok([[Integer(3), Integer(0)]])
+MATRIX	D  pool, forged counter, no schema id	15 random walk	FAIL	INSERT INTO w0 VALUES ('x'): got Err("table w0 has 2 columns but 1 values were supplied") want Err("no such table: w0")
+MATRIX	D  pool, forged counter, no schema id	16 residual state	pass	
+MATRIX	D  pool, forged counter, no schema id	X17 cookie rewound by pragma	FAIL	node 2: SELECT * FROM z: got Err("no such table: z") want Ok([[Integer(1)]])
+MATRIX	D  pool, forged counter, no schema id	X18 ANALYZE, plan only	FAIL	node 2: EXPLAIN QUERY PLAN SELECT id FROM t WHERE a = 1 AND b = 'same': got Ok([[Integer(3), Integer(0), Integer(36), Text("SEARCH t USING INDEX t_a (a=?)")]]) want Ok([[Integer(3), Integer(0), Integer(38), Text("SEARCH t USING INDEX t_b (b=?)")]])
+MATRIX	D  pool, forged counter, no schema id	X19 settings changed in closure	FAIL	PRAGMA recursive_triggers = ON leaked to the next user: Ok([[Integer(0)]]) became Ok([[Integer(1)]])
+MATRIX	D  pool, forged counter, no schema id	X20 exclusive locking mode set in closure	pass	
+SUMMARY	D  pool, forged counter, no schema id	13 of 16 scenarios fail
+MATRIX	E  pool, RESET_CACHE, schema id	00 data-only siblings	pass	
+MATRIX	E  pool, RESET_CACHE, schema id	01 siblings, same cookie	pass	
+MATRIX	E  pool, RESET_CACHE, schema id	02 independent CREATE TABLE	pass	
+MATRIX	E  pool, RESET_CACHE, schema id	03 DROP and recreate	pass	
+MATRIX	E  pool, RESET_CACHE, schema id	04 ALTER TABLE	pass	
+MATRIX	E  pool, RESET_CACHE, schema id	05 divergent indexes	pass	
+MATRIX	E  pool, RESET_CACHE, schema id	06 views and triggers	pass	
+MATRIX	E  pool, RESET_CACHE, schema id	07-08 prepared statements	pass	
+MATRIX	E  pool, RESET_CACHE, schema id	09 DDL rolled back	pass	
+MATRIX	E  pool, RESET_CACHE, schema id	10 savepoints	pass	
+MATRIX	E  pool, RESET_CACHE, schema id	11 VACUUM, page size	pass	
+MATRIX	E  pool, RESET_CACHE, schema id	12 ancestry levels	pass	
+MATRIX	E  pool, RESET_CACHE, schema id	13 converging migrations	pass	
+MATRIX	E  pool, RESET_CACHE, schema id	14 concurrent branches	pass	
+MATRIX	E  pool, RESET_CACHE, schema id	15 random walk	pass	
+MATRIX	E  pool, RESET_CACHE, schema id	16 residual state	pass	
+MATRIX	E  pool, RESET_CACHE, schema id	X17 cookie rewound by pragma	FAIL	node 2: SELECT * FROM z: got Err("no such table: z") want Ok([[Integer(1)]])
+MATRIX	E  pool, RESET_CACHE, schema id	X18 ANALYZE, plan only	FAIL	node 2: EXPLAIN QUERY PLAN SELECT id FROM t WHERE a = 1 AND b = 'same': got Ok([[Integer(3), Integer(0), Integer(36), Text("SEARCH t USING INDEX t_a (a=?)")]]) want Ok([[Integer(3), Integer(0), Integer(38), Text("SEARCH t USING INDEX t_b (b=?)")]])
+MATRIX	E  pool, RESET_CACHE, schema id	X19 settings changed in closure	FAIL	PRAGMA recursive_triggers = ON leaked to the next user: Ok([[Integer(0)]]) became Ok([[Integer(1)]])
+MATRIX	E  pool, RESET_CACHE, schema id	X20 exclusive locking mode set in closure	pass	
+SUMMARY	E  pool, RESET_CACHE, schema id	0 of 16 scenarios fail
+MATRIX	F  pool, forged counter, schema id (default)	00 data-only siblings	pass	
+MATRIX	F  pool, forged counter, schema id (default)	01 siblings, same cookie	pass	
+MATRIX	F  pool, forged counter, schema id (default)	02 independent CREATE TABLE	pass	
+MATRIX	F  pool, forged counter, schema id (default)	03 DROP and recreate	pass	
+MATRIX	F  pool, forged counter, schema id (default)	04 ALTER TABLE	pass	
+MATRIX	F  pool, forged counter, schema id (default)	05 divergent indexes	pass	
+MATRIX	F  pool, forged counter, schema id (default)	06 views and triggers	pass	
+MATRIX	F  pool, forged counter, schema id (default)	07-08 prepared statements	pass	
+MATRIX	F  pool, forged counter, schema id (default)	09 DDL rolled back	pass	
+MATRIX	F  pool, forged counter, schema id (default)	10 savepoints	pass	
+MATRIX	F  pool, forged counter, schema id (default)	11 VACUUM, page size	pass	
+MATRIX	F  pool, forged counter, schema id (default)	12 ancestry levels	pass	
+MATRIX	F  pool, forged counter, schema id (default)	13 converging migrations	pass	
+MATRIX	F  pool, forged counter, schema id (default)	14 concurrent branches	pass	
+MATRIX	F  pool, forged counter, schema id (default)	15 random walk	pass	
+MATRIX	F  pool, forged counter, schema id (default)	16 residual state	pass	
+MATRIX	F  pool, forged counter, schema id (default)	X17 cookie rewound by pragma	FAIL	node 2: SELECT * FROM z: got Err("no such table: z") want Ok([[Integer(1)]])
+MATRIX	F  pool, forged counter, schema id (default)	X18 ANALYZE, plan only	FAIL	node 2: EXPLAIN QUERY PLAN SELECT id FROM t WHERE a = 1 AND b = 'same': got Ok([[Integer(3), Integer(0), Integer(36), Text("SEARCH t USING INDEX t_a (a=?)")]]) want Ok([[Integer(3), Integer(0), Integer(38), Text("SEARCH t USING INDEX t_b (b=?)")]])
+MATRIX	F  pool, forged counter, schema id (default)	X19 settings changed in closure	FAIL	PRAGMA recursive_triggers = ON leaked to the next user: Ok([[Integer(0)]]) became Ok([[Integer(1)]])
+MATRIX	F  pool, forged counter, schema id (default)	X20 exclusive locking mode set in closure	pass	
+SUMMARY	F  pool, forged counter, schema id (default)	0 of 16 scenarios fail
+MATRIX	G  pool, RESET_CACHE, schema reload	00 data-only siblings	pass	
+MATRIX	G  pool, RESET_CACHE, schema reload	01 siblings, same cookie	pass	
+MATRIX	G  pool, RESET_CACHE, schema reload	02 independent CREATE TABLE	pass	
+MATRIX	G  pool, RESET_CACHE, schema reload	03 DROP and recreate	pass	
+MATRIX	G  pool, RESET_CACHE, schema reload	04 ALTER TABLE	pass	
+MATRIX	G  pool, RESET_CACHE, schema reload	05 divergent indexes	pass	
+MATRIX	G  pool, RESET_CACHE, schema reload	06 views and triggers	pass	
+MATRIX	G  pool, RESET_CACHE, schema reload	07-08 prepared statements	pass	
+MATRIX	G  pool, RESET_CACHE, schema reload	09 DDL rolled back	pass	
+MATRIX	G  pool, RESET_CACHE, schema reload	10 savepoints	pass	
+MATRIX	G  pool, RESET_CACHE, schema reload	11 VACUUM, page size	pass	
+MATRIX	G  pool, RESET_CACHE, schema reload	12 ancestry levels	pass	
+MATRIX	G  pool, RESET_CACHE, schema reload	13 converging migrations	pass	
+MATRIX	G  pool, RESET_CACHE, schema reload	14 concurrent branches	pass	
+MATRIX	G  pool, RESET_CACHE, schema reload	15 random walk	pass	
+MATRIX	G  pool, RESET_CACHE, schema reload	16 residual state	pass	
+MATRIX	G  pool, RESET_CACHE, schema reload	X17 cookie rewound by pragma	pass	
+MATRIX	G  pool, RESET_CACHE, schema reload	X18 ANALYZE, plan only	pass	
+MATRIX	G  pool, RESET_CACHE, schema reload	X19 settings changed in closure	FAIL	PRAGMA recursive_triggers = ON leaked to the next user: Ok([[Integer(0)]]) became Ok([[Integer(1)]])
+MATRIX	G  pool, RESET_CACHE, schema reload	X20 exclusive locking mode set in closure	pass	
+SUMMARY	G  pool, RESET_CACHE, schema reload	0 of 16 scenarios fail
+MATRIX	J  pool, RESET_CACHE, unique cookie	00 data-only siblings	pass	
+MATRIX	J  pool, RESET_CACHE, unique cookie	01 siblings, same cookie	pass	
+MATRIX	J  pool, RESET_CACHE, unique cookie	02 independent CREATE TABLE	FAIL	INSERT INTO n VALUES (5, 6): got Err("table n has 3 columns but 2 values were supplied") want Ok([])
+MATRIX	J  pool, RESET_CACHE, unique cookie	03 DROP and recreate	FAIL	INSERT INTO t VALUES ('again', 2): got Err("table t has 3 columns but 2 values were supplied") want Ok([])
+MATRIX	J  pool, RESET_CACHE, unique cookie	04 ALTER TABLE	pass	
+MATRIX	J  pool, RESET_CACHE, unique cookie	05 divergent indexes	FAIL	CREATE UNIQUE INDEX i ON t(id, a): got Err("index i already exists") want Ok([])
+MATRIX	J  pool, RESET_CACHE, unique cookie	06 views and triggers	pass	
+MATRIX	J  pool, RESET_CACHE, unique cookie	07-08 prepared statements	pass	
+MATRIX	J  pool, RESET_CACHE, unique cookie	09 DDL rolled back	pass	
+MATRIX	J  pool, RESET_CACHE, unique cookie	10 savepoints	pass	
+MATRIX	J  pool, RESET_CACHE, unique cookie	11 VACUUM, page size	pass	
+MATRIX	J  pool, RESET_CACHE, unique cookie	12 ancestry levels	pass	
+MATRIX	J  pool, RESET_CACHE, unique cookie	13 converging migrations	FAIL	apply failed: sqlite: database disk image is malformed
+MATRIX	J  pool, RESET_CACHE, unique cookie	14 concurrent branches	pass	
+MATRIX	J  pool, RESET_CACHE, unique cookie	15 random walk	FAIL	INSERT INTO w0 VALUES ('x'): got Err("table w0 has 2 columns but 1 values were supplied") want Err("no such table: w0")
+MATRIX	J  pool, RESET_CACHE, unique cookie	16 residual state	pass	
+MATRIX	J  pool, RESET_CACHE, unique cookie	X17 cookie rewound by pragma	FAIL	node 2: SELECT * FROM z: got Err("no such table: z") want Ok([[Integer(1)]])
+MATRIX	J  pool, RESET_CACHE, unique cookie	X18 ANALYZE, plan only	FAIL	node 2: EXPLAIN QUERY PLAN SELECT id FROM t WHERE a = 1 AND b = 'same': got Ok([[Integer(3), Integer(0), Integer(36), Text("SEARCH t USING INDEX t_a (a=?)")]]) want Ok([[Integer(3), Integer(0), Integer(38), Text("SEARCH t USING INDEX t_b (b=?)")]])
+MATRIX	J  pool, RESET_CACHE, unique cookie	X19 settings changed in closure	FAIL	PRAGMA recursive_triggers = ON leaked to the next user: Ok([[Integer(0)]]) became Ok([[Integer(1)]])
+MATRIX	J  pool, RESET_CACHE, unique cookie	X20 exclusive locking mode set in closure	pass	
+SUMMARY	J  pool, RESET_CACHE, unique cookie	5 of 16 scenarios fail
+MATRIX	J' pool, forged counter, unique cookie	00 data-only siblings	pass	
+MATRIX	J' pool, forged counter, unique cookie	01 siblings, same cookie	pass	
+MATRIX	J' pool, forged counter, unique cookie	02 independent CREATE TABLE	FAIL	INSERT INTO n VALUES (5, 6): got Err("table n has 3 columns but 2 values were supplied") want Ok([])
+MATRIX	J' pool, forged counter, unique cookie	03 DROP and recreate	FAIL	INSERT INTO t VALUES ('again', 2): got Err("table t has 3 columns but 2 values were supplied") want Ok([])
+MATRIX	J' pool, forged counter, unique cookie	04 ALTER TABLE	pass	
+MATRIX	J' pool, forged counter, unique cookie	05 divergent indexes	FAIL	CREATE UNIQUE INDEX i ON t(id, a): got Err("index i already exists") want Ok([])
+MATRIX	J' pool, forged counter, unique cookie	06 views and triggers	pass	
+MATRIX	J' pool, forged counter, unique cookie	07-08 prepared statements	pass	
+MATRIX	J' pool, forged counter, unique cookie	09 DDL rolled back	pass	
+MATRIX	J' pool, forged counter, unique cookie	10 savepoints	pass	
+MATRIX	J' pool, forged counter, unique cookie	11 VACUUM, page size	pass	
+MATRIX	J' pool, forged counter, unique cookie	12 ancestry levels	pass	
+MATRIX	J' pool, forged counter, unique cookie	13 converging migrations	FAIL	apply failed: sqlite: database disk image is malformed
+MATRIX	J' pool, forged counter, unique cookie	14 concurrent branches	pass	
+MATRIX	J' pool, forged counter, unique cookie	15 random walk	FAIL	INSERT INTO w0 VALUES ('x'): got Err("table w0 has 2 columns but 1 values were supplied") want Err("no such table: w0")
+MATRIX	J' pool, forged counter, unique cookie	16 residual state	pass	
+MATRIX	J' pool, forged counter, unique cookie	X17 cookie rewound by pragma	FAIL	node 2: SELECT * FROM z: got Err("no such table: z") want Ok([[Integer(1)]])
+MATRIX	J' pool, forged counter, unique cookie	X18 ANALYZE, plan only	FAIL	node 2: EXPLAIN QUERY PLAN SELECT id FROM t WHERE a = 1 AND b = 'same': got Ok([[Integer(3), Integer(0), Integer(36), Text("SEARCH t USING INDEX t_a (a=?)")]]) want Ok([[Integer(3), Integer(0), Integer(38), Text("SEARCH t USING INDEX t_b (b=?)")]])
+MATRIX	J' pool, forged counter, unique cookie	X19 settings changed in closure	FAIL	PRAGMA recursive_triggers = ON leaked to the next user: Ok([[Integer(0)]]) became Ok([[Integer(1)]])
+MATRIX	J' pool, forged counter, unique cookie	X20 exclusive locking mode set in closure	pass	
+SUMMARY	J' pool, forged counter, unique cookie	5 of 16 scenarios fail
+MATRIX	K  pool, RESET_CACHE, unique cookie + reload on mismatch	00 data-only siblings	pass	
+MATRIX	K  pool, RESET_CACHE, unique cookie + reload on mismatch	01 siblings, same cookie	pass	
+MATRIX	K  pool, RESET_CACHE, unique cookie + reload on mismatch	02 independent CREATE TABLE	pass	
+MATRIX	K  pool, RESET_CACHE, unique cookie + reload on mismatch	03 DROP and recreate	pass	
+MATRIX	K  pool, RESET_CACHE, unique cookie + reload on mismatch	04 ALTER TABLE	pass	
+MATRIX	K  pool, RESET_CACHE, unique cookie + reload on mismatch	05 divergent indexes	pass	
+MATRIX	K  pool, RESET_CACHE, unique cookie + reload on mismatch	06 views and triggers	pass	
+MATRIX	K  pool, RESET_CACHE, unique cookie + reload on mismatch	07-08 prepared statements	pass	
+MATRIX	K  pool, RESET_CACHE, unique cookie + reload on mismatch	09 DDL rolled back	pass	
+MATRIX	K  pool, RESET_CACHE, unique cookie + reload on mismatch	10 savepoints	pass	
+MATRIX	K  pool, RESET_CACHE, unique cookie + reload on mismatch	11 VACUUM, page size	pass	
+MATRIX	K  pool, RESET_CACHE, unique cookie + reload on mismatch	12 ancestry levels	pass	
+MATRIX	K  pool, RESET_CACHE, unique cookie + reload on mismatch	13 converging migrations	pass	
+MATRIX	K  pool, RESET_CACHE, unique cookie + reload on mismatch	14 concurrent branches	pass	
+MATRIX	K  pool, RESET_CACHE, unique cookie + reload on mismatch	15 random walk	pass	
+MATRIX	K  pool, RESET_CACHE, unique cookie + reload on mismatch	16 residual state	pass	
+MATRIX	K  pool, RESET_CACHE, unique cookie + reload on mismatch	X17 cookie rewound by pragma	FAIL	node 2: SELECT * FROM z: got Err("no such table: z") want Ok([[Integer(1)]])
+MATRIX	K  pool, RESET_CACHE, unique cookie + reload on mismatch	X18 ANALYZE, plan only	FAIL	node 2: EXPLAIN QUERY PLAN SELECT id FROM t WHERE a = 1 AND b = 'same': got Ok([[Integer(3), Integer(0), Integer(36), Text("SEARCH t USING INDEX t_a (a=?)")]]) want Ok([[Integer(3), Integer(0), Integer(38), Text("SEARCH t USING INDEX t_b (b=?)")]])
+MATRIX	K  pool, RESET_CACHE, unique cookie + reload on mismatch	X19 settings changed in closure	FAIL	PRAGMA recursive_triggers = ON leaked to the next user: Ok([[Integer(0)]]) became Ok([[Integer(1)]])
+MATRIX	K  pool, RESET_CACHE, unique cookie + reload on mismatch	X20 exclusive locking mode set in closure	pass	
+SUMMARY	K  pool, RESET_CACHE, unique cookie + reload on mismatch	0 of 16 scenarios fail
+MATRIX	H  pool, RESET_CACHE, schema content hash	00 data-only siblings	pass	
+MATRIX	H  pool, RESET_CACHE, schema content hash	01 siblings, same cookie	pass	
+MATRIX	H  pool, RESET_CACHE, schema content hash	02 independent CREATE TABLE	pass	
+MATRIX	H  pool, RESET_CACHE, schema content hash	03 DROP and recreate	pass	
+MATRIX	H  pool, RESET_CACHE, schema content hash	04 ALTER TABLE	pass	
+MATRIX	H  pool, RESET_CACHE, schema content hash	05 divergent indexes	pass	
+MATRIX	H  pool, RESET_CACHE, schema content hash	06 views and triggers	pass	
+MATRIX	H  pool, RESET_CACHE, schema content hash	07-08 prepared statements	pass	
+MATRIX	H  pool, RESET_CACHE, schema content hash	09 DDL rolled back	pass	
+MATRIX	H  pool, RESET_CACHE, schema content hash	10 savepoints	pass	
+MATRIX	H  pool, RESET_CACHE, schema content hash	11 VACUUM, page size	pass	
+MATRIX	H  pool, RESET_CACHE, schema content hash	12 ancestry levels	pass	
+MATRIX	H  pool, RESET_CACHE, schema content hash	13 converging migrations	pass	
+MATRIX	H  pool, RESET_CACHE, schema content hash	14 concurrent branches	pass	
+MATRIX	H  pool, RESET_CACHE, schema content hash	15 random walk	pass	
+MATRIX	H  pool, RESET_CACHE, schema content hash	16 residual state	pass	
+MATRIX	H  pool, RESET_CACHE, schema content hash	X17 cookie rewound by pragma	FAIL	node 2: SELECT * FROM z: got Err("no such table: z") want Ok([[Integer(1)]])
+MATRIX	H  pool, RESET_CACHE, schema content hash	X18 ANALYZE, plan only	FAIL	node 2: EXPLAIN QUERY PLAN SELECT id FROM t WHERE a = 1 AND b = 'same': got Ok([[Integer(3), Integer(0), Integer(36), Text("SEARCH t USING INDEX t_a (a=?)")]]) want Ok([[Integer(3), Integer(0), Integer(38), Text("SEARCH t USING INDEX t_b (b=?)")]])
+MATRIX	H  pool, RESET_CACHE, schema content hash	X19 settings changed in closure	FAIL	PRAGMA recursive_triggers = ON leaked to the next user: Ok([[Integer(0)]]) became Ok([[Integer(1)]])
+MATRIX	H  pool, RESET_CACHE, schema content hash	X20 exclusive locking mode set in closure	pass	
+SUMMARY	H  pool, RESET_CACHE, schema content hash	0 of 16 scenarios fail
+MATRIX	L  pool, RESET_CACHE, schema id + reload on mismatch	00 data-only siblings	pass	
+MATRIX	L  pool, RESET_CACHE, schema id + reload on mismatch	01 siblings, same cookie	pass	
+MATRIX	L  pool, RESET_CACHE, schema id + reload on mismatch	02 independent CREATE TABLE	pass	
+MATRIX	L  pool, RESET_CACHE, schema id + reload on mismatch	03 DROP and recreate	pass	
+MATRIX	L  pool, RESET_CACHE, schema id + reload on mismatch	04 ALTER TABLE	pass	
+MATRIX	L  pool, RESET_CACHE, schema id + reload on mismatch	05 divergent indexes	pass	
+MATRIX	L  pool, RESET_CACHE, schema id + reload on mismatch	06 views and triggers	pass	
+MATRIX	L  pool, RESET_CACHE, schema id + reload on mismatch	07-08 prepared statements	pass	
+MATRIX	L  pool, RESET_CACHE, schema id + reload on mismatch	09 DDL rolled back	pass	
+MATRIX	L  pool, RESET_CACHE, schema id + reload on mismatch	10 savepoints	pass	
+MATRIX	L  pool, RESET_CACHE, schema id + reload on mismatch	11 VACUUM, page size	pass	
+MATRIX	L  pool, RESET_CACHE, schema id + reload on mismatch	12 ancestry levels	pass	
+MATRIX	L  pool, RESET_CACHE, schema id + reload on mismatch	13 converging migrations	pass	
+MATRIX	L  pool, RESET_CACHE, schema id + reload on mismatch	14 concurrent branches	pass	
+MATRIX	L  pool, RESET_CACHE, schema id + reload on mismatch	15 random walk	pass	
+MATRIX	L  pool, RESET_CACHE, schema id + reload on mismatch	16 residual state	pass	
+MATRIX	L  pool, RESET_CACHE, schema id + reload on mismatch	X17 cookie rewound by pragma	FAIL	node 2: SELECT * FROM z: got Err("no such table: z") want Ok([[Integer(1)]])
+MATRIX	L  pool, RESET_CACHE, schema id + reload on mismatch	X18 ANALYZE, plan only	FAIL	node 2: EXPLAIN QUERY PLAN SELECT id FROM t WHERE a = 1 AND b = 'same': got Ok([[Integer(3), Integer(0), Integer(36), Text("SEARCH t USING INDEX t_a (a=?)")]]) want Ok([[Integer(3), Integer(0), Integer(38), Text("SEARCH t USING INDEX t_b (b=?)")]])
+MATRIX	L  pool, RESET_CACHE, schema id + reload on mismatch	X19 settings changed in closure	FAIL	PRAGMA recursive_triggers = ON leaked to the next user: Ok([[Integer(0)]]) became Ok([[Integer(1)]])
+MATRIX	L  pool, RESET_CACHE, schema id + reload on mismatch	X20 exclusive locking mode set in closure	pass	
+SUMMARY	L  pool, RESET_CACHE, schema id + reload on mismatch	0 of 16 scenarios fail
+MATRIX	L16 as L with a pool of 16	00 data-only siblings	pass	
+MATRIX	L16 as L with a pool of 16	01 siblings, same cookie	pass	
+MATRIX	L16 as L with a pool of 16	02 independent CREATE TABLE	pass	
+MATRIX	L16 as L with a pool of 16	03 DROP and recreate	pass	
+MATRIX	L16 as L with a pool of 16	04 ALTER TABLE	pass	
+MATRIX	L16 as L with a pool of 16	05 divergent indexes	pass	
+MATRIX	L16 as L with a pool of 16	06 views and triggers	pass	
+MATRIX	L16 as L with a pool of 16	07-08 prepared statements	pass	
+MATRIX	L16 as L with a pool of 16	09 DDL rolled back	pass	
+MATRIX	L16 as L with a pool of 16	10 savepoints	pass	
+MATRIX	L16 as L with a pool of 16	11 VACUUM, page size	pass	
+MATRIX	L16 as L with a pool of 16	12 ancestry levels	pass	
+MATRIX	L16 as L with a pool of 16	13 converging migrations	pass	
+MATRIX	L16 as L with a pool of 16	14 concurrent branches	pass	
+MATRIX	L16 as L with a pool of 16	15 random walk	pass	
+MATRIX	L16 as L with a pool of 16	16 residual state	pass	
+MATRIX	L16 as L with a pool of 16	X17 cookie rewound by pragma	FAIL	node 2: SELECT * FROM z: got Err("no such table: z") want Ok([[Integer(1)]])
+MATRIX	L16 as L with a pool of 16	X18 ANALYZE, plan only	FAIL	node 2: EXPLAIN QUERY PLAN SELECT id FROM t WHERE a = 1 AND b = 'same': got Ok([[Integer(3), Integer(0), Integer(36), Text("SEARCH t USING INDEX t_a (a=?)")]]) want Ok([[Integer(3), Integer(0), Integer(38), Text("SEARCH t USING INDEX t_b (b=?)")]])
+MATRIX	L16 as L with a pool of 16	X19 settings changed in closure	FAIL	PRAGMA recursive_triggers = ON leaked to the next user: Ok([[Integer(0)]]) became Ok([[Integer(1)]])
+MATRIX	L16 as L with a pool of 16	X20 exclusive locking mode set in closure	pass	
+SUMMARY	L16 as L with a pool of 16	0 of 16 scenarios fail
+MATRIX	G16 as G with a pool of 16	00 data-only siblings	pass	
+MATRIX	G16 as G with a pool of 16	01 siblings, same cookie	pass	
+MATRIX	G16 as G with a pool of 16	02 independent CREATE TABLE	pass	
+MATRIX	G16 as G with a pool of 16	03 DROP and recreate	pass	
+MATRIX	G16 as G with a pool of 16	04 ALTER TABLE	pass	
+MATRIX	G16 as G with a pool of 16	05 divergent indexes	pass	
+MATRIX	G16 as G with a pool of 16	06 views and triggers	pass	
+MATRIX	G16 as G with a pool of 16	07-08 prepared statements	pass	
+MATRIX	G16 as G with a pool of 16	09 DDL rolled back	pass	
+MATRIX	G16 as G with a pool of 16	10 savepoints	pass	
+MATRIX	G16 as G with a pool of 16	11 VACUUM, page size	pass	
+MATRIX	G16 as G with a pool of 16	12 ancestry levels	pass	
+MATRIX	G16 as G with a pool of 16	13 converging migrations	pass	
+MATRIX	G16 as G with a pool of 16	14 concurrent branches	pass	
+MATRIX	G16 as G with a pool of 16	15 random walk	pass	
+MATRIX	G16 as G with a pool of 16	16 residual state	pass	
+MATRIX	G16 as G with a pool of 16	X17 cookie rewound by pragma	pass	
+MATRIX	G16 as G with a pool of 16	X18 ANALYZE, plan only	pass	
+MATRIX	G16 as G with a pool of 16	X19 settings changed in closure	FAIL	PRAGMA recursive_triggers = ON leaked to the next user: Ok([[Integer(0)]]) became Ok([[Integer(1)]])
+MATRIX	G16 as G with a pool of 16	X20 exclusive locking mode set in closure	pass	
+SUMMARY	G16 as G with a pool of 16	0 of 16 scenarios fail
+MATRIX	K16 as K with a pool of 16	00 data-only siblings	pass	
+MATRIX	K16 as K with a pool of 16	01 siblings, same cookie	pass	
+MATRIX	K16 as K with a pool of 16	02 independent CREATE TABLE	pass	
+MATRIX	K16 as K with a pool of 16	03 DROP and recreate	pass	
+MATRIX	K16 as K with a pool of 16	04 ALTER TABLE	pass	
+MATRIX	K16 as K with a pool of 16	05 divergent indexes	pass	
+MATRIX	K16 as K with a pool of 16	06 views and triggers	pass	
+MATRIX	K16 as K with a pool of 16	07-08 prepared statements	pass	
+MATRIX	K16 as K with a pool of 16	09 DDL rolled back	pass	
+MATRIX	K16 as K with a pool of 16	10 savepoints	pass	
+MATRIX	K16 as K with a pool of 16	11 VACUUM, page size	pass	
+MATRIX	K16 as K with a pool of 16	12 ancestry levels	pass	
+MATRIX	K16 as K with a pool of 16	13 converging migrations	pass	
+MATRIX	K16 as K with a pool of 16	14 concurrent branches	pass	
+MATRIX	K16 as K with a pool of 16	15 random walk	pass	
+MATRIX	K16 as K with a pool of 16	16 residual state	pass	
+MATRIX	K16 as K with a pool of 16	X17 cookie rewound by pragma	FAIL	node 2: SELECT * FROM z: got Err("no such table: z") want Ok([[Integer(1)]])
+MATRIX	K16 as K with a pool of 16	X18 ANALYZE, plan only	FAIL	node 2: EXPLAIN QUERY PLAN SELECT id FROM t WHERE a = 1 AND b = 'same': got Ok([[Integer(3), Integer(0), Integer(36), Text("SEARCH t USING INDEX t_a (a=?)")]]) want Ok([[Integer(3), Integer(0), Integer(38), Text("SEARCH t USING INDEX t_b (b=?)")]])
+MATRIX	K16 as K with a pool of 16	X19 settings changed in closure	FAIL	PRAGMA recursive_triggers = ON leaked to the next user: Ok([[Integer(0)]]) became Ok([[Integer(1)]])
+MATRIX	K16 as K with a pool of 16	X20 exclusive locking mode set in closure	pass	
+SUMMARY	K16 as K with a pool of 16	0 of 16 scenarios fail
+MATRIX	H16 as H with a pool of 16	00 data-only siblings	pass	
+MATRIX	H16 as H with a pool of 16	01 siblings, same cookie	pass	
+MATRIX	H16 as H with a pool of 16	02 independent CREATE TABLE	pass	
+MATRIX	H16 as H with a pool of 16	03 DROP and recreate	pass	
+MATRIX	H16 as H with a pool of 16	04 ALTER TABLE	pass	
+MATRIX	H16 as H with a pool of 16	05 divergent indexes	pass	
+MATRIX	H16 as H with a pool of 16	06 views and triggers	pass	
+MATRIX	H16 as H with a pool of 16	07-08 prepared statements	pass	
+MATRIX	H16 as H with a pool of 16	09 DDL rolled back	pass	
+MATRIX	H16 as H with a pool of 16	10 savepoints	pass	
+MATRIX	H16 as H with a pool of 16	11 VACUUM, page size	pass	
+MATRIX	H16 as H with a pool of 16	12 ancestry levels	pass	
+MATRIX	H16 as H with a pool of 16	13 converging migrations	pass	
+MATRIX	H16 as H with a pool of 16	14 concurrent branches	pass	
+MATRIX	H16 as H with a pool of 16	15 random walk	pass	
+MATRIX	H16 as H with a pool of 16	16 residual state	pass	
+MATRIX	H16 as H with a pool of 16	X17 cookie rewound by pragma	FAIL	node 2: SELECT * FROM z: got Err("no such table: z") want Ok([[Integer(1)]])
+MATRIX	H16 as H with a pool of 16	X18 ANALYZE, plan only	FAIL	node 2: EXPLAIN QUERY PLAN SELECT id FROM t WHERE a = 1 AND b = 'same': got Ok([[Integer(3), Integer(0), Integer(36), Text("SEARCH t USING INDEX t_a (a=?)")]]) want Ok([[Integer(3), Integer(0), Integer(38), Text("SEARCH t USING INDEX t_b (b=?)")]])
+MATRIX	H16 as H with a pool of 16	X19 settings changed in closure	FAIL	PRAGMA recursive_triggers = ON leaked to the next user: Ok([[Integer(0)]]) became Ok([[Integer(1)]])
+MATRIX	H16 as H with a pool of 16	X20 exclusive locking mode set in closure	pass	
+SUMMARY	H16 as H with a pool of 16	0 of 16 scenarios fail
+MATRIX	E16 as E with a pool of 16	00 data-only siblings	pass	
+MATRIX	E16 as E with a pool of 16	01 siblings, same cookie	pass	
+MATRIX	E16 as E with a pool of 16	02 independent CREATE TABLE	pass	
+MATRIX	E16 as E with a pool of 16	03 DROP and recreate	pass	
+MATRIX	E16 as E with a pool of 16	04 ALTER TABLE	pass	
+MATRIX	E16 as E with a pool of 16	05 divergent indexes	pass	
+MATRIX	E16 as E with a pool of 16	06 views and triggers	pass	
+MATRIX	E16 as E with a pool of 16	07-08 prepared statements	pass	
+MATRIX	E16 as E with a pool of 16	09 DDL rolled back	pass	
+MATRIX	E16 as E with a pool of 16	10 savepoints	pass	
+MATRIX	E16 as E with a pool of 16	11 VACUUM, page size	pass	
+MATRIX	E16 as E with a pool of 16	12 ancestry levels	pass	
+MATRIX	E16 as E with a pool of 16	13 converging migrations	pass	
+MATRIX	E16 as E with a pool of 16	14 concurrent branches	pass	
+MATRIX	E16 as E with a pool of 16	15 random walk	pass	
+MATRIX	E16 as E with a pool of 16	16 residual state	pass	
+MATRIX	E16 as E with a pool of 16	X17 cookie rewound by pragma	FAIL	node 2: SELECT * FROM z: got Err("no such table: z") want Ok([[Integer(1)]])
+MATRIX	E16 as E with a pool of 16	X18 ANALYZE, plan only	FAIL	node 2: EXPLAIN QUERY PLAN SELECT id FROM t WHERE a = 1 AND b = 'same': got Ok([[Integer(3), Integer(0), Integer(36), Text("SEARCH t USING INDEX t_a (a=?)")]]) want Ok([[Integer(3), Integer(0), Integer(38), Text("SEARCH t USING INDEX t_b (b=?)")]])
+MATRIX	E16 as E with a pool of 16	X19 settings changed in closure	FAIL	PRAGMA recursive_triggers = ON leaked to the next user: Ok([[Integer(0)]]) became Ok([[Integer(1)]])
+MATRIX	E16 as E with a pool of 16	X20 exclusive locking mode set in closure	pass	
+SUMMARY	E16 as E with a pool of 16	0 of 16 scenarios fail
+MATRIX	F16 as F with a pool of 16	00 data-only siblings	pass	
+MATRIX	F16 as F with a pool of 16	01 siblings, same cookie	pass	
+MATRIX	F16 as F with a pool of 16	02 independent CREATE TABLE	pass	
+MATRIX	F16 as F with a pool of 16	03 DROP and recreate	pass	
+MATRIX	F16 as F with a pool of 16	04 ALTER TABLE	pass	
+MATRIX	F16 as F with a pool of 16	05 divergent indexes	pass	
+MATRIX	F16 as F with a pool of 16	06 views and triggers	pass	
+MATRIX	F16 as F with a pool of 16	07-08 prepared statements	pass	
+MATRIX	F16 as F with a pool of 16	09 DDL rolled back	pass	
+MATRIX	F16 as F with a pool of 16	10 savepoints	pass	
+MATRIX	F16 as F with a pool of 16	11 VACUUM, page size	pass	
+MATRIX	F16 as F with a pool of 16	12 ancestry levels	pass	
+MATRIX	F16 as F with a pool of 16	13 converging migrations	pass	
+MATRIX	F16 as F with a pool of 16	14 concurrent branches	pass	
+MATRIX	F16 as F with a pool of 16	15 random walk	pass	
+MATRIX	F16 as F with a pool of 16	16 residual state	pass	
+MATRIX	F16 as F with a pool of 16	X17 cookie rewound by pragma	FAIL	node 2: SELECT * FROM z: got Err("no such table: z") want Ok([[Integer(1)]])
+MATRIX	F16 as F with a pool of 16	X18 ANALYZE, plan only	FAIL	node 2: EXPLAIN QUERY PLAN SELECT id FROM t WHERE a = 1 AND b = 'same': got Ok([[Integer(3), Integer(0), Integer(36), Text("SEARCH t USING INDEX t_a (a=?)")]]) want Ok([[Integer(3), Integer(0), Integer(38), Text("SEARCH t USING INDEX t_b (b=?)")]])
+MATRIX	F16 as F with a pool of 16	X19 settings changed in closure	FAIL	PRAGMA recursive_triggers = ON leaked to the next user: Ok([[Integer(0)]]) became Ok([[Integer(1)]])
+MATRIX	F16 as F with a pool of 16	X20 exclusive locking mode set in closure	pass	
+SUMMARY	F16 as F with a pool of 16	0 of 16 scenarios fail
+MATRIX	J16 as J with a pool of 16	00 data-only siblings	pass	
+MATRIX	J16 as J with a pool of 16	01 siblings, same cookie	pass	
+MATRIX	J16 as J with a pool of 16	02 independent CREATE TABLE	FAIL	INSERT INTO n VALUES (5, 6): got Err("table n has 3 columns but 2 values were supplied") want Ok([])
+MATRIX	J16 as J with a pool of 16	03 DROP and recreate	FAIL	INSERT INTO t VALUES ('again', 2): got Err("table t has 3 columns but 2 values were supplied") want Ok([])
+MATRIX	J16 as J with a pool of 16	04 ALTER TABLE	pass	
+MATRIX	J16 as J with a pool of 16	05 divergent indexes	FAIL	CREATE UNIQUE INDEX i ON t(id, a): got Err("index i already exists") want Ok([])
+MATRIX	J16 as J with a pool of 16	06 views and triggers	pass	
+MATRIX	J16 as J with a pool of 16	07-08 prepared statements	pass	
+MATRIX	J16 as J with a pool of 16	09 DDL rolled back	pass	
+MATRIX	J16 as J with a pool of 16	10 savepoints	pass	
+MATRIX	J16 as J with a pool of 16	11 VACUUM, page size	pass	
+MATRIX	J16 as J with a pool of 16	12 ancestry levels	pass	
+MATRIX	J16 as J with a pool of 16	13 converging migrations	FAIL	apply failed: sqlite: database disk image is malformed
+MATRIX	J16 as J with a pool of 16	14 concurrent branches	pass	
+MATRIX	J16 as J with a pool of 16	15 random walk	FAIL	INSERT INTO w0 VALUES ('x'): got Err("table w0 has 2 columns but 1 values were supplied") want Err("no such table: w0")
+MATRIX	J16 as J with a pool of 16	16 residual state	pass	
+MATRIX	J16 as J with a pool of 16	X17 cookie rewound by pragma	FAIL	node 2: SELECT * FROM z: got Err("no such table: z") want Ok([[Integer(1)]])
+MATRIX	J16 as J with a pool of 16	X18 ANALYZE, plan only	FAIL	node 2: EXPLAIN QUERY PLAN SELECT id FROM t WHERE a = 1 AND b = 'same': got Ok([[Integer(3), Integer(0), Integer(36), Text("SEARCH t USING INDEX t_a (a=?)")]]) want Ok([[Integer(3), Integer(0), Integer(38), Text("SEARCH t USING INDEX t_b (b=?)")]])
+MATRIX	J16 as J with a pool of 16	X19 settings changed in closure	FAIL	PRAGMA recursive_triggers = ON leaked to the next user: Ok([[Integer(0)]]) became Ok([[Integer(1)]])
+MATRIX	J16 as J with a pool of 16	X20 exclusive locking mode set in closure	pass	
+SUMMARY	J16 as J with a pool of 16	5 of 16 scenarios fail
+MATRIX	C16 as C with a pool of 16	00 data-only siblings	pass	
+MATRIX	C16 as C with a pool of 16	01 siblings, same cookie	FAIL	node 2: SELECT * FROM x: got Ok([[Real(2.5), Null]]) want Err("no such table: x")
+MATRIX	C16 as C with a pool of 16	02 independent CREATE TABLE	FAIL	INSERT INTO n VALUES (5, 6): got Err("table n has 3 columns but 2 values were supplied") want Ok([])
+MATRIX	C16 as C with a pool of 16	03 DROP and recreate	FAIL	INSERT INTO t VALUES ('again', 2): got Err("table t has 3 columns but 2 values were supplied") want Ok([])
+MATRIX	C16 as C with a pool of 16	04 ALTER TABLE	FAIL	UPDATE t SET c = id WHERE id < 5: got Err("no such column: c") want Ok([])
+MATRIX	C16 as C with a pool of 16	05 divergent indexes	FAIL	CREATE UNIQUE INDEX i ON t(id, a): got Err("index i already exists") want Ok([])
+MATRIX	C16 as C with a pool of 16	06 views and triggers	FAIL	node 7: SELECT * FROM v ORDER BY 1: got Ok([[Integer(-1), Integer(1)], [Integer(0), Integer(11)], [Integer(1), Integer(12)], [Integer(2), Integer(12)], [Integer(3), Integer(12)], [Integer(4), Integer( want Ok([[Integer(0), Integer(11)], [Integer(1), Integer(12)], [Integer(2), Integer(12)], [Integer(3), Integer(12)], [Integer(4), Integer(13)], [Integer(5), Integer(
+MATRIX	C16 as C with a pool of 16	07-08 prepared statements	FAIL	node 2: SELECT * FROM p: got Ok([[Integer(10), Null]]) want Ok([[Integer(10)]])
+MATRIX	C16 as C with a pool of 16	09 DDL rolled back	FAIL	node 2: SELECT * FROM kept: got Ok([]) want Err("no such table: kept")
+MATRIX	C16 as C with a pool of 16	10 savepoints	pass	
+MATRIX	C16 as C with a pool of 16	11 VACUUM, page size	FAIL	apply failed: sqlite: database disk image is malformed
+MATRIX	C16 as C with a pool of 16	12 ancestry levels	FAIL	node 45: SELECT * FROM d0_0: got Err("no such table: d0_0") want Ok([[Integer(0), Integer(0)]])
+MATRIX	C16 as C with a pool of 16	13 converging migrations	FAIL	apply failed: sqlite: database disk image is malformed
+MATRIX	C16 as C with a pool of 16	14 concurrent branches	FAIL	node 2: SELECT * FROM "c0" ORDER BY 1: got Err("no such table: c0") want Ok([[Integer(0), Integer(0)]])
+MATRIX	C16 as C with a pool of 16	15 random walk	FAIL	INSERT INTO w0 VALUES ('x'): got Err("table w0 has 2 columns but 1 values were supplied") want Err("no such table: w0")
+MATRIX	C16 as C with a pool of 16	16 residual state	pass	
+MATRIX	C16 as C with a pool of 16	X17 cookie rewound by pragma	FAIL	node 2: SELECT * FROM z: got Err("no such table: z") want Ok([[Integer(1)]])
+MATRIX	C16 as C with a pool of 16	X18 ANALYZE, plan only	FAIL	node 2: EXPLAIN QUERY PLAN SELECT id FROM t WHERE a = 1 AND b = 'same': got Ok([[Integer(3), Integer(0), Integer(36), Text("SEARCH t USING INDEX t_a (a=?)")]]) want Ok([[Integer(3), Integer(0), Integer(38), Text("SEARCH t USING INDEX t_b (b=?)")]])
+MATRIX	C16 as C with a pool of 16	X19 settings changed in closure	FAIL	PRAGMA recursive_triggers = ON leaked to the next user: Ok([[Integer(0)]]) became Ok([[Integer(1)]])
+MATRIX	C16 as C with a pool of 16	X20 exclusive locking mode set in closure	pass	
+SUMMARY	C16 as C with a pool of 16	13 of 16 scenarios fail

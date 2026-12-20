@@ -1,0 +1,251 @@
+# forklite
+
+A Rust library that gives you an in-memory SQLite database you can fork in
+microseconds. A fork is a full, independent copy of the database as far as
+SQL can tell, but it shares every unchanged page with its origin, so its cost
+does not depend on how big the database is.
+
+## What it is for
+
+Programs that explore many possible futures of the same data and keep only
+some of them:
+
+- A planner or solver that tries a hundred next moves from the current
+  state, scores each result with a query, and continues from the best few
+  (beam search, Monte Carlo tree search, best-first search).
+- A simulation that branches at every decision and compares the outcomes.
+- Tests that all start from the same preloaded database, commit freely, and
+  run in parallel.
+
+With stock SQLite the choices are to copy the database for every branch,
+which is slow and takes memory in proportion to its size, or to use
+savepoints, which only work for one branch at a time. forklite keeps
+thousands of versions alive at once: ten thousand versions of a 1 GB
+database, each a few rows away from its parent, fit in 1.55 GiB.
+
+**Status: research prototype.** Everything lives in memory: no durability,
+no network, no server, no merging of branches. The API will change. The
+engine is unmodified SQLite, bundled through `rusqlite`, so SQL, JSON and
+FTS5 behave as usual. Tested and measured on Windows and Linux.
+
+## Install
+
+forklite is not on crates.io yet. Add it as a git dependency:
+
+```toml
+[dependencies]
+forklite = { git = "https://github.com/rzz0/forklite" }
+```
+
+It needs Rust 1.89 or later and a C compiler, because SQLite is built from
+source (the MSVC build tools on Windows, `gcc` or `clang` elsewhere).
+`rusqlite` is re-exported as `forklite::rusqlite`, so you do not need to
+depend on it yourself.
+
+## Quickstart
+
+```rust
+use forklite::rusqlite::Connection;
+use forklite::{Db, Error, Options};
+
+fn main() -> Result<(), Error> {
+    let db = Db::new(Options::default())?;
+    let (_, base) = db.head().apply(|tx| {
+        tx.execute_batch(
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER);
+             INSERT INTO t VALUES (1, 10);",
+        )
+    })?;
+
+    // Two branches from the same snapshot. Neither sees the other.
+    let (_, a) = base.apply(|tx| tx.execute("UPDATE t SET v = v + 1", []))?;
+    let (_, b) = base.apply(|tx| tx.execute("UPDATE t SET v = v * 5", []))?;
+
+    let v = |c: &Connection| c.query_row("SELECT v FROM t", [], |r| r.get::<_, i64>(0));
+    assert_eq!((base.read(v)?, a.read(v)?, b.read(v)?), (10, 11, 50));
+
+    // The winner becomes the head. The other branch is dropped like any value.
+    db.promote(&b);
+    Ok(())
+}
+```
+
+What that program built:
+
+```mermaid
+flowchart LR
+    base["base<br/>v = 10"] -->|"apply: v + 1"| a["a<br/>v = 11"]
+    base -->|"apply: v * 5"| b["b<br/>v = 50"]
+    b -.->|promote| head(["head of db"])
+```
+
+To start from an existing database file, use `Db::import_file("app.db", ..)`.
+Any snapshot can be written back to a file with `snapshot.export_file(..)`.
+
+Two complete searches come with the repository. From a checkout:
+
+```sh
+cargo run --release -p forklite --example beam
+cargo run --release -p forklite --example mcts
+```
+
+## How it works
+
+The database is stored as a tree of 4 KiB pages instead of one block of
+memory. A snapshot is a pointer to the root of such a tree. A fork starts
+with the same root and copies only the pages it writes, plus the short path
+of tree nodes that leads to them; everything else stays shared. Dropping a
+snapshot frees the pages that no other snapshot uses.
+
+SQLite itself is not modified. It reads and writes through a small virtual
+file system that serves pages from the tree, so it sees an ordinary database
+file.
+
+Opening a SQLite connection costs far more than the fork does, because every
+new connection reads and parses the schema. So `apply` and `read` take
+connections from a pool and point them at the snapshot they are asked to
+work on. Doing that safely is the subtle part of the library, and
+[docs/correctness.md](docs/correctness.md) explains it.
+
+## The model
+
+- **`Db`** is a named pointer to the current snapshot, the *head*. Use it
+  when several parts of a program need to agree on which version is current.
+- **`Snapshot`** is an immutable version of the whole database. It is a
+  value: clone it, send it to another thread, keep it in your search tree,
+  drop it.
+- **`Fork`** is a writable private copy with its own SQLite connection, for
+  when you want to hold a connection across several steps.
+
+| Call | What it does |
+|---|---|
+| `snapshot.apply(\|tx\| ..)` | Fork, run the closure in one transaction, commit. Returns the closure's result and the new snapshot. If the closure fails, nothing is kept. |
+| `snapshot.read(\|conn\| ..)` | Run the closure on a private copy and throw away whatever it writes. |
+| `snapshot.fork()` | Open a `Fork` with a dedicated connection. |
+| `db.promote(&snapshot)` | Make a snapshot the head. Readers see the old head or the new one, never a mixture. |
+| `db.compare_and_promote(&expected, &winner)` | Promote only if the head is still `expected`; otherwise get the head that won. |
+
+There is no merge. Two branches that both matter have to be reconciled by
+your program, usually by replaying one of them on top of the other.
+
+## What it costs
+
+One *step* below is: fork a snapshot, run 5 reads and 2 updates in a
+transaction, keep the result as a new snapshot.
+
+| | forklite | Copying the database (`sqlite3_serialize`) |
+|---|---|---|
+| Read one row of any snapshot, 1 GB | 2.3 µs | 158 ms |
+| One step, 100 MB | 25 µs | 13 ms for the copy alone |
+| Tree search, 100 MB, 1,000 snapshots alive | 24,300 steps/s in 193 MiB | 49 steps/s; would need about 100 GiB |
+| Tree search, 1 GB, 10,000 snapshots alive | 19,500 steps/s in 1.55 GiB | does not fit |
+| Same search on six threads, 100 MB | 109,000 steps/s | |
+| Memory per snapshot that changed 10 rows | 131 KiB | the whole database |
+
+AMD Ryzen 5 5600X, Windows 11, median of three runs; on Linux the forklite
+column is 3 to 26% faster. [docs/benchmarks.md](docs/benchmarks.md) has every
+number, where the time of a step goes, and how to reproduce it.
+
+## When to use it
+
+- **You need many versions alive at the same time.** Breadth-first, beam and
+  Monte Carlo tree search all keep a frontier of states and come back to
+  them.
+- **The database is large compared with what one step changes.** A step
+  costs 25 µs at 100 MB and 32 µs at 1 GB, and a snapshot takes memory only
+  for the pages it changed.
+- **Steps are short.** A step that does microseconds to a few milliseconds
+  of work outside the database is where a 25 µs fork matters.
+- **Several threads explore from the same state.** Snapshots are shared
+  between threads without copying.
+- **Tests commit, use several connections, or run in parallel** from one
+  preloaded state.
+
+## When not to use it
+
+- **Each step calls an LLM or a network service, and you keep few
+  versions.** Against seconds per step, microseconds do not show: already at
+  10 ms per step the connection pool is worth about 1%. What remains is the
+  memory saved by sharing pages, which needs many versions of a large
+  database to matter.
+- **You only need a clean database for each test.** `BEGIN` and `ROLLBACK`
+  on one connection are 7 to 17% cheaper than a fork that is thrown away.
+- **Most steps change the schema.** The connection pool only helps while
+  branches share a schema; with 5% of the steps running `CREATE` or `DROP`,
+  most of the speed is gone.
+- **Your search is depth-first on one thread.** `SAVEPOINT` and
+  `ROLLBACK TO` already do that at comparable speed.
+- **You need the data to survive a crash**, or you need to merge branches.
+- **Your database is a few megabytes and you keep a handful of versions.**
+  Copying it with `sqlite3_serialize` is simple and fast enough.
+
+## Rules for closures
+
+`apply` and `read` run your closure on a pooled connection that other
+snapshots used before and will use after. Three things follow:
+
+- Do not change connection settings inside a closure (pragmas, registered
+  functions). Put that in `Options::on_connect`, which runs once per
+  connection:
+
+  ```rust
+  use std::sync::Arc;
+  use forklite::{Db, Error, Options};
+
+  fn open() -> Result<Db, Error> {
+      Db::new(Options {
+          on_connect: Some(Arc::new(|conn| conn.execute_batch("PRAGMA foreign_keys=ON"))),
+          ..Options::default()
+      })
+  }
+  ```
+
+- `changes()` may still report the last statement of the previous user.
+- Temporary tables and attached databases work, but a connection that has
+  them is closed instead of reused.
+
+`Snapshot::fork` gives you a connection of your own with none of these rules.
+
+## Limits
+
+- One writer per fork; a fork is not shared between threads.
+- Maximum database size 512 GiB. WAL-mode files must be converted before
+  import (`PRAGMA journal_mode=DELETE`).
+- Connection reuse is checked against independent copies by a test suite,
+  not proved. Two known gaps: setting `PRAGMA schema_version` by hand inside
+  a closure can make two different schemas look alike to the pool, and after
+  a repeated `ANALYZE` a reused connection may keep older statistics (query
+  plans differ, results do not).
+- Cache invalidation relies on how SQLite's pager detects outside changes.
+  Rerun the tests after any SQLite upgrade.
+
+## Related work
+
+The idea is not new. The `vfs/mvcc` package of
+[ncruces/go-sqlite3](https://github.com/ncruces/go-sqlite3) offers the same
+kind of fork for Go, just as fast and in about the same memory per
+snapshot. It
+opens a connection for every fork, which is always safe and pays for loading
+the schema each time. If you work in Go, look there first.
+
+What forklite adds is a Rust API and a connection pool that stays correct
+when branches change the schema. Where it is faster with connections reused
+on both sides, the difference comes from native SQLite against SQLite
+translated to Go, not from the storage design. Other projects branch SQLite
+on disk, with merge, or over object storage; none of them was measured here.
+
+## Documentation
+
+- [docs/architecture.md](docs/architecture.md): page tree, virtual file
+  system, connection pool, tests.
+- [docs/benchmarks.md](docs/benchmarks.md): what it costs and why, on
+  Windows and Linux, the comparison with the Go implementation, how to
+  reproduce.
+- [docs/correctness.md](docs/correctness.md): what a reused connection
+  carries between snapshots, programs that fail without the schema check,
+  the limits.
+- [CONTRIBUTING.md](CONTRIBUTING.md): building and testing.
+
+## License
+
+MIT or Apache-2.0, at your option.

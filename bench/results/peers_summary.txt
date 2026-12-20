@@ -1,0 +1,172 @@
+# median [min .. max] over 3 runs
+# forklite data/10mb_5t.db (10.0 MiB, Shape { tables: 5, rows: 10800 }, pool 16)
+import                 7.71 ms [7.14 ms .. 7.73 ms] , resident 10.3 MiB
+snapshot (head)        mean 16 ns per call
+fork to first query    p50   42.4 us [41.6 us .. 42.4 us]  p99   78.3 us [77.8 us .. 84.0 us]  max  165.3 us [139.5 us .. 170.5 us]  (n=2000)
+expand node (apply)    p50   13.5 us [13.5 us .. 13.7 us]  p99   27.2 us [24.7 us .. 30.3 us]  max   53.2 us [46.9 us .. 75.1 us]  (n=2000)
+read one row (read)    p50    1.6 us [1.6 us .. 1.7 us]  p99    3.2 us [1.9 us .. 3.7 us]  max   10.5 us [9.6 us .. 16.7 us]  (n=2000)
+memory per snapshot       1 random-row update(s): 18.5 KiB
+memory per snapshot      10 random-row update(s): 111.8 KiB
+memory per snapshot     100 random-row update(s): 498.3 KiB
+memory per snapshot    1000 random-row update(s): 1.7 MiB
+forklite fork          steady state     1228759 [1201348 .. 1264933] point reads/s      238940 [236489 .. 248086] update txns/s
+fcntl reset: expand node (apply)    p50   13.3 us [12.9 us .. 18.3 us]  p99   22.3 us [21.7 us .. 34.8 us]  max   55.5 us [46.2 us .. 63.7 us]  (n=2000)
+fcntl reset: read one row (read)    p50    1.6 us [1.6 us .. 3.1 us]  p99    1.7 us [1.7 us .. 3.7 us]  max    6.5 us [6.5 us .. 10.0 us]  (n=2000)
+# ncruces mvcc data/10mb_5t.db (10.0 MiB, {tables: 5, rows: 10800}, pragmas true)
+import                 1.25 ms [1.20 ms .. 1.47 ms] , resident 10.0 MiB
+create+snapshot+delete mean 235 ns [232 ns .. 244 ns] per call
+fork (open+pragmas)    p50  160.5 us [156.4 us .. 163.2 us]  p99  279.8 us [272.9 us .. 353.0 us]  max  645.8 us [569.3 us .. 838.3 us]  (n=2000)
+prepare                p50    4.9 us [4.8 us .. 5.1 us]  p99   11.1 us [10.7 us .. 12.5 us]  max   20.2 us [18.3 us .. 68.4 us]  (n=2000)
+first query            p50    2.8 us [2.7 us .. 2.8 us]  p99    5.8 us [5.8 us .. 7.3 us]  max   22.0 us [11.6 us .. 58.6 us]  (n=2000)
+fork to first query    p50  168.2 us [164.1 us .. 171.1 us]  p99  293.2 us [286.3 us .. 368.7 us]  max  663.4 us [585.4 us .. 848.7 us]  (n=2000)
+expand node            p50  260.1 us [245.4 us .. 269.4 us]  p99  512.8 us [436.0 us .. 535.0 us]  max  804.2 us [724.3 us .. 987.1 us]  (n=2000)
+  open+work+snapshot   p50  215.5 us [213.2 us .. 216.0 us]  p99  420.6 us [359.9 us .. 434.0 us]  max  685.4 us [619.4 us .. 721.4 us]  (n=2000)
+  close+delete         p50   35.4 us [34.4 us .. 41.0 us]  p99   64.9 us [63.9 us .. 68.1 us]  max  148.0 us [103.6 us .. 163.3 us]  (n=2000)
+memory per snapshot       1 random-row update(s): 16.8 KiB
+memory per snapshot      10 random-row update(s): 107.0 KiB [107.0 KiB .. 107.1 KiB]
+memory per snapshot     100 random-row update(s): 487.6 KiB
+memory per snapshot    1000 random-row update(s): 1.7 MiB
+ncruces mvcc           steady state      732829 [678478 .. 741488] point reads/s       95164 [91446 .. 98274] update txns/s
+# ncruces mvcc, patched for connection reuse data/10mb_5t.db (10.0 MiB, {tables: 5, rows: 10800}, pragmas true)
+expand node            p50   20.8 us [20.5 us .. 20.9 us]  p99   70.1 us [63.4 us .. 77.3 us]  max  325.2 us [258.5 us .. 386.5 us]  (n=2000)
+read one row           p50    2.0 us [1.9 us .. 2.0 us]  p99    4.1 us [3.6 us .. 4.3 us]  max    11.4 us [8.7 us .. 20.3 us]  (n=2000)
+memory per snapshot      10 random-row update(s): 106.8 KiB
+search forklite  beam 10mb_5t.db         frontier   100   20340 expansions      57390 [56691 .. 61801] nodes/s  peak   32.7 MiB  (database 10.2 MiB)  pool 16  checksum 61014264
+search forklite  beam 10mb_5t.db         frontier   100   20340 expansions      11729 [11394 .. 12215] nodes/s  peak   32.5 MiB  (database 10.1 MiB)  pool 0  checksum 61014264
+search fl-fcntl  beam 10mb_5t.db         frontier   100   20340 expansions      57755 [53311 .. 60823] nodes/s  peak   32.7 MiB  (database 10.2 MiB)  pool 16  checksum 61014264
+search ncruces       beam 10mb_5t.db         frontier   100   20340 expansions       3568 [3537 .. 3709] nodes/s  live at end   28.4 MiB  peak heap   58.8 MiB [57.4 MiB .. 63.2 MiB]  from OS   77.9 MiB [77.9 MiB .. 78.1 MiB]  (database 10.0 MiB)  checksum 61014264
+search ncruces+reuse beam 10mb_5t.db         frontier   100   20340 expansions      37351 [34399 .. 37478] nodes/s  live at end   28.4 MiB  peak heap   60.5 MiB [59.7 MiB .. 61.8 MiB]  from OS   74.2 MiB [73.7 MiB .. 77.7 MiB]  (database 10.1 MiB [10.0 MiB .. 10.1 MiB])  checksum 61014264
+search forklite  mcts 10mb_5t.db         frontier  1000   20000 expansions      48900 [47562 .. 49578] nodes/s  peak   92.4 MiB  (database 10.2 MiB)  pool 16  checksum 60193036
+search forklite  mcts 10mb_5t.db         frontier  1000   20000 expansions      11637 [11120 .. 11722] nodes/s  peak   92.2 MiB  (database 10.1 MiB)  pool 0  checksum 60193036
+search fl-fcntl  mcts 10mb_5t.db         frontier  1000   20000 expansions      50046 [46008 .. 50631] nodes/s  peak   92.4 MiB  (database 10.2 MiB)  pool 16  checksum 60193036
+search ncruces       mcts 10mb_5t.db         frontier  1000   20000 expansions       3551 [3360 .. 3575] nodes/s  live at end   90.4 MiB  peak heap  152.8 MiB [152.5 MiB .. 152.9 MiB]  from OS  189.2 MiB [185.4 MiB .. 189.5 MiB]  (database 10.0 MiB)  checksum 60193036
+search ncruces+reuse mcts 10mb_5t.db         frontier  1000   20000 expansions      32481 [27978 .. 32718] nodes/s  live at end   90.4 MiB  peak heap  157.2 MiB [153.1 MiB .. 157.2 MiB]  from OS  185.1 MiB [168.1 MiB .. 189.1 MiB]  (database 10.1 MiB)  checksum 60193036
+# forklite data/100mb_20t.db (100.7 MiB, Shape { tables: 20, rows: 27135 }, pool 16)
+import                 63.33 ms [63.13 ms .. 64.53 ms] , resident 101.5 MiB
+snapshot (head)        mean 16 ns [16 ns .. 17 ns] per call
+fork to first query    p50   99.5 us [99.4 us .. 101.8 us]  p99  198.1 us [162.0 us .. 213.0 us]  max  279.2 us [224.2 us .. 311.2 us]  (n=2000)
+expand node (apply)    p50   24.6 us [24.5 us .. 25.3 us]  p99   43.5 us [40.9 us .. 48.3 us]  max   61.5 us [61.3 us .. 74.4 us]  (n=2000)
+read one row (read)    p50    2.0 us  p99    5.5 us [5.5 us .. 5.6 us]  max    9.8 us [7.9 us .. 14.0 us]  (n=2000)
+memory per snapshot       1 random-row update(s): 19.2 KiB
+memory per snapshot      10 random-row update(s): 130.6 KiB
+memory per snapshot     100 random-row update(s): 698.1 KiB
+memory per snapshot    1000 random-row update(s): 2.9 MiB
+forklite fork          steady state      600146 [589962 .. 603592] point reads/s      153640 [152793 .. 160178] update txns/s
+fcntl reset: expand node (apply)    p50   24.9 us [24.3 us .. 26.0 us]  p99   42.5 us [40.3 us .. 50.0 us]  max   69.4 us [57.5 us .. 93.7 us]  (n=2000)
+fcntl reset: read one row (read)    p50    2.0 us [2.0 us .. 2.1 us]  p99    5.7 us [5.5 us .. 9.8 us]  max   12.9 us [12.8 us .. 13.0 us]  (n=2000)
+# ncruces mvcc data/100mb_20t.db (100.7 MiB, {tables: 20, rows: 27135}, pragmas true)
+import                 12.92 ms [12.56 ms .. 14.16 ms] , resident 100.7 MiB
+create+snapshot+delete mean 231 ns [225 ns .. 234 ns] per call
+fork (open+pragmas)    p50  244.5 us [242.7 us .. 249.4 us]  p99  419.3 us [410.0 us .. 451.4 us]  max  859.1 us [669.3 us .. 889.7 us]  (n=2000)
+prepare                p50    5.1 us [5.1 us .. 5.2 us]  p99   12.9 us [12.7 us .. 14.1 us]  max   60.1 us [22.7 us .. 277.0 us]  (n=2000)
+first query            p50    3.3 us [3.3 us .. 3.5 us]  p99    7.3 us [7.0 us .. 7.7 us]  max   22.5 us [10.7 us .. 82.3 us]  (n=2000)
+fork to first query    p50  252.9 us [251.1 us .. 258.2 us]  p99  437.4 us [423.9 us .. 467.7 us]  max  875.3 us [682.4 us .. 910.3 us]  (n=2000)
+expand node            p50  360.3 us [360.2 us .. 367.1 us]  p99  657.5 us [610.9 us .. 681.1 us]  max  938.0 us [829.4 us .. 1.41 ms]  (n=2000)
+  open+work+snapshot   p50  308.9 us [306.4 us .. 314.0 us]  p99  509.0 us [474.9 us .. 513.4 us]  max  864.8 us [634.3 us .. 1.05 ms]  (n=2000)
+  close+delete         p50   47.8 us [41.0 us .. 48.6 us]  p99   82.3 us [71.5 us .. 84.6 us]  max  147.2 us [114.8 us .. 217.8 us]  (n=2000)
+memory per snapshot       1 random-row update(s): 17.0 KiB
+memory per snapshot      10 random-row update(s): 120.7 KiB
+memory per snapshot     100 random-row update(s): 675.7 KiB
+memory per snapshot    1000 random-row update(s): 2.9 MiB
+ncruces mvcc           steady state      576414 [562139 .. 583930] point reads/s       75202 [74752 .. 77416] update txns/s
+# ncruces mvcc, patched for connection reuse data/100mb_20t.db (100.7 MiB, {tables: 20, rows: 27135}, pragmas true)
+expand node            p50   24.9 us [24.3 us .. 25.7 us]  p99   63.7 us [54.8 us .. 64.6 us]  max  273.0 us [127.7 us .. 302.2 us]  (n=2000)
+read one row           p50    2.4 us  p99    4.2 us [2.8 us .. 6.3 us]  max    23.1 us [8.2 us .. 130.9 us]  (n=2000)
+memory per snapshot      10 random-row update(s): 121.3 KiB
+search forklite  beam 100mb_20t.db       frontier   100   20340 expansions      37712 [36064 .. 38046] nodes/s  peak  128.0 MiB  (database 101.5 MiB)  pool 16  checksum 61024974
+search forklite  beam 100mb_20t.db       frontier   100   20340 expansions       6320 [6069 .. 6378] nodes/s  peak  127.8 MiB  (database 101.3 MiB)  pool 0  checksum 61024974
+search fl-fcntl  beam 100mb_20t.db       frontier   100   20340 expansions      35721 [34035 .. 36080] nodes/s  peak  128.0 MiB  (database 101.5 MiB)  pool 16  checksum 61024974
+search ncruces       beam 100mb_20t.db       frontier   100   20340 expansions       2706 [2586 .. 2710] nodes/s  live at end  123.2 MiB  peak heap  232.6 MiB [232.4 MiB .. 233.0 MiB]  from OS  261.4 MiB [260.9 MiB .. 261.4 MiB]  (database 100.7 MiB)  checksum 61024974
+search ncruces+reuse beam 100mb_20t.db       frontier   100   20340 expansions      29994 [28024 .. 30755] nodes/s  live at end  123.3 MiB  peak heap  241.1 MiB [228.0 MiB .. 326.0 MiB]  from OS  260.9 MiB [253.1 MiB .. 350.9 MiB]  (database 100.7 MiB)  checksum 61024974
+search forklite  mcts 100mb_20t.db       frontier  1000   20000 expansions      32169 [30060 .. 33193] nodes/s  peak  192.6 MiB  (database 101.5 MiB)  pool 16  checksum 60021484
+search forklite  mcts 100mb_20t.db       frontier  1000   20000 expansions       6121 [6115 .. 6178] nodes/s  peak  192.4 MiB  (database 101.3 MiB)  pool 0  checksum 60021484
+search fl-fcntl  mcts 100mb_20t.db       frontier  1000   20000 expansions      32725 [29861 .. 33062] nodes/s  peak  192.6 MiB  (database 101.5 MiB)  pool 16  checksum 60021484
+search ncruces       mcts 100mb_20t.db       frontier  1000   20000 expansions       2610 [2532 .. 2683] nodes/s  live at end  187.5 MiB  peak heap  329.3 MiB [329.1 MiB .. 329.4 MiB]  from OS  368.3 MiB [368.1 MiB .. 368.6 MiB]  (database 100.7 MiB)  checksum 60021484
+search ncruces+reuse mcts 100mb_20t.db       frontier  1000   20000 expansions      28090 [27081 .. 28622] nodes/s  live at end  187.5 MiB  peak heap  332.7 MiB [332.6 MiB .. 333.1 MiB]  from OS  360.2 MiB [355.7 MiB .. 360.2 MiB]  (database 100.7 MiB)  checksum 60021484
+# forklite data/100mb_200t.db (100.2 MiB, Shape { tables: 200, rows: 2620 }, pool 16)
+import                 62.79 ms [62.76 ms .. 63.97 ms] , resident 101.1 MiB
+snapshot (head)        mean 16 ns per call
+fork to first query    p50  776.7 us [776.5 us .. 788.5 us]  p99   1.16 ms [1.11 ms .. 1.28 ms]  max   1.61 ms [1.54 ms .. 1.66 ms]  (n=2000)
+expand node (apply)    p50   23.5 us [23.2 us .. 24.0 us]  p99   36.9 us [34.7 us .. 43.8 us]  max   60.7 us [59.9 us .. 79.4 us]  (n=2000)
+read one row (read)    p50    4.7 us [4.7 us .. 4.8 us]  p99    9.0 us [8.4 us .. 9.2 us]  max   18.0 us [16.3 us .. 24.8 us]  (n=2000)
+memory per snapshot       1 random-row update(s): 18.1 KiB
+memory per snapshot      10 random-row update(s): 78.2 KiB
+memory per snapshot     100 random-row update(s): 324.7 KiB
+memory per snapshot    1000 random-row update(s): 516.1 KiB
+forklite fork          steady state      266377 [215518 .. 270987] point reads/s      117465 [113687 .. 121829] update txns/s
+fcntl reset: expand node (apply)    p50   23.5 us [23.2 us .. 25.0 us]  p99   35.8 us [34.6 us .. 54.8 us]  max   54.5 us [50.7 us .. 456.0 us]  (n=2000)
+fcntl reset: read one row (read)    p50    4.8 us [4.7 us .. 4.8 us]  p99    9.2 us [8.4 us .. 9.3 us]  max   17.8 us [15.2 us .. 25.7 us]  (n=2000)
+# ncruces mvcc data/100mb_200t.db (100.2 MiB, {tables: 200, rows: 2620}, pragmas true)
+import                 12.56 ms [12.50 ms .. 14.15 ms] , resident 100.2 MiB
+create+snapshot+delete mean 226 ns [226 ns .. 239 ns] per call
+fork (open+pragmas)    p50   1.56 ms [1.54 ms .. 1.57 ms]  p99   2.21 ms [2.19 ms .. 2.53 ms]  max   3.10 ms [2.79 ms .. 3.12 ms]  (n=2000)
+prepare                p50    6.5 us [6.2 us .. 6.6 us]  p99   14.1 us [14.0 us .. 14.6 us]  max   80.9 us [45.1 us .. 439.7 us]  (n=2000)
+first query            p50    3.6 us [3.5 us .. 3.6 us]  p99    7.1 us [7.0 us .. 7.1 us]  max   26.2 us [12.0 us .. 48.1 us]  (n=2000)
+fork to first query    p50   1.57 ms [1.55 ms .. 1.58 ms]  p99   2.22 ms [2.21 ms .. 2.54 ms]  max   3.12 ms [2.80 ms .. 3.14 ms]  (n=2000)
+expand node            p50   1.76 ms [1.75 ms .. 1.82 ms]  p99   2.98 ms [2.54 ms .. 3.02 ms]  max   3.54 ms [3.45 ms .. 3.99 ms]  (n=2000)
+  open+work+snapshot   p50   1.63 ms [1.61 ms .. 1.66 ms]  p99   2.49 ms [2.24 ms .. 2.89 ms]  max   3.36 ms [3.25 ms .. 3.74 ms]  (n=2000)
+  close+delete         p50  135.8 us [131.7 us .. 151.9 us]  p99  222.4 us [205.7 us .. 257.6 us]  max  434.6 us [381.0 us .. 622.7 us]  (n=2000)
+memory per snapshot       1 random-row update(s): 16.1 KiB
+memory per snapshot      10 random-row update(s): 71.4 KiB
+memory per snapshot     100 random-row update(s): 304.6 KiB
+memory per snapshot    1000 random-row update(s): 486.3 KiB
+ncruces mvcc           steady state      574669 [570657 .. 584495] point reads/s       76961 [76904 .. 81307] update txns/s
+# ncruces mvcc, patched for connection reuse data/100mb_200t.db (100.2 MiB, {tables: 200, rows: 2620}, pragmas true)
+expand node            p50   23.3 us [22.5 us .. 23.4 us]  p99   61.1 us [56.3 us .. 66.3 us]  max  168.8 us [139.6 us .. 190.0 us]  (n=2000)
+read one row           p50    2.3 us [2.2 us .. 2.3 us]  p99    4.5 us [2.7 us .. 5.0 us]  max   8.2 us [7.5 us .. 13.7 us]  (n=2000)
+memory per snapshot      10 random-row update(s): 71.2 KiB
+search forklite  beam 100mb_200t.db      frontier   100   20340 expansions      38008 [36501 .. 39211] nodes/s  peak  122.5 MiB  (database 101.1 MiB)  pool 16  checksum 61038350
+search forklite  beam 100mb_200t.db      frontier   100   20340 expansions       1008 [1007 .. 1019] nodes/s  peak  122.2 MiB  (database 100.8 MiB)  pool 0  checksum 61038350
+search fl-fcntl  beam 100mb_200t.db      frontier   100   20340 expansions      36237 [34299 .. 37690] nodes/s  peak  122.5 MiB  (database 101.1 MiB)  pool 16  checksum 61038350
+search ncruces       beam 100mb_200t.db      frontier   100   20340 expansions        545 [528 .. 549] nodes/s  live at end  118.6 MiB  peak heap  228.5 MiB [228.5 MiB .. 228.6 MiB]  from OS  252.9 MiB [252.6 MiB .. 253.1 MiB]  (database 100.2 MiB)  checksum 61038350
+search ncruces+reuse beam 100mb_200t.db      frontier   100   20340 expansions      34324 [34258 .. 34381] nodes/s  live at end  118.6 MiB  peak heap  227.1 MiB [227.1 MiB .. 227.2 MiB]  from OS  252.6 MiB [248.3 MiB .. 252.8 MiB]  (database 100.2 MiB)  checksum 61038350
+search forklite  mcts 100mb_200t.db      frontier  1000   20000 expansions      34027 [32885 .. 34591] nodes/s  peak  179.8 MiB  (database 101.1 MiB)  pool 16  checksum 60051584
+search forklite  mcts 100mb_200t.db      frontier  1000   20000 expansions       1008 [1002 .. 1030] nodes/s  peak  179.5 MiB  (database 100.8 MiB)  pool 0  checksum 60051584
+search fl-fcntl  mcts 100mb_200t.db      frontier  1000   20000 expansions      34589 [32839 .. 34867] nodes/s  peak  179.8 MiB  (database 101.1 MiB)  pool 16  checksum 60051584
+search ncruces       mcts 100mb_200t.db      frontier  1000   20000 expansions        545 [539 .. 548] nodes/s  live at end  175.3 MiB  peak heap  328.2 MiB [328.1 MiB .. 360.0 MiB]  from OS  351.6 MiB [351.3 MiB .. 404.8 MiB]  (database 100.2 MiB)  checksum 60051584
+search ncruces+reuse mcts 100mb_200t.db      frontier  1000   20000 expansions      31477 [30152 .. 32343] nodes/s  live at end  175.4 MiB  peak heap  307.4 MiB [307.1 MiB .. 307.4 MiB]  from OS  343.2 MiB  (database 100.2 MiB)  checksum 60051584
+# forklite data/1000mb_20t.db (1002.5 MiB, Shape { tables: 20, rows: 268128 }, pool 16)
+import                 621.98 ms [618.59 ms .. 644.24 ms] , resident 1008.8 MiB
+snapshot (head)        mean 16 ns per call
+fork to first query    p50  100.6 us [100.4 us .. 101.2 us]  p99  163.7 us [149.2 us .. 213.3 us]  max  303.7 us [214.0 us .. 331.6 us]  (n=2000)
+expand node (apply)    p50   32.8 us [31.3 us .. 32.9 us]  p99   59.1 us [49.8 us .. 64.0 us]  max   89.2 us [77.4 us .. 100.7 us]  (n=2000)
+read one row (read)    p50    2.2 us [2.1 us .. 2.4 us]  p99    6.0 us [5.6 us .. 12.1 us]  max    18.3 us [7.2 us .. 47.3 us]  (n=2000)
+memory per snapshot       1 random-row update(s): 19.9 KiB
+memory per snapshot      10 random-row update(s): 146.5 KiB
+memory per snapshot     100 random-row update(s): 1.2 MiB
+memory per snapshot    1000 random-row update(s): 6.7 MiB
+forklite fork          steady state      511710 [445005 .. 512358] point reads/s      138631 [126858 .. 138701] update txns/s
+fcntl reset: expand node (apply)    p50   30.4 us [30.4 us .. 30.9 us]  p99   50.7 us [45.5 us .. 65.7 us]  max   80.4 us [74.8 us .. 93.7 us]  (n=2000)
+fcntl reset: read one row (read)    p50    2.2 us  p99    5.8 us [5.6 us .. 6.2 us]  max   19.5 us [11.0 us .. 24.5 us]  (n=2000)
+# ncruces mvcc data/1000mb_20t.db (1002.5 MiB, {tables: 20, rows: 268128}, pragmas true)
+import                 153.92 ms [141.12 ms .. 181.15 ms] , resident 1002.6 MiB
+create+snapshot+delete mean 269 ns [226 ns .. 279 ns] per call
+fork (open+pragmas)    p50  279.6 us [279.6 us .. 282.3 us]  p99  552.3 us [498.8 us .. 555.0 us]  max  728.2 us [674.2 us .. 770.4 us]  (n=2000)
+prepare                p50    5.9 us [5.7 us .. 6.0 us]  p99   19.2 us [16.0 us .. 19.5 us]  max  65.4 us [26.5 us .. 180.8 us]  (n=2000)
+first query            p50    3.9 us [3.7 us .. 4.0 us]  p99   11.5 us [10.0 us .. 12.3 us]  max   27.2 us [24.9 us .. 70.0 us]  (n=2000)
+fork to first query    p50  290.0 us [289.7 us .. 292.7 us]  p99  578.9 us [512.5 us .. 580.1 us]  max  747.9 us [690.6 us .. 788.1 us]  (n=2000)
+expand node            p50  388.5 us [384.0 us .. 394.5 us]  p99  639.2 us [616.2 us .. 683.9 us]  max  852.9 us [823.4 us .. 889.9 us]  (n=2000)
+  open+work+snapshot   p50  324.8 us [317.8 us .. 338.0 us]  p99  572.4 us [505.3 us .. 589.3 us]  max   775.8 us [728.7 us .. 1.07 ms]  (n=2000)
+  close+delete         p50   43.9 us [43.4 us .. 45.0 us]  p99   80.9 us [79.8 us .. 86.9 us]  max  215.6 us [146.4 us .. 583.0 us]  (n=2000)
+memory per snapshot       1 random-row update(s): 17.0 KiB
+memory per snapshot      10 random-row update(s): 130.3 KiB
+memory per snapshot     100 random-row update(s): 1.1 MiB
+memory per snapshot    1000 random-row update(s): 6.7 MiB
+ncruces mvcc           steady state      496372 [489518 .. 520307] point reads/s       51238 [50062 .. 51635] update txns/s
+# ncruces mvcc, patched for connection reuse data/1000mb_20t.db (1002.5 MiB, {tables: 20, rows: 268128}, pragmas true)
+expand node            p50   28.0 us [27.8 us .. 33.5 us]  p99   55.8 us [55.7 us .. 86.9 us]  max  137.3 us [137.1 us .. 152.7 us]  (n=2000)
+read one row           p50    2.5 us [2.5 us .. 4.4 us]  p99    3.0 us [3.0 us .. 6.9 us]  max   23.1 us [22.9 us .. 68.7 us]  (n=2000)
+memory per snapshot      10 random-row update(s): 130.8 KiB [130.7 KiB .. 130.8 KiB]
+search forklite  beam 1000mb_20t.db      frontier   100   20340 expansions      28658 [27833 .. 29719] nodes/s  peak   1.01 GiB  (database 1008.8 MiB)  pool 16  checksum 60923755
+search forklite  beam 1000mb_20t.db      frontier   100   20340 expansions       5945 [5765 .. 5989] nodes/s  peak   1.01 GiB  (database 1008.6 MiB)  pool 0  checksum 60923755
+search fl-fcntl  beam 1000mb_20t.db      frontier   100   20340 expansions      28850 [28783 .. 29231] nodes/s  peak   1.01 GiB  (database 1008.8 MiB)  pool 16  checksum 60923755
+search ncruces       beam 1000mb_20t.db      frontier   100   20340 expansions       2433 [2386 .. 2450] nodes/s  live at end   1.00 GiB  peak heap   1.93 GiB  from OS   2.00 GiB  (database 1002.6 MiB [1002.5 MiB .. 1002.6 MiB])  checksum 60923755
+search ncruces+reuse beam 1000mb_20t.db      frontier   100   20340 expansions      27200 [22519 .. 28241] nodes/s  live at end   1.00 GiB  peak heap   1.70 GiB  from OS   1.99 GiB  (database 1002.6 MiB)  checksum 60923755
+search forklite  mcts 1000mb_20t.db      frontier  1000   20000 expansions      24500 [24418 .. 24776] nodes/s  peak   1.08 GiB  (database 1008.8 MiB)  pool 16  checksum 60005459
+search forklite  mcts 1000mb_20t.db      frontier  1000   20000 expansions       5755 [5513 .. 5846] nodes/s  peak   1.08 GiB  (database 1008.6 MiB)  pool 0  checksum 60005459
+search fl-fcntl  mcts 1000mb_20t.db      frontier  1000   20000 expansions      25359 [24646 .. 25401] nodes/s  peak   1.08 GiB  (database 1008.8 MiB)  pool 16  checksum 60005459
+search ncruces       mcts 1000mb_20t.db      frontier  1000   20000 expansions       2429 [2402 .. 2463] nodes/s  live at end   1.06 GiB  peak heap   1.92 GiB  from OS   2.00 GiB  (database 1002.6 MiB [1002.5 MiB .. 1002.6 MiB])  checksum 60005459
+search ncruces+reuse mcts 1000mb_20t.db      frontier  1000   20000 expansions      27609 [26077 .. 27957] nodes/s  live at end   1.06 GiB  peak heap   1.69 GiB  from OS   1.99 GiB  (database 1002.6 MiB)  checksum 60005459
+search forklite  mcts 1000mb_20t.db      frontier 10000   40000 expansions      23064 [22419 .. 24009] nodes/s  peak   1.55 GiB  (database 1008.8 MiB)  pool 16  checksum 120028952
+search ncruces       mcts 1000mb_20t.db      frontier 10000   40000 expansions       2402 [2360 .. 2414] nodes/s  live at end   1.49 GiB  peak heap   2.59 GiB  from OS   2.66 GiB  (database 1002.6 MiB)  checksum 120028952
+search ncruces+reuse mcts 1000mb_20t.db      frontier 10000   40000 expansions      27162 [26577 .. 27935] nodes/s  live at end   1.49 GiB  peak heap   1.94 GiB  from OS   2.00 GiB  (database 1002.6 MiB)  checksum 120028952

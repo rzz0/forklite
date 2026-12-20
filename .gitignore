@@ -1,0 +1,7 @@
+/target
+/data
+*.db
+*.db-journal
+/bench/peers/**/*.exe
+/bench/results/linux/tables/
+/bench/results/linux/figures/

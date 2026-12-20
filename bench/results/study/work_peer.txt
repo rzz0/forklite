@@ -1,0 +1,215 @@
+# 2026-12-20T15:44:29Z pass 1 on data/100mb_20t.db
+ROW	exp=work	system=ncruces-nofork	probe=0	db=100mb_20t.db	round=0	reads=256	writes=0	scan=0	n=1236	p50=235500	mean=242559	p95=321000	p99=362200	p999=445600	min=213900	max=485500
+ROW	exp=work	system=ncruces-stock	probe=0	db=100mb_20t.db	round=0	reads=0	writes=16	scan=0	n=3507	p50=77300	mean=85350	p95=124500	p99=211500	p999=274200	min=68000	max=309400
+ROW	exp=work	system=ncruces-stock	probe=0	db=100mb_20t.db	round=0	reads=256	writes=0	scan=0	n=1464	p50=199900	mean=204776	p95=247100	p99=297100	p999=329200	min=171500	max=350400
+ROW	exp=work	system=ncruces-reuse	probe=0	db=100mb_20t.db	round=0	reads=1	writes=0	scan=0	n=20000	p50=3900	mean=4070	p95=5600	p99=6600	p999=17000	min=3600	max=52400
+ROW	exp=work	system=ncruces-stock	probe=0	db=100mb_20t.db	round=0	reads=0	writes=1	scan=0	n=20000	p50=7000	mean=7918	p95=10000	p99=14800	p999=133500	min=5000	max=545900
+ROW	exp=work	system=ncruces-reuse	probe=0	db=100mb_20t.db	round=0	reads=0	writes=256	scan=0	n=197	p50=1484900	mean=1527521	p95=1828900	p99=2206200	p999=2653600	min=1268100	max=2653600
+ROW	exp=work	system=ncruces-stock	probe=0	db=100mb_20t.db	round=0	reads=0	writes=4	scan=0	n=12234	p50=22000	mean=24348	p95=31500	p99=87800	p999=196500	min=17700	max=382400
+ROW	exp=work	system=ncruces-stock	probe=0	db=100mb_20t.db	round=0	reads=0	writes=64	scan=0	n=1007	p50=276600	mean=297768	p95=399400	p99=468600	p999=539400	min=247600	max=935000
+ROW	exp=work	system=ncruces-reuse	probe=0	db=100mb_20t.db	round=0	reads=0	writes=1	scan=0	n=18334	p50=15000	mean=16187	p95=23700	p99=36600	p999=62700	min=10600	max=592900
+ROW	exp=work	system=ncruces-nofork	probe=0	db=100mb_20t.db	round=0	reads=0	writes=4	scan=0	n=7121	p50=40200	mean=41944	p95=52700	p99=74800	p999=191200	min=32300	max=252600
+ROW	exp=work	system=ncruces-stock	probe=0	db=100mb_20t.db	round=0	reads=1	writes=0	scan=0	n=20000	p50=2600	mean=2652	p95=3100	p99=4500	p999=8600	min=2100	max=42400
+ROW	exp=work	system=ncruces-reuse	probe=0	db=100mb_20t.db	round=0	reads=4096	writes=0	scan=0	n=86	p50=3329600	mean=3529340	p95=4875800	p99=5164500	p999=5794100	min=3138900	max=5794100
+ROW	exp=work	system=ncruces-reuse	probe=0	db=100mb_20t.db	round=0	reads=0	writes=4	scan=0	n=6495	p50=42900	mean=46008	p95=62400	p99=81600	p999=197600	min=32800	max=518900
+ROW	exp=work	system=ncruces-nofork	probe=0	db=100mb_20t.db	round=0	reads=16	writes=0	scan=0	n=16557	p50=17500	mean=17947	p95=21400	p99=28200	p999=45100	min=15300	max=603900
+ROW	exp=work	system=ncruces-reuse	probe=0	db=100mb_20t.db	round=0	reads=0	writes=64	scan=0	n=599	p50=487900	mean=501290	p95=616200	p99=789400	p999=1135700	min=418800	max=1180800
+ROW	exp=work	system=ncruces-reuse	probe=0	db=100mb_20t.db	round=0	reads=0	writes=0	scan=1000	n=2953	p50=98900	mean=101444	p95=117100	p99=156500	p999=187700	min=93000	max=210600
+ROW	exp=work	system=ncruces-nofork	probe=0	db=100mb_20t.db	round=0	reads=1	writes=0	scan=0	n=20000	p50=3000	mean=3155	p95=3500	p99=5700	p999=9800	min=2500	max=62700
+ROW	exp=work	system=ncruces-nofork	probe=0	db=100mb_20t.db	round=0	reads=0	writes=256	scan=0	n=212	p50=1370600	mean=1420170	p95=1703300	p99=2067900	p999=2541700	min=1231100	max=2541700
+ROW	exp=work	system=ncruces-stock	probe=0	db=100mb_20t.db	round=0	reads=0	writes=0	scan=1000	n=2938	p50=99200	mean=101942	p95=119600	p99=150700	p999=219800	min=82400	max=251900
+ROW	exp=work	system=ncruces-stock	probe=0	db=100mb_20t.db	round=0	reads=0	writes=0	scan=20000	n=153	p50=1923800	mean=1966677	p95=2293900	p99=2537500	p999=2588700	min=1658200	max=2588700
+ROW	exp=work	system=ncruces-stock	probe=0	db=100mb_20t.db	round=0	reads=0	writes=256	scan=0	n=291	p50=1007300	mean=1032623	p95=1245500	p99=1384900	p999=1970000	min=841900	max=1970000
+ROW	exp=work	system=ncruces-stock	probe=0	db=100mb_20t.db	round=0	reads=5	writes=2	scan=0	n=15510	p50=17600	mean=19164	p95=24200	p99=45900	p999=173200	min=14300	max=614700
+ROW	exp=work	system=ncruces-reuse	probe=0	db=100mb_20t.db	round=0	reads=16	writes=0	scan=0	n=15613	p50=18200	mean=19043	p95=25800	p99=31100	p999=53500	min=16700	max=647800
+ROW	exp=work	system=ncruces-reuse	probe=0	db=100mb_20t.db	round=0	reads=256	writes=0	scan=0	n=1128	p50=256400	mean=265756	p95=338300	p99=401100	p999=843800	min=233700	max=891700
+ROW	exp=work	system=ncruces-nofork	probe=0	db=100mb_20t.db	round=0	reads=0	writes=0	scan=1000	n=2782	p50=97800	mean=107687	p95=180400	p99=199800	p999=276300	min=86100	max=603500
+ROW	exp=work	system=ncruces-nofork	probe=0	db=100mb_20t.db	round=0	reads=4096	writes=0	scan=0	n=81	p50=3486600	mean=3705378	p95=4794200	p99=6014700	p999=6348900	min=3127300	max=6348900
+ROW	exp=work	system=ncruces-stock	probe=0	db=100mb_20t.db	round=0	reads=4096	writes=0	scan=0	n=97	p50=2994300	mean=3094854	p95=3682300	p99=4982600	p999=5264600	min=2537600	max=5264600
+ROW	exp=work	system=ncruces-reuse	probe=0	db=100mb_20t.db	round=0	reads=0	writes=1024	scan=0	n=48	p50=5833000	mean=6300329	p95=8727900	p99=9790000	p999=9790000	min=5187400	max=9790000
+ROW	exp=work	system=ncruces-stock	probe=0	db=100mb_20t.db	round=0	reads=0	writes=1024	scan=0	n=87	p50=3467000	mean=3481090	p95=3737700	p99=3964500	p999=4444500	min=3035900	max=4444500
+ROW	exp=work	system=ncruces-nofork	probe=0	db=100mb_20t.db	round=0	reads=0	writes=64	scan=0	n=673	p50=434800	mean=445930	p95=528400	p99=663800	p999=954900	min=379800	max=1216200
+ROW	exp=work	system=ncruces-nofork	probe=0	db=100mb_20t.db	round=0	reads=5	writes=2	scan=0	n=9550	p50=29900	mean=31231	p95=40800	p99=54700	p999=90100	min=23100	max=193400
+ROW	exp=work	system=ncruces-nofork	probe=0	db=100mb_20t.db	round=0	reads=0	writes=1	scan=0	n=19481	p50=14100	mean=15215	p95=21900	p99=30300	p999=61100	min=8800	max=548000
+ROW	exp=work	system=ncruces-nofork	probe=0	db=100mb_20t.db	round=0	reads=0	writes=16	scan=0	n=2128	p50=136700	mean=140812	p95=163100	p99=225700	p999=438500	min=111400	max=993300
+ROW	exp=work	system=ncruces-reuse	probe=0	db=100mb_20t.db	round=0	reads=0	writes=0	scan=20000	n=157	p50=1889400	mean=1914262	p95=2094900	p99=2204700	p999=2294900	min=1810300	max=2294900
+ROW	exp=work	system=ncruces-nofork	probe=0	db=100mb_20t.db	round=0	reads=0	writes=1024	scan=0	n=54	p50=5523600	mean=5557678	p95=6180700	p99=6281600	p999=6329600	min=5035400	max=6329600
+ROW	exp=work	system=ncruces-reuse	probe=0	db=100mb_20t.db	round=0	reads=5	writes=2	scan=0	n=9115	p50=30400	mean=32728	p95=45700	p99=61300	p999=132000	min=23600	max=247500
+ROW	exp=work	system=ncruces-stock	probe=0	db=100mb_20t.db	round=0	reads=16	writes=0	scan=0	n=18900	p50=15200	mean=15703	p95=19800	p99=25700	p999=45300	min=12600	max=108400
+ROW	exp=work	system=ncruces-nofork	probe=0	db=100mb_20t.db	round=0	reads=0	writes=0	scan=20000	n=157	p50=1865900	mean=1910673	p95=2147500	p99=2317800	p999=3178100	min=1779900	max=3178100
+ROW	exp=work	system=ncruces-reuse	probe=0	db=100mb_20t.db	round=0	reads=0	writes=16	scan=0	n=1860	p50=153000	mean=161128	p95=220300	p99=279200	p999=433800	min=122500	max=642200
+INFO	ncruces	clock	ns_per_pair=145.4	order_seed=55	0
+INFO	ncruces	PRAGMA page_size on the dataset	4096
+INFO	ncruces	gc	cycles=47	pause_total_ms=4.5	gc_cpu_fraction=0.0010	procs=12	wall_s=13.4
+# 2026-12-20T15:45:19Z pass 2 on data/100mb_20t.db
+ROW	exp=work	system=ncruces-stock	probe=0	db=100mb_20t.db	round=0	reads=16	writes=0	scan=0	n=16624	p50=16500	mean=17859	p95=26700	p99=33700	p999=63000	min=14000	max=214500
+ROW	exp=work	system=ncruces-nofork	probe=0	db=100mb_20t.db	round=0	reads=0	writes=0	scan=20000	n=153	p50=1873900	mean=1967269	p95=2307700	p99=2552900	p999=2999300	min=1796600	max=2999300
+ROW	exp=work	system=ncruces-reuse	probe=0	db=100mb_20t.db	round=0	reads=0	writes=4	scan=0	n=4641	p50=58200	mean=64405	p95=111500	p99=146500	p999=325600	min=34400	max=2308200
+ROW	exp=work	system=ncruces-stock	probe=0	db=100mb_20t.db	round=0	reads=256	writes=0	scan=0	n=1332	p50=207700	mean=225070	p95=331600	p99=385600	p999=472600	min=175200	max=641900
+ROW	exp=work	system=ncruces-reuse	probe=0	db=100mb_20t.db	round=0	reads=0	writes=256	scan=0	n=168	p50=1575600	mean=1792086	p95=2590600	p99=2738100	p999=3174400	min=1276200	max=3174400
+ROW	exp=work	system=ncruces-stock	probe=0	db=100mb_20t.db	round=0	reads=0	writes=1	scan=0	n=20000	p50=7000	mean=8247	p95=12700	p99=19000	p999=146100	min=4900	max=301900
+ROW	exp=work	system=ncruces-stock	probe=0	db=100mb_20t.db	round=0	reads=1	writes=0	scan=0	n=20000	p50=2500	mean=2675	p95=3400	p99=5300	p999=8800	min=2100	max=75000
+ROW	exp=work	system=ncruces-reuse	probe=0	db=100mb_20t.db	round=0	reads=4096	writes=0	scan=0	n=87	p50=3386900	mean=3470090	p95=3893300	p99=4299000	p999=4311200	min=3147400	max=4311200
+ROW	exp=work	system=ncruces-reuse	probe=0	db=100mb_20t.db	round=0	reads=5	writes=2	scan=0	n=8832	p50=30400	mean=33764	p95=52300	p99=74400	p999=136900	min=22300	max=336000
+ROW	exp=work	system=ncruces-stock	probe=0	db=100mb_20t.db	round=0	reads=4096	writes=0	scan=0	n=99	p50=2981200	mean=3040081	p95=3445900	p99=3664000	p999=4647000	min=2521200	max=4647000
+ROW	exp=work	system=ncruces-stock	probe=0	db=100mb_20t.db	round=0	reads=0	writes=16	scan=0	n=2914	p50=89200	mean=102719	p95=178600	p99=293400	p999=598400	min=68200	max=864700
+ROW	exp=work	system=ncruces-reuse	probe=0	db=100mb_20t.db	round=0	reads=16	writes=0	scan=0	n=12933	p50=19300	mean=22988	p95=36100	p99=48000	p999=149700	min=16800	max=414600
+ROW	exp=work	system=ncruces-nofork	probe=0	db=100mb_20t.db	round=0	reads=0	writes=4	scan=0	n=5631	p50=44700	mean=53046	p95=88900	p99=144300	p999=321800	min=33900	max=807800
+ROW	exp=work	system=ncruces-nofork	probe=0	db=100mb_20t.db	round=0	reads=0	writes=64	scan=0	n=564	p50=482800	mean=532164	p95=723400	p99=862400	p999=1092400	min=395800	max=1475300
+ROW	exp=work	system=ncruces-stock	probe=0	db=100mb_20t.db	round=0	reads=0	writes=256	scan=0	n=229	p50=1210300	mean=1310003	p95=1829200	p99=1927400	p999=2074800	min=910200	max=2074800
+ROW	exp=work	system=ncruces-reuse	probe=0	db=100mb_20t.db	round=0	reads=0	writes=0	scan=20000	n=154	p50=1882600	mean=1958286	p95=2307300	p99=2832600	p999=3081600	min=1780400	max=3081600
+ROW	exp=work	system=ncruces-reuse	probe=0	db=100mb_20t.db	round=0	reads=256	writes=0	scan=0	n=1144	p50=250900	mean=262099	p95=355900	p99=425700	p999=595800	min=227100	max=610400
+ROW	exp=work	system=ncruces-stock	probe=0	db=100mb_20t.db	round=0	reads=0	writes=0	scan=1000	n=2891	p50=98800	mean=103576	p95=138500	p99=180400	p999=262200	min=81900	max=464900
+ROW	exp=work	system=ncruces-stock	probe=0	db=100mb_20t.db	round=0	reads=0	writes=0	scan=20000	n=153	p50=1930200	mean=1962037	p95=2263600	p99=2318700	p999=2394400	min=1741400	max=2394400
+ROW	exp=work	system=ncruces-stock	probe=0	db=100mb_20t.db	round=0	reads=0	writes=64	scan=0	n=975	p50=285400	mean=307723	p95=414900	p99=481800	p999=588200	min=253300	max=645300
+ROW	exp=work	system=ncruces-reuse	probe=0	db=100mb_20t.db	round=0	reads=0	writes=1	scan=0	n=16201	p50=15400	mean=18317	p95=31400	p99=44400	p999=81300	min=10400	max=257500
+ROW	exp=work	system=ncruces-nofork	probe=0	db=100mb_20t.db	round=0	reads=0	writes=0	scan=1000	n=2897	p50=96800	mean=103355	p95=149500	p99=183000	p999=259800	min=84400	max=309500
+ROW	exp=work	system=ncruces-nofork	probe=0	db=100mb_20t.db	round=0	reads=1	writes=0	scan=0	n=20000	p50=3000	mean=3225	p95=4400	p99=6800	p999=10800	min=2600	max=102900
+ROW	exp=work	system=ncruces-stock	probe=0	db=100mb_20t.db	round=0	reads=5	writes=2	scan=0	n=15140	p50=17600	mean=19639	p95=27600	p99=45800	p999=176500	min=14500	max=253100
+ROW	exp=work	system=ncruces-nofork	probe=0	db=100mb_20t.db	round=0	reads=16	writes=0	scan=0	n=15758	p50=17700	mean=18855	p95=29100	p99=35100	p999=58800	min=15700	max=122300
+ROW	exp=work	system=ncruces-reuse	probe=0	db=100mb_20t.db	round=0	reads=0	writes=1024	scan=0	n=43	p50=6484200	mean=7069295	p95=9659000	p99=11605400	p999=11605400	min=5039100	max=11605400
+ROW	exp=work	system=ncruces-nofork	probe=0	db=100mb_20t.db	round=0	reads=4096	writes=0	scan=0	n=87	p50=3380200	mean=3468026	p95=3942000	p99=4232600	p999=4664700	min=3133500	max=4664700
+ROW	exp=work	system=ncruces-reuse	probe=0	db=100mb_20t.db	round=0	reads=1	writes=0	scan=0	n=20000	p50=3900	mean=4112	p95=4800	p99=8700	p999=14300	min=3500	max=41200
+ROW	exp=work	system=ncruces-stock	probe=0	db=100mb_20t.db	round=0	reads=0	writes=1024	scan=0	n=75	p50=3797600	mean=4045743	p95=5775100	p99=6689300	p999=7679700	min=3015600	max=7679700
+ROW	exp=work	system=ncruces-nofork	probe=0	db=100mb_20t.db	round=0	reads=5	writes=2	scan=0	n=8820	p50=30300	mean=33810	p95=52000	p99=70900	p999=191500	min=23500	max=512100
+ROW	exp=work	system=ncruces-nofork	probe=0	db=100mb_20t.db	round=0	reads=256	writes=0	scan=0	n=1239	p50=232800	mean=241993	p95=314800	p99=380400	p999=481000	min=207900	max=540000
+ROW	exp=work	system=ncruces-nofork	probe=0	db=100mb_20t.db	round=0	reads=0	writes=1024	scan=0	n=53	p50=5549700	mean=5686730	p95=6439100	p99=7456700	p999=8110200	min=5100900	max=8110200
+ROW	exp=work	system=ncruces-reuse	probe=0	db=100mb_20t.db	round=0	reads=0	writes=64	scan=0	n=549	p50=512800	mean=546697	p95=814600	p99=902000	p999=1013000	min=413700	max=1066800
+ROW	exp=work	system=ncruces-nofork	probe=0	db=100mb_20t.db	round=0	reads=0	writes=256	scan=0	n=200	p50=1419700	mean=1505425	p95=2023400	p99=2360800	p999=2384100	min=1227800	max=2384100
+ROW	exp=work	system=ncruces-reuse	probe=0	db=100mb_20t.db	round=0	reads=0	writes=16	scan=0	n=1721	p50=159900	mean=174018	p95=259400	p99=344000	p999=485200	min=126900	max=550300
+ROW	exp=work	system=ncruces-nofork	probe=0	db=100mb_20t.db	round=0	reads=0	writes=16	scan=0	n=1975	p50=140600	mean=151713	p95=213600	p99=300500	p999=516600	min=115300	max=569800
+ROW	exp=work	system=ncruces-nofork	probe=0	db=100mb_20t.db	round=0	reads=0	writes=1	scan=0	n=18364	p50=14500	mean=16147	p95=25100	p99=36200	p999=93000	min=9300	max=378400
+ROW	exp=work	system=ncruces-reuse	probe=0	db=100mb_20t.db	round=0	reads=0	writes=0	scan=1000	n=2879	p50=98900	mean=104033	p95=141700	p99=173200	p999=242200	min=92600	max=297300
+ROW	exp=work	system=ncruces-stock	probe=0	db=100mb_20t.db	round=0	reads=0	writes=4	scan=0	n=12223	p50=21900	mean=24371	p95=35800	p99=73800	p999=192300	min=17700	max=294200
+INFO	ncruces	clock	ns_per_pair=145.7	order_seed=56	0
+INFO	ncruces	PRAGMA page_size on the dataset	4096
+INFO	ncruces	gc	cycles=44	pause_total_ms=0.6	gc_cpu_fraction=0.0007	procs=12	wall_s=13.6
+# 2026-12-20T15:46:08Z pass 3 on data/100mb_20t.db
+ROW	exp=work	system=ncruces-reuse	probe=0	db=100mb_20t.db	round=0	reads=0	writes=16	scan=0	n=1676	p50=155300	mean=178839	p95=273900	p99=377100	p999=534700	min=123100	max=584800
+ROW	exp=work	system=ncruces-nofork	probe=0	db=100mb_20t.db	round=0	reads=0	writes=0	scan=20000	n=159	p50=1853700	mean=1895430	p95=2126300	p99=2349500	p999=2524900	min=1773500	max=2524900
+ROW	exp=work	system=ncruces-nofork	probe=0	db=100mb_20t.db	round=0	reads=0	writes=1024	scan=0	n=45	p50=6311800	mean=6817818	p95=10998100	p99=12113000	p999=12113000	min=5246200	max=12113000
+ROW	exp=work	system=ncruces-stock	probe=0	db=100mb_20t.db	round=0	reads=0	writes=1024	scan=0	n=81	p50=3410900	mean=3737391	p95=5602400	p99=6026800	p999=6402000	min=2966200	max=6402000
+ROW	exp=work	system=ncruces-stock	probe=0	db=100mb_20t.db	round=0	reads=0	writes=64	scan=0	n=997	p50=275600	mean=300821	p95=423800	p99=512900	p999=663200	min=252500	max=676900
+ROW	exp=work	system=ncruces-reuse	probe=0	db=100mb_20t.db	round=0	reads=0	writes=64	scan=0	n=433	p50=617500	mean=693795	p95=999200	p99=1330800	p999=1759600	min=447900	max=1759600
+ROW	exp=work	system=ncruces-reuse	probe=0	db=100mb_20t.db	round=0	reads=0	writes=1024	scan=0	n=41	p50=7436800	mean=7545232	p95=9928000	p99=10829200	p999=10829200	min=5020300	max=10829200
+ROW	exp=work	system=ncruces-stock	probe=0	db=100mb_20t.db	round=0	reads=0	writes=256	scan=0	n=288	p50=1008200	mean=1042850	p95=1305500	p99=1458000	p999=1793400	min=847500	max=1793400
+ROW	exp=work	system=ncruces-reuse	probe=0	db=100mb_20t.db	round=0	reads=5	writes=2	scan=0	n=8297	p50=30800	mean=35943	p95=60600	p99=80700	p999=158400	min=22600	max=261400
+ROW	exp=work	system=ncruces-nofork	probe=0	db=100mb_20t.db	round=0	reads=4096	writes=0	scan=0	n=88	p50=3379500	mean=3411444	p95=3673200	p99=3869700	p999=3874100	min=3132300	max=3874100
+ROW	exp=work	system=ncruces-reuse	probe=0	db=100mb_20t.db	round=0	reads=1	writes=0	scan=0	n=20000	p50=3900	mean=4017	p95=4300	p99=8200	p999=14300	min=3500	max=196800
+ROW	exp=work	system=ncruces-stock	probe=0	db=100mb_20t.db	round=0	reads=0	writes=1	scan=0	n=20000	p50=6800	mean=7652	p95=9800	p99=15300	p999=108100	min=5200	max=238300
+ROW	exp=work	system=ncruces-nofork	probe=0	db=100mb_20t.db	round=0	reads=5	writes=2	scan=0	n=9580	p50=29200	mean=31121	p95=42700	p99=61500	p999=115000	min=23100	max=354100
+ROW	exp=work	system=ncruces-nofork	probe=0	db=100mb_20t.db	round=0	reads=0	writes=16	scan=0	n=2074	p50=135700	mean=144479	p95=203800	p99=264900	p999=432700	min=113800	max=736000
+ROW	exp=work	system=ncruces-nofork	probe=0	db=100mb_20t.db	round=0	reads=256	writes=0	scan=0	n=1254	p50=231100	mean=239075	p95=303400	p99=364700	p999=546100	min=207700	max=563000
+ROW	exp=work	system=ncruces-reuse	probe=0	db=100mb_20t.db	round=0	reads=0	writes=1	scan=0	n=17191	p50=15300	mean=17250	p95=27300	p99=40800	p999=80300	min=10600	max=260600
+ROW	exp=work	system=ncruces-stock	probe=0	db=100mb_20t.db	round=0	reads=0	writes=16	scan=0	n=3062	p50=81900	mean=97754	p95=167100	p99=251800	p999=350300	min=67400	max=459500
+ROW	exp=work	system=ncruces-reuse	probe=0	db=100mb_20t.db	round=0	reads=0	writes=0	scan=20000	n=154	p50=1919500	mean=1951175	p95=2176700	p99=2391800	p999=2775500	min=1806700	max=2775500
+ROW	exp=work	system=ncruces-reuse	probe=0	db=100mb_20t.db	round=0	reads=0	writes=0	scan=1000	n=2817	p50=99200	mean=106304	p95=154200	p99=181900	p999=256800	min=93400	max=361300
+ROW	exp=work	system=ncruces-reuse	probe=0	db=100mb_20t.db	round=0	reads=4096	writes=0	scan=0	n=85	p50=3404200	mean=3531211	p95=4180100	p99=4440400	p999=4778400	min=3120700	max=4778400
+ROW	exp=work	system=ncruces-stock	probe=0	db=100mb_20t.db	round=0	reads=5	writes=2	scan=0	n=14771	p50=17700	mean=20125	p95=30100	p99=50600	p999=171000	min=14200	max=286400
+ROW	exp=work	system=ncruces-stock	probe=0	db=100mb_20t.db	round=0	reads=256	writes=0	scan=0	n=1326	p50=214100	mean=226177	p95=327600	p99=414700	p999=493200	min=173600	max=494700
+ROW	exp=work	system=ncruces-nofork	probe=0	db=100mb_20t.db	round=0	reads=0	writes=64	scan=0	n=546	p50=482500	mean=549611	p95=798200	p99=960600	p999=1225800	min=383200	max=1305400
+ROW	exp=work	system=ncruces-stock	probe=0	db=100mb_20t.db	round=0	reads=0	writes=4	scan=0	n=11460	p50=22000	mean=25986	p95=41400	p99=108200	p999=200800	min=18300	max=339300
+ROW	exp=work	system=ncruces-nofork	probe=0	db=100mb_20t.db	round=0	reads=0	writes=0	scan=1000	n=2722	p50=97200	mean=109998	p95=183500	p99=199800	p999=262200	min=85700	max=349800
+ROW	exp=work	system=ncruces-reuse	probe=0	db=100mb_20t.db	round=0	reads=256	writes=0	scan=0	n=1129	p50=251800	mean=265603	p95=366700	p99=430000	p999=490800	min=229700	max=521900
+ROW	exp=work	system=ncruces-nofork	probe=0	db=100mb_20t.db	round=0	reads=1	writes=0	scan=0	n=20000	p50=3100	mean=3320	p95=4500	p99=6900	p999=20400	min=2500	max=165200
+ROW	exp=work	system=ncruces-reuse	probe=0	db=100mb_20t.db	round=0	reads=0	writes=4	scan=0	n=5138	p50=49300	mean=58169	p95=96100	p99=137700	p999=226800	min=35200	max=358500
+ROW	exp=work	system=ncruces-stock	probe=0	db=100mb_20t.db	round=0	reads=1	writes=0	scan=0	n=20000	p50=2600	mean=2785	p95=4000	p99=6100	p999=15800	min=2100	max=64100
+ROW	exp=work	system=ncruces-stock	probe=0	db=100mb_20t.db	round=0	reads=0	writes=0	scan=20000	n=127	p50=2153400	mean=2375687	p95=3456600	p99=3602700	p999=3844700	min=1783300	max=3844700
+ROW	exp=work	system=ncruces-reuse	probe=0	db=100mb_20t.db	round=0	reads=16	writes=0	scan=0	n=14119	p50=18800	mean=21053	p95=34800	p99=42500	p999=72500	min=17100	max=142400
+ROW	exp=work	system=ncruces-stock	probe=0	db=100mb_20t.db	round=0	reads=0	writes=0	scan=1000	n=2585	p50=103500	mean=115831	p95=187400	p99=224900	p999=347300	min=82800	max=1117300
+ROW	exp=work	system=ncruces-stock	probe=0	db=100mb_20t.db	round=0	reads=16	writes=0	scan=0	n=18677	p50=15200	mean=15884	p95=21700	p99=29500	p999=54400	min=12300	max=269400
+ROW	exp=work	system=ncruces-nofork	probe=0	db=100mb_20t.db	round=0	reads=0	writes=4	scan=0	n=6064	p50=43100	mean=49243	p95=73900	p99=104100	p999=234800	min=33500	max=359400
+ROW	exp=work	system=ncruces-reuse	probe=0	db=100mb_20t.db	round=0	reads=0	writes=256	scan=0	n=163	p50=1736400	mean=1853274	p95=2439100	p99=2617400	p999=3513800	min=1308400	max=3513800
+ROW	exp=work	system=ncruces-stock	probe=0	db=100mb_20t.db	round=0	reads=4096	writes=0	scan=0	n=93	p50=3110900	mean=3241087	p95=4195900	p99=5026600	p999=5311800	min=2566500	max=5311800
+ROW	exp=work	system=ncruces-nofork	probe=0	db=100mb_20t.db	round=0	reads=16	writes=0	scan=0	n=14113	p50=18500	mean=21050	p95=32200	p99=44000	p999=85600	min=15600	max=288000
+ROW	exp=work	system=ncruces-nofork	probe=0	db=100mb_20t.db	round=0	reads=0	writes=1	scan=0	n=18509	p50=14500	mean=16009	p95=24700	p99=34600	p999=72300	min=9000	max=659700
+ROW	exp=work	system=ncruces-nofork	probe=0	db=100mb_20t.db	round=0	reads=0	writes=256	scan=0	n=188	p50=1507800	mean=1595935	p95=2129100	p99=2429600	p999=2981400	min=1288400	max=2981400
+INFO	ncruces	clock	ns_per_pair=152.9	order_seed=57	0
+INFO	ncruces	PRAGMA page_size on the dataset	4096
+INFO	ncruces	gc	cycles=40	pause_total_ms=5.5	gc_cpu_fraction=0.0009	procs=12	wall_s=13.6
+# 2026-12-20T15:46:57Z pass 4 on data/100mb_20t.db
+ROW	exp=work	system=ncruces-nofork	probe=0	db=100mb_20t.db	round=0	reads=0	writes=256	scan=0	n=189	p50=1455700	mean=1593276	p95=2079000	p99=2292800	p999=2350100	min=1225000	max=2350100
+ROW	exp=work	system=ncruces-reuse	probe=0	db=100mb_20t.db	round=0	reads=0	writes=16	scan=0	n=1589	p50=165800	mean=188565	p95=276100	p99=329400	p999=563900	min=123900	max=726000
+ROW	exp=work	system=ncruces-stock	probe=0	db=100mb_20t.db	round=0	reads=256	writes=0	scan=0	n=1497	p50=192000	mean=200274	p95=258400	p99=338100	p999=415500	min=168800	max=459400
+ROW	exp=work	system=ncruces-stock	probe=0	db=100mb_20t.db	round=0	reads=0	writes=0	scan=1000	n=2832	p50=98200	mean=105743	p95=154000	p99=186300	p999=258800	min=80900	max=315600
+ROW	exp=work	system=ncruces-nofork	probe=0	db=100mb_20t.db	round=0	reads=4096	writes=0	scan=0	n=88	p50=3388300	mean=3438693	p95=3738100	p99=3832200	p999=3957600	min=3145400	max=3957600
+ROW	exp=work	system=ncruces-stock	probe=0	db=100mb_20t.db	round=0	reads=0	writes=256	scan=0	n=293	p50=995700	mean=1024295	p95=1245600	p99=1652900	p999=1831900	min=836900	max=1831900
+ROW	exp=work	system=ncruces-nofork	probe=0	db=100mb_20t.db	round=0	reads=0	writes=16	scan=0	n=1854	p50=141100	mean=161680	p95=253100	p99=370900	p999=577400	min=115800	max=697800
+ROW	exp=work	system=ncruces-reuse	probe=0	db=100mb_20t.db	round=0	reads=1	writes=0	scan=0	n=20000	p50=3900	mean=4649	p95=8600	p99=10000	p999=25200	min=3600	max=172000
+ROW	exp=work	system=ncruces-nofork	probe=0	db=100mb_20t.db	round=0	reads=256	writes=0	scan=0	n=1051	p50=247000	mean=285197	p95=427300	p99=478600	p999=552400	min=213900	max=585900
+ROW	exp=work	system=ncruces-reuse	probe=0	db=100mb_20t.db	round=0	reads=0	writes=0	scan=1000	n=2774	p50=99100	mean=107926	p95=160800	p99=194500	p999=283400	min=93400	max=358900
+ROW	exp=work	system=ncruces-nofork	probe=0	db=100mb_20t.db	round=0	reads=0	writes=1024	scan=0	n=52	p50=5566600	mean=5799806	p95=7160700	p99=7706100	p999=8837000	min=5085800	max=8837000
+ROW	exp=work	system=ncruces-stock	probe=0	db=100mb_20t.db	round=0	reads=0	writes=16	scan=0	n=3466	p50=76500	mean=86323	p95=142300	p99=218300	p999=310800	min=65900	max=410500
+ROW	exp=work	system=ncruces-nofork	probe=0	db=100mb_20t.db	round=0	reads=0	writes=0	scan=20000	n=137	p50=1995500	mean=2203335	p95=3516800	p99=5636800	p999=6333200	min=1797000	max=6333200
+ROW	exp=work	system=ncruces-reuse	probe=0	db=100mb_20t.db	round=0	reads=0	writes=1	scan=0	n=16559	p50=15200	mean=17917	p95=29800	p99=43900	p999=102000	min=10500	max=213700
+ROW	exp=work	system=ncruces-nofork	probe=0	db=100mb_20t.db	round=0	reads=0	writes=0	scan=1000	n=2577	p50=99500	mean=116169	p95=189200	p99=223700	p999=372600	min=84900	max=530400
+ROW	exp=work	system=ncruces-stock	probe=0	db=100mb_20t.db	round=0	reads=5	writes=2	scan=0	n=13367	p50=19100	mean=22243	p95=36500	p99=65500	p999=243400	min=14600	max=512100
+ROW	exp=work	system=ncruces-nofork	probe=0	db=100mb_20t.db	round=0	reads=5	writes=2	scan=0	n=6744	p50=36600	mean=44230	p95=68500	p99=99900	p999=284700	min=25200	max=1419300
+ROW	exp=work	system=ncruces-nofork	probe=0	db=100mb_20t.db	round=0	reads=1	writes=0	scan=0	n=20000	p50=3100	mean=3214	p95=3900	p99=6100	p999=10000	min=2600	max=83900
+ROW	exp=work	system=ncruces-stock	probe=0	db=100mb_20t.db	round=0	reads=0	writes=4	scan=0	n=12019	p50=22400	mean=24775	p95=31300	p99=107400	p999=206300	min=17800	max=278600
+ROW	exp=work	system=ncruces-reuse	probe=0	db=100mb_20t.db	round=0	reads=256	writes=0	scan=0	n=1123	p50=259300	mean=267040	p95=340700	p99=390200	p999=483000	min=237700	max=500200
+ROW	exp=work	system=ncruces-reuse	probe=0	db=100mb_20t.db	round=0	reads=0	writes=4	scan=0	n=6406	p50=43300	mean=46636	p95=64300	p99=85600	p999=209800	min=32500	max=334900
+ROW	exp=work	system=ncruces-stock	probe=0	db=100mb_20t.db	round=0	reads=1	writes=0	scan=0	n=20000	p50=2600	mean=2777	p95=3800	p99=4900	p999=11100	min=2200	max=289000
+ROW	exp=work	system=ncruces-reuse	probe=0	db=100mb_20t.db	round=0	reads=0	writes=64	scan=0	n=524	p50=511300	mean=572323	p95=878900	p99=982300	p999=1165200	min=413200	max=1341700
+ROW	exp=work	system=ncruces-nofork	probe=0	db=100mb_20t.db	round=0	reads=0	writes=1	scan=0	n=16775	p50=15300	mean=17671	p95=28700	p99=41400	p999=99000	min=9600	max=383600
+ROW	exp=work	system=ncruces-reuse	probe=0	db=100mb_20t.db	round=0	reads=0	writes=256	scan=0	n=193	p50=1522900	mean=1558705	p95=1878900	p99=2063800	p999=3232500	min=1342500	max=3232500
+ROW	exp=work	system=ncruces-reuse	probe=0	db=100mb_20t.db	round=0	reads=16	writes=0	scan=0	n=15490	p50=18200	mean=19127	p95=26100	p99=31300	p999=54500	min=16300	max=340000
+ROW	exp=work	system=ncruces-reuse	probe=0	db=100mb_20t.db	round=0	reads=0	writes=0	scan=20000	n=157	p50=1886200	mean=1916095	p95=2098400	p99=2285100	p999=2649700	min=1802300	max=2649700
+ROW	exp=work	system=ncruces-nofork	probe=0	db=100mb_20t.db	round=0	reads=16	writes=0	scan=0	n=16105	p50=17700	mean=18412	p95=24700	p99=31300	p999=50900	min=15800	max=228100
+ROW	exp=work	system=ncruces-reuse	probe=0	db=100mb_20t.db	round=0	reads=5	writes=2	scan=0	n=9158	p50=30000	mean=32567	p95=47000	p99=64600	p999=129800	min=22600	max=778700
+ROW	exp=work	system=ncruces-stock	probe=0	db=100mb_20t.db	round=0	reads=0	writes=0	scan=20000	n=152	p50=1932700	mean=1980295	p95=2300200	p99=2502100	p999=3164700	min=1715000	max=3164700
+ROW	exp=work	system=ncruces-stock	probe=0	db=100mb_20t.db	round=0	reads=0	writes=64	scan=0	n=986	p50=281500	mean=304029	p95=407900	p99=501100	p999=707600	min=248200	max=813000
+ROW	exp=work	system=ncruces-reuse	probe=0	db=100mb_20t.db	round=0	reads=0	writes=1024	scan=0	n=42	p50=6715600	mean=7222874	p95=11613800	p99=12038700	p999=12038700	min=5002100	max=12038700
+ROW	exp=work	system=ncruces-reuse	probe=0	db=100mb_20t.db	round=0	reads=4096	writes=0	scan=0	n=87	p50=3397700	mean=3464105	p95=3856100	p99=4066000	p999=4614400	min=3169100	max=4614400
+ROW	exp=work	system=ncruces-nofork	probe=0	db=100mb_20t.db	round=0	reads=0	writes=4	scan=0	n=6546	p50=41100	mean=45624	p95=66200	p99=95600	p999=167400	min=32400	max=531600
+ROW	exp=work	system=ncruces-stock	probe=0	db=100mb_20t.db	round=0	reads=4096	writes=0	scan=0	n=104	p50=2887200	mean=2884353	p95=3262400	p99=3649600	p999=3733600	min=2500200	max=3733600
+ROW	exp=work	system=ncruces-stock	probe=0	db=100mb_20t.db	round=0	reads=16	writes=0	scan=0	n=18909	p50=15100	mean=15689	p95=20400	p99=25800	p999=51000	min=12600	max=481000
+ROW	exp=work	system=ncruces-nofork	probe=0	db=100mb_20t.db	round=0	reads=0	writes=64	scan=0	n=610	p50=451700	mean=492104	p95=681300	p99=960300	p999=1289300	min=387700	max=1403500
+ROW	exp=work	system=ncruces-stock	probe=0	db=100mb_20t.db	round=0	reads=0	writes=1	scan=0	n=20000	p50=7500	mean=8299	p95=10100	p99=15500	p999=160900	min=5300	max=270500
+ROW	exp=work	system=ncruces-stock	probe=0	db=100mb_20t.db	round=0	reads=0	writes=1024	scan=0	n=86	p50=3487600	mean=3521663	p95=3957500	p99=4358500	p999=4368000	min=2977000	max=4368000
+INFO	ncruces	clock	ns_per_pair=146.3	order_seed=58	0
+INFO	ncruces	PRAGMA page_size on the dataset	4096
+INFO	ncruces	gc	cycles=44	pause_total_ms=2.5	gc_cpu_fraction=0.0009	procs=12	wall_s=13.6
+# 2026-12-20T15:47:46Z pass 5 on data/100mb_20t.db
+ROW	exp=work	system=ncruces-reuse	probe=0	db=100mb_20t.db	round=0	reads=0	writes=0	scan=1000	n=2930	p50=98400	mean=102211	p95=138100	p99=158400	p999=226900	min=92100	max=365100
+ROW	exp=work	system=ncruces-nofork	probe=0	db=100mb_20t.db	round=0	reads=5	writes=2	scan=0	n=8705	p50=30200	mean=34264	p95=49900	p99=68400	p999=159500	min=23100	max=247800
+ROW	exp=work	system=ncruces-reuse	probe=0	db=100mb_20t.db	round=0	reads=0	writes=1	scan=0	n=16697	p50=15500	mean=17778	p95=26900	p99=41900	p999=76700	min=10000	max=739500
+ROW	exp=work	system=ncruces-nofork	probe=0	db=100mb_20t.db	round=0	reads=256	writes=0	scan=0	n=1234	p50=235200	mean=243030	p95=323700	p99=381100	p999=428200	min=205300	max=512300
+ROW	exp=work	system=ncruces-stock	probe=0	db=100mb_20t.db	round=0	reads=0	writes=1024	scan=0	n=85	p50=3515200	mean=3539524	p95=4014200	p99=4223900	p999=4263700	min=3047700	max=4263700
+ROW	exp=work	system=ncruces-reuse	probe=0	db=100mb_20t.db	round=0	reads=0	writes=16	scan=0	n=1646	p50=160200	mean=182097	p95=268300	p99=357800	p999=532400	min=125900	max=567900
+ROW	exp=work	system=ncruces-stock	probe=0	db=100mb_20t.db	round=0	reads=1	writes=0	scan=0	n=20000	p50=2600	mean=2657	p95=3300	p99=4500	p999=9600	min=2100	max=100700
+ROW	exp=work	system=ncruces-stock	probe=0	db=100mb_20t.db	round=0	reads=0	writes=16	scan=0	n=3346	p50=79000	mean=89448	p95=156500	p99=238800	p999=313100	min=68500	max=346700
+ROW	exp=work	system=ncruces-stock	probe=0	db=100mb_20t.db	round=0	reads=256	writes=0	scan=0	n=1414	p50=204600	mean=211947	p95=278900	p99=315000	p999=529400	min=174700	max=679400
+ROW	exp=work	system=ncruces-stock	probe=0	db=100mb_20t.db	round=0	reads=0	writes=4	scan=0	n=12923	p50=21200	mean=23043	p95=28500	p99=56200	p999=171000	min=18100	max=246500
+ROW	exp=work	system=ncruces-nofork	probe=0	db=100mb_20t.db	round=0	reads=0	writes=1024	scan=0	n=50	p50=5637700	mean=6038384	p95=9105100	p99=10226500	p999=10226500	min=5123100	max=10226500
+ROW	exp=work	system=ncruces-nofork	probe=0	db=100mb_20t.db	round=0	reads=0	writes=1	scan=0	n=20000	p50=13900	mean=14671	p95=20000	p99=28000	p999=58100	min=9300	max=336000
+ROW	exp=work	system=ncruces-stock	probe=0	db=100mb_20t.db	round=0	reads=5	writes=2	scan=0	n=15601	p50=17400	mean=19051	p95=24100	p99=43800	p999=162600	min=14400	max=574900
+ROW	exp=work	system=ncruces-nofork	probe=0	db=100mb_20t.db	round=0	reads=0	writes=0	scan=1000	n=2975	p50=96700	mean=100648	p95=128200	p99=162800	p999=238300	min=84600	max=684600
+ROW	exp=work	system=ncruces-nofork	probe=0	db=100mb_20t.db	round=0	reads=0	writes=4	scan=0	n=5385	p50=55700	mean=55500	p95=81100	p99=111800	p999=215800	min=32500	max=246200
+ROW	exp=work	system=ncruces-reuse	probe=0	db=100mb_20t.db	round=0	reads=0	writes=64	scan=0	n=581	p50=501800	mean=516213	p95=638800	p99=841100	p999=1083100	min=427000	max=1194300
+ROW	exp=work	system=ncruces-reuse	probe=0	db=100mb_20t.db	round=0	reads=0	writes=4	scan=0	n=6181	p50=44900	mean=48342	p95=66800	p99=90300	p999=211800	min=33600	max=564900
+ROW	exp=work	system=ncruces-reuse	probe=0	db=100mb_20t.db	round=0	reads=256	writes=0	scan=0	n=1121	p50=261300	mean=267567	p95=318200	p99=380800	p999=433900	min=238900	max=437800
+ROW	exp=work	system=ncruces-nofork	probe=0	db=100mb_20t.db	round=0	reads=1	writes=0	scan=0	n=20000	p50=3100	mean=3188	p95=3600	p99=5900	p999=9300	min=2600	max=40700
+ROW	exp=work	system=ncruces-stock	probe=0	db=100mb_20t.db	round=0	reads=0	writes=0	scan=1000	n=2938	p50=99100	mean=101811	p95=116300	p99=159900	p999=198900	min=82200	max=286100
+ROW	exp=work	system=ncruces-stock	probe=0	db=100mb_20t.db	round=0	reads=0	writes=256	scan=0	n=294	p50=996600	mean=1020636	p95=1239200	p99=1479000	p999=1787600	min=842800	max=1787600
+ROW	exp=work	system=ncruces-nofork	probe=0	db=100mb_20t.db	round=0	reads=16	writes=0	scan=0	n=16351	p50=17500	mean=18174	p95=24200	p99=29800	p999=55200	min=15500	max=508500
+ROW	exp=work	system=ncruces-stock	probe=0	db=100mb_20t.db	round=0	reads=0	writes=0	scan=20000	n=155	p50=1934500	mean=1944434	p95=2249500	p99=2403900	p999=2788700	min=1621000	max=2788700
+ROW	exp=work	system=ncruces-stock	probe=0	db=100mb_20t.db	round=0	reads=0	writes=64	scan=0	n=987	p50=284000	mean=303909	p95=405800	p99=499200	p999=586900	min=247100	max=664800
+ROW	exp=work	system=ncruces-nofork	probe=0	db=100mb_20t.db	round=0	reads=4096	writes=0	scan=0	n=87	p50=3386600	mean=3457115	p95=3964800	p99=4011100	p999=4137500	min=3201100	max=4137500
+ROW	exp=work	system=ncruces-reuse	probe=0	db=100mb_20t.db	round=0	reads=1	writes=0	scan=0	n=20000	p50=3800	mean=4049	p95=5700	p99=7100	p999=15600	min=3500	max=72900
+ROW	exp=work	system=ncruces-reuse	probe=0	db=100mb_20t.db	round=0	reads=4096	writes=0	scan=0	n=87	p50=3397800	mean=3473236	p95=3945200	p99=4344900	p999=4453200	min=3188300	max=4453200
+ROW	exp=work	system=ncruces-stock	probe=0	db=100mb_20t.db	round=0	reads=0	writes=1	scan=0	n=20000	p50=7100	mean=7883	p95=9700	p99=14900	p999=122300	min=5200	max=211400
+ROW	exp=work	system=ncruces-reuse	probe=0	db=100mb_20t.db	round=0	reads=0	writes=0	scan=20000	n=157	p50=1888600	mean=1912809	p95=2081800	p99=2275600	p999=2352200	min=1792400	max=2352200
+ROW	exp=work	system=ncruces-nofork	probe=0	db=100mb_20t.db	round=0	reads=0	writes=0	scan=20000	n=157	p50=1869200	mean=1915584	p95=2154000	p99=2385500	p999=2913600	min=1784600	max=2913600
+ROW	exp=work	system=ncruces-reuse	probe=0	db=100mb_20t.db	round=0	reads=16	writes=0	scan=0	n=15503	p50=18200	mean=19180	p95=25600	p99=33200	p999=67800	min=16700	max=2073500
+ROW	exp=work	system=ncruces-nofork	probe=0	db=100mb_20t.db	round=0	reads=0	writes=256	scan=0	n=189	p50=1420500	mean=1592040	p95=2182600	p99=2417600	p999=2590900	min=1235700	max=2590900
+ROW	exp=work	system=ncruces-reuse	probe=0	db=100mb_20t.db	round=0	reads=0	writes=256	scan=0	n=193	p50=1521100	mean=1557512	p95=1910500	p99=2037600	p999=3322300	min=1306500	max=3322300
+ROW	exp=work	system=ncruces-stock	probe=0	db=100mb_20t.db	round=0	reads=16	writes=0	scan=0	n=19735	p50=14400	mean=15029	p95=20000	p99=26600	p999=49700	min=12100	max=236600
+ROW	exp=work	system=ncruces-stock	probe=0	db=100mb_20t.db	round=0	reads=4096	writes=0	scan=0	n=106	p50=2877100	mean=2854476	p95=3260900	p99=3405700	p999=3562700	min=2515800	max=3562700
+ROW	exp=work	system=ncruces-nofork	probe=0	db=100mb_20t.db	round=0	reads=0	writes=64	scan=0	n=659	p50=440500	mean=455622	p95=568400	p99=697400	p999=918400	min=384300	max=1088000
+ROW	exp=work	system=ncruces-nofork	probe=0	db=100mb_20t.db	round=0	reads=0	writes=16	scan=0	n=2054	p50=140200	mean=145874	p95=184000	p99=245300	p999=404900	min=116100	max=551400
+ROW	exp=work	system=ncruces-reuse	probe=0	db=100mb_20t.db	round=0	reads=5	writes=2	scan=0	n=8876	p50=31100	mean=33599	p95=48100	p99=61400	p999=107100	min=23700	max=241700
+ROW	exp=work	system=ncruces-reuse	probe=0	db=100mb_20t.db	round=0	reads=0	writes=1024	scan=0	n=52	p50=5735000	mean=5794350	p95=6248300	p99=7453700	p999=7838900	min=5044900	max=7838900
+INFO	ncruces	clock	ns_per_pair=144.3	order_seed=59	0
+INFO	ncruces	PRAGMA page_size on the dataset	4096
+INFO	ncruces	gc	cycles=47	pause_total_ms=1.9	gc_cpu_fraction=0.0009	procs=12	wall_s=13.5

@@ -1,0 +1,28 @@
+recorded: 2026-12-20T15:54:56Z
+--- operating system
+os: Microsoft Windows 11 Pro 10.0.26300 build 26300
+cpu: AMD Ryzen 5 5600X 6-Core Processor, 6 cores, 12 threads, max 3701 MHz
+memory: 31.9 GiB
+power plan: Balanced
+virtualisation: True
+--- toolchain
+rustc 1.100.1 (20ddd0171 2026-11-25)
+binary: rustc
+commit-hash: 20ddd01716a87c0fcf06ae4752d85a4abc15bcdf
+commit-date: 2026-11-25
+host: x86_64-pc-windows-msvc
+release: 1.100.1
+LLVM version: 23.1.5
+cargo 1.100.1 (3acc79c0c 2026-11-05)
+go version go1.26.7 windows/amd64
+Python 3.14.6
+--- dependencies
+name = "libsqlite3-sys"
+version = "0.41.0"
+name = "parking_lot"
+version = "0.13.0"
+name = "rusqlite"
+version = "0.44.0"
+go 1.26.7
+require github.com/ncruces/go-sqlite3 v0.39.0
+	github.com/ncruces/go-sqlite3-wasm/v6 v6.8.35500 // indirect

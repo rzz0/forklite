@@ -1,0 +1,127 @@
+# Architecture
+
+forklite is unmodified SQLite reading and writing its database file through a
+virtual file system (VFS) whose "file" is a copy-on-write tree of pages held
+in memory.
+
+```mermaid
+flowchart TD
+    Db["Db<br/>pointer to the head"] -->|"head()"| Snap["Snapshot<br/>immutable root"]
+    Snap -->|"fork() / apply() / read()"| Fork["Fork<br/>private root + SQLite connection"]
+    Fork -.->|"snapshot()"| Snap
+    Snap -.->|"promote()"| Db
+    Fork -->|SQL| Pager["SQLite pager"]
+    Pager -->|"xRead / xWrite / xFileSize / xTruncate"| Vfs["VFS (forklite)"]
+    Vfs --> PT["Page table of the fork"]
+    PT --> N["Node, 32 slots"] --> L["Leaf, 32 slots"] --> P["Page, 4 KiB"]
+```
+
+## Page table
+
+`forklite/src/page_table.rs`. A radix tree with 32 slots per node, keyed by
+page number, with 4 KiB pages at the leaves. Every node and page is behind a
+reference-counted pointer.
+
+- Cloning a table clones one pointer. That is the fork and the snapshot.
+- Reading a page follows one pointer per level.
+- Writing a page copies the page and the nodes on the path to it, but only
+  those still shared with another table (`Arc::make_mut`). Everything else
+  stays shared.
+- Dropping a table frees what only it owned.
+- The height grows with the file: three levels cover 128 MiB, four cover
+  4 GiB. The maximum is 2^27 pages, 512 GiB.
+
+It is safe Rust with no dependency on SQLite, checked by a property test
+against a plain vector and by Miri. The choice of 32 slots is measured in
+[benchmarks.md](benchmarks.md).
+
+## Virtual file system
+
+`forklite/src/vfs.rs`. A `sqlite3_vfs` written by hand over
+`libsqlite3-sys`, registered under the name `forklite`. Each fork has one
+file, named after its id, backed by its page table. The page size is fixed at
+4096. Locks are tracked in memory. There is no journal file and no WAL:
+connections run with `journal_mode=MEMORY`, `synchronous=OFF` and
+`temp_store=MEMORY`.
+
+## Db, Snapshot, Fork
+
+`forklite/src/db.rs`.
+
+- **`Snapshot`**: an immutable root. No connection, no page cache. `Send`
+  and `Sync`.
+- **`Fork`**: a private root and one connection. `Send`, not `Sync`.
+  `fork.snapshot()` freezes its committed state; it fails while a write
+  transaction is open.
+- **`Db`**: the head snapshot behind a mutex, the registry of open forks and
+  the counters of live pages and nodes. `promote` swaps the head;
+  `compare_and_promote` swaps it only if it is still the expected snapshot.
+  Existing snapshots and forks keep their own roots, so no connection ever
+  sees a root change underneath it.
+
+In a search, a tree node is a `Snapshot`. Expanding a node is
+`snapshot.apply(..)`, pruning is dropping it, and choosing the winner is
+`db.promote(..)`. Connections in use equal the number of worker threads, not
+the number of live nodes.
+
+## Connection reuse
+
+Opening a SQLite connection is cheap; loading the schema on its first
+statement is not, and grows with the number of tables and indexes. So
+`apply` and `read` take connections from a pool (16 by default,
+`Options::pool_size`) and point them at the snapshot they are asked to
+serve. Three things make that safe.
+
+```mermaid
+flowchart TD
+    A["apply() or read() on a snapshot"] --> B{"Idle connection that parsed<br/>the snapshot's schema id?"}
+    B -- yes --> C["Point its file at the snapshot's root"]
+    C --> D["Make SQLite drop its page cache"]
+    B -- no --> E["Open a new connection"]
+    D --> F["Run the closure"]
+    E --> F
+    F --> G{"Clean? No lock, autocommit, idle,<br/>nothing attached, no temporary objects"}
+    G -- yes --> H["Back to the pool, with the<br/>schema id it now holds"]
+    G -- no --> I["Close it"]
+```
+
+**Clean connections only.** A connection goes back to the pool only if its
+file holds no lock, it is in autocommit mode, no statement is running, and it
+has no attached database and no temporary objects. Otherwise it is closed.
+
+**Page cache.** SQLite revalidates its page cache when a connection goes from
+no lock to a shared lock, by reading 16 bytes at offset 24 of the file. After
+a connection is re-pointed, the VFS answers the next such read with a value
+that cannot match, and SQLite drops its cache. The official
+`SQLITE_FCNTL_RESET_CACHE` does the same at the same speed.
+
+**Schema.** Dropping the page cache does not make SQLite parse the schema
+again; it keeps the schema it parsed until it sees another schema cookie, and
+sibling branches that each changed the schema once carry the same cookie.
+A connection used on such a sibling reads and writes through the wrong
+schema. So every snapshot carries a schema id: a child inherits its parent's
+id unless its transaction changed the schema, in which case it gets a new
+one. A pooled connection remembers the id it parsed and serves only snapshots
+with that id; for any other snapshot a new connection is opened.
+[correctness.md](correctness.md) has the failing programs, the
+alternatives that were tried and the limits of this scheme.
+
+`Options::on_connect` runs once per connection, which is where settings such
+as `PRAGMA foreign_keys=ON` belong. A closure that changes connection
+settings would hand them to the next user of that connection, and the library
+cannot detect it.
+
+## Testing
+
+| Suite | What it checks |
+|---|---|
+| `tests/differential.rs` | random SQL against each fork and against a twin made by a real copy; 10,240 random steps in the long run. Removing either the cache invalidation or the clean-connection check makes it fail |
+| `tests/schema_reuse.rs` | trees of branches whose schemas diverge, compared node by node with independent copies: statement results, schema rows, table contents, `PRAGMA integrity_check`; pools of 0, 1 and 16 |
+| `tests/pool.rs`, `promotion.rs`, `stress.rs`, `leak.rs`, `smoke.rs` | pool rules, head promotion, 12-thread stress, live-object counters back to zero, API basics |
+| unit tests in `page_table.rs` | the tree against a plain vector model; also run under Miri |
+| README examples | compiled and run as documentation tests |
+
+All of these pass on Windows and on Linux (Debian 13). AddressSanitizer and
+ThreadSanitizer runs (Linux, nightly) passed on the Rust side of the library
+before the schema-reuse suite was added and have not been repeated since. They do not instrument SQLite itself, which is C. The CI
+workflow contains those jobs; it has not yet run on a hosted runner.

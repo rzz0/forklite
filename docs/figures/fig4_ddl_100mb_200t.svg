@@ -1,0 +1,75 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 440" width="760" height="440" role="img" aria-label="Throughput against schema-changing expansions (100mb_200t)">
+<rect width="760" height="440" fill="#ffffff"/>
+<text x="70" y="26" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="15" font-weight="600" fill="#191919">Throughput against schema-changing expansions (100mb_200t)</text>
+<line x1="70" x2="545" y1="382.0" y2="382.0" stroke="#e6e6e6" stroke-width="1"/>
+<text x="62" y="386.0" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#666666" text-anchor="end">0.1</text>
+<line x1="70" x2="545" y1="273.3" y2="273.3" stroke="#e6e6e6" stroke-width="1"/>
+<text x="62" y="277.3" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#666666" text-anchor="end">1</text>
+<line x1="70" x2="545" y1="164.7" y2="164.7" stroke="#e6e6e6" stroke-width="1"/>
+<text x="62" y="168.7" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#666666" text-anchor="end">10</text>
+<line x1="70" x2="545" y1="56.0" y2="56.0" stroke="#e6e6e6" stroke-width="1"/>
+<text x="62" y="60.0" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#666666" text-anchor="end">100</text>
+<text x="109.6" y="400" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#666666" text-anchor="middle">0%</text>
+<text x="188.8" y="400" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#666666" text-anchor="middle">0.1%</text>
+<text x="267.9" y="400" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#666666" text-anchor="middle">1%</text>
+<text x="347.1" y="400" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#666666" text-anchor="middle">5%</text>
+<text x="426.2" y="400" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#666666" text-anchor="middle">25%</text>
+<text x="505.4" y="400" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#666666" text-anchor="middle">100%</text>
+<line x1="70" x2="545" y1="382" y2="382" stroke="#666666" stroke-width="1"/>
+<text x="307.5" y="426" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="12" fill="#666666" text-anchor="middle">share of expansions that change the schema</text>
+<text transform="translate(16 219.0) rotate(-90)" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="12" fill="#666666" text-anchor="middle">thousand nodes per second (median)</text>
+<path d="M109.6,267.9 L188.8,267.4 L267.9,269.7 L347.1,267.6 L426.2,268.9 L505.4,270.5" fill="none" stroke="#257de0" stroke-width="2" stroke-linejoin="round"/>
+<circle cx="109.6" cy="267.9" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="188.8" cy="267.4" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="267.9" cy="269.7" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="347.1" cy="267.6" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="426.2" cy="268.9" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="505.4" cy="270.5" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<path d="M109.6,106.7 L188.8,108.5 L267.9,130.5 L347.1,219.2 L426.2,259.5 L505.4,270.2" fill="none" stroke="#f47230" stroke-width="2" stroke-linejoin="round"/>
+<circle cx="109.6" cy="106.7" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<circle cx="188.8" cy="108.5" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<circle cx="267.9" cy="130.5" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<circle cx="347.1" cy="219.2" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<circle cx="426.2" cy="259.5" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<circle cx="505.4" cy="270.2" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<path d="M109.6,262.2 L188.8,262.3 L267.9,262.2 L347.1,264.3 L426.2,263.3 L505.4,265.5" fill="none" stroke="#00b894" stroke-width="2" stroke-linejoin="round"/>
+<circle cx="109.6" cy="262.2" r="4" fill="#00b894" stroke="#ffffff" stroke-width="2"/>
+<circle cx="188.8" cy="262.3" r="4" fill="#00b894" stroke="#ffffff" stroke-width="2"/>
+<circle cx="267.9" cy="262.2" r="4" fill="#00b894" stroke="#ffffff" stroke-width="2"/>
+<circle cx="347.1" cy="264.3" r="4" fill="#00b894" stroke="#ffffff" stroke-width="2"/>
+<circle cx="426.2" cy="263.3" r="4" fill="#00b894" stroke="#ffffff" stroke-width="2"/>
+<circle cx="505.4" cy="265.5" r="4" fill="#00b894" stroke="#ffffff" stroke-width="2"/>
+<path d="M109.6,104.4 L188.8,113.4 L267.9,170.6 L347.1,246.2 L426.2,263.8 L505.4,264.5" fill="none" stroke="#f2a600" stroke-width="2" stroke-linejoin="round"/>
+<circle cx="109.6" cy="104.4" r="4" fill="#f2a600" stroke="#ffffff" stroke-width="2"/>
+<circle cx="188.8" cy="113.4" r="4" fill="#f2a600" stroke="#ffffff" stroke-width="2"/>
+<circle cx="267.9" cy="170.6" r="4" fill="#f2a600" stroke="#ffffff" stroke-width="2"/>
+<circle cx="347.1" cy="246.2" r="4" fill="#f2a600" stroke="#ffffff" stroke-width="2"/>
+<circle cx="426.2" cy="263.8" r="4" fill="#f2a600" stroke="#ffffff" stroke-width="2"/>
+<circle cx="505.4" cy="264.5" r="4" fill="#f2a600" stroke="#ffffff" stroke-width="2"/>
+<path d="M109.6,106.7 L188.8,110.5 L267.9,134.0 L347.1,185.7 L426.2,254.7 L505.4,274.6" fill="none" stroke="#ee7fac" stroke-width="2" stroke-linejoin="round"/>
+<circle cx="109.6" cy="106.7" r="4" fill="#ee7fac" stroke="#ffffff" stroke-width="2"/>
+<circle cx="188.8" cy="110.5" r="4" fill="#ee7fac" stroke="#ffffff" stroke-width="2"/>
+<circle cx="267.9" cy="134.0" r="4" fill="#ee7fac" stroke="#ffffff" stroke-width="2"/>
+<circle cx="347.1" cy="185.7" r="4" fill="#ee7fac" stroke="#ffffff" stroke-width="2"/>
+<circle cx="426.2" cy="254.7" r="4" fill="#ee7fac" stroke="#ffffff" stroke-width="2"/>
+<circle cx="505.4" cy="274.6" r="4" fill="#ee7fac" stroke="#ffffff" stroke-width="2"/>
+<path d="M109.6,109.2 L188.8,111.1 L267.9,171.4 L347.1,246.2 L426.2,262.2 L505.4,265.2" fill="none" stroke="#008a17" stroke-width="2" stroke-linejoin="round"/>
+<circle cx="109.6" cy="109.2" r="4" fill="#008a17" stroke="#ffffff" stroke-width="2"/>
+<circle cx="188.8" cy="111.1" r="4" fill="#008a17" stroke="#ffffff" stroke-width="2"/>
+<circle cx="267.9" cy="171.4" r="4" fill="#008a17" stroke="#ffffff" stroke-width="2"/>
+<circle cx="347.1" cy="246.2" r="4" fill="#008a17" stroke="#ffffff" stroke-width="2"/>
+<circle cx="426.2" cy="262.2" r="4" fill="#008a17" stroke="#ffffff" stroke-width="2"/>
+<circle cx="505.4" cy="265.2" r="4" fill="#008a17" stroke="#ffffff" stroke-width="2"/>
+<rect x="555" y="259.5" width="10" height="10" rx="2" fill="#f2a600"/>
+<text x="570" y="268.5" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#191919">schema id, reload on mismatch</text>
+<rect x="555" y="274.5" width="10" height="10" rx="2" fill="#008a17"/>
+<text x="570" y="283.5" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#191919">unique cookie, reload on mismatch</text>
+<rect x="555" y="289.5" width="10" height="10" rx="2" fill="#00b894"/>
+<text x="570" y="298.5" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#191919">always reload the schema</text>
+<rect x="555" y="304.5" width="10" height="10" rx="2" fill="#f47230"/>
+<text x="570" y="313.5" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#191919">schema id (library default)</text>
+<rect x="555" y="319.5" width="10" height="10" rx="2" fill="#257de0"/>
+<text x="570" y="328.5" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#191919">new connection per expansion</text>
+<rect x="555" y="334.5" width="10" height="10" rx="2" fill="#ee7fac"/>
+<text x="570" y="343.5" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#191919">schema content hash</text>
+</svg>

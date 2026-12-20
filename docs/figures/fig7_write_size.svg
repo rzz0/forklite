@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 440" width="760" height="440" role="img" aria-label="One transaction against rows updated (100 MB, 20 tables)">
+<rect width="760" height="440" fill="#ffffff"/>
+<text x="70" y="26" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="15" font-weight="600" fill="#191919">One transaction against rows updated (100 MB, 20 tables)</text>
+<text x="70" y="43" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#666666">A: 4 KiB page tree, SQLite from C. B: byte-extent tree, SQLite translated to Go.</text>
+<line x1="70" x2="545" y1="382.0" y2="382.0" stroke="#e6e6e6" stroke-width="1"/>
+<text x="62" y="386.0" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#666666" text-anchor="end">1</text>
+<line x1="70" x2="545" y1="300.5" y2="300.5" stroke="#e6e6e6" stroke-width="1"/>
+<text x="62" y="304.5" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#666666" text-anchor="end">10</text>
+<line x1="70" x2="545" y1="219.0" y2="219.0" stroke="#e6e6e6" stroke-width="1"/>
+<text x="62" y="223.0" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#666666" text-anchor="end">100</text>
+<line x1="70" x2="545" y1="137.5" y2="137.5" stroke="#e6e6e6" stroke-width="1"/>
+<text x="62" y="141.5" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#666666" text-anchor="end">1k</text>
+<line x1="70" x2="545" y1="56.0" y2="56.0" stroke="#e6e6e6" stroke-width="1"/>
+<text x="62" y="60.0" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#666666" text-anchor="end">10k</text>
+<text x="70.0" y="400" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#666666" text-anchor="middle">1</text>
+<text x="227.8" y="400" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#666666" text-anchor="middle">10</text>
+<text x="385.6" y="400" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#666666" text-anchor="middle">100</text>
+<text x="543.4" y="400" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#666666" text-anchor="middle">1k</text>
+<line x1="70" x2="545" y1="382" y2="382" stroke="#666666" stroke-width="1"/>
+<text x="307.5" y="426" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="12" fill="#666666" text-anchor="middle">single-row updates in the transaction</text>
+<text transform="translate(16 219.0) rotate(-90)" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="12" fill="#666666" text-anchor="middle">microseconds per transaction (median)</text>
+<path d="M70.0,285.4 L165.0,247.3 L260.0,202.4 L355.0,161.2 L450.0,122.6 L545.0,71.3" fill="none" stroke="#257de0" stroke-width="2" stroke-linejoin="round"/>
+<circle cx="70.0" cy="285.4" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="165.0" cy="247.3" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="260.0" cy="202.4" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="355.0" cy="161.2" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="450.0" cy="122.6" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="545.0" cy="71.3" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<path d="M70.0,301.2 L165.0,262.9 L260.0,217.3 L355.0,179.6 L450.0,136.9 L545.0,94.8" fill="none" stroke="#f47230" stroke-width="2" stroke-linejoin="round"/>
+<circle cx="70.0" cy="301.2" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<circle cx="165.0" cy="262.9" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<circle cx="260.0" cy="217.3" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<circle cx="355.0" cy="179.6" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<circle cx="450.0" cy="136.9" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<circle cx="545.0" cy="94.8" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<path d="M70.0,287.3 L165.0,248.8 L260.0,207.0 L355.0,165.6 L450.0,125.1 L545.0,76.7" fill="none" stroke="#00b894" stroke-width="2" stroke-linejoin="round"/>
+<circle cx="70.0" cy="287.3" r="4" fill="#00b894" stroke="#ffffff" stroke-width="2"/>
+<circle cx="165.0" cy="248.8" r="4" fill="#00b894" stroke="#ffffff" stroke-width="2"/>
+<circle cx="260.0" cy="207.0" r="4" fill="#00b894" stroke="#ffffff" stroke-width="2"/>
+<circle cx="355.0" cy="165.6" r="4" fill="#00b894" stroke="#ffffff" stroke-width="2"/>
+<circle cx="450.0" cy="125.1" r="4" fill="#00b894" stroke="#ffffff" stroke-width="2"/>
+<circle cx="545.0" cy="76.7" r="4" fill="#00b894" stroke="#ffffff" stroke-width="2"/>
+<path d="M70.0,322.3 L165.0,284.5 L260.0,238.1 L355.0,195.2 L450.0,154.0 L545.0,107.8" fill="none" stroke="#f2a600" stroke-width="2" stroke-linejoin="round"/>
+<circle cx="70.0" cy="322.3" r="4" fill="#f2a600" stroke="#ffffff" stroke-width="2"/>
+<circle cx="165.0" cy="284.5" r="4" fill="#f2a600" stroke="#ffffff" stroke-width="2"/>
+<circle cx="260.0" cy="238.1" r="4" fill="#f2a600" stroke="#ffffff" stroke-width="2"/>
+<circle cx="355.0" cy="195.2" r="4" fill="#f2a600" stroke="#ffffff" stroke-width="2"/>
+<circle cx="450.0" cy="154.0" r="4" fill="#f2a600" stroke="#ffffff" stroke-width="2"/>
+<circle cx="545.0" cy="107.8" r="4" fill="#f2a600" stroke="#ffffff" stroke-width="2"/>
+<rect x="555" y="66.3" width="10" height="10" rx="2" fill="#257de0"/>
+<text x="570" y="75.3" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#191919">B, fork</text>
+<rect x="555" y="81.3" width="10" height="10" rx="2" fill="#00b894"/>
+<text x="570" y="90.3" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#191919">B, no fork</text>
+<rect x="555" y="96.3" width="10" height="10" rx="2" fill="#f47230"/>
+<text x="570" y="105.3" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#191919">A, fork</text>
+<rect x="555" y="111.3" width="10" height="10" rx="2" fill="#f2a600"/>
+<text x="570" y="120.3" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#191919">A, no fork</text>
+</svg>

@@ -1,0 +1,197 @@
+# baseline data/10mb_5t.db (10.0 MiB, Shape { tables: 5, rows: 10800 })
+serialize+deserialize  fork          p50   1.34 ms  p99   2.58 ms  max   2.62 ms  (n=300)
+serialize+deserialize  fork+query    p50   1.35 ms  p99   2.60 ms  max   2.64 ms  (n=300)
+backup API             fork          p50   4.60 ms  p99   9.65 ms  max  11.08 ms  (n=300)
+backup API             fork+query    p50   4.61 ms  p99   9.68 ms  max  11.13 ms  (n=300)
+file copy              fork          p50   3.88 ms  p99   5.38 ms  max   6.59 ms  (n=300)
+file copy              fork+query    p50   4.02 ms  p99   5.47 ms  max   6.72 ms  (n=300)
+SAVEPOINT              expand+rollback p50   12.4 us  p99   44.0 us  max  129.4 us  (n=2000)
+stock memdb            steady state     1241782 point reads/s      234822 update txns/s
+# baseline data/100mb_20t.db (100.7 MiB, Shape { tables: 20, rows: 27135 })
+serialize+deserialize  fork          p50  13.00 ms  p99  28.08 ms  max  28.08 ms  (n=40)
+serialize+deserialize  fork+query    p50  13.02 ms  p99  28.11 ms  max  28.11 ms  (n=40)
+backup API             fork          p50  60.88 ms  p99 107.86 ms  max 107.86 ms  (n=40)
+backup API             fork+query    p50  60.89 ms  p99 107.88 ms  max 107.88 ms  (n=40)
+file copy              fork          p50  30.68 ms  p99  35.33 ms  max  35.33 ms  (n=40)
+file copy              fork+query    p50  30.82 ms  p99  35.44 ms  max  35.44 ms  (n=40)
+SAVEPOINT              expand+rollback p50   21.7 us  p99   60.6 us  max  251.9 us  (n=2000)
+stock memdb            steady state      571212 point reads/s      152932 update txns/s
+# baseline data/1000mb_20t.db (1002.5 MiB, Shape { tables: 20, rows: 268128 })
+serialize+deserialize  fork          p50 158.32 ms  p99 206.89 ms  max 206.89 ms  (n=8)
+serialize+deserialize  fork+query    p50 158.33 ms  p99 206.91 ms  max 206.91 ms  (n=8)
+backup API             fork          p50 625.83 ms  p99 632.06 ms  max 632.06 ms  (n=8)
+backup API             fork+query    p50 625.84 ms  p99 632.08 ms  max 632.08 ms  (n=8)
+file copy              fork          p50 290.25 ms  p99 330.73 ms  max 330.73 ms  (n=8)
+file copy              fork+query    p50 291.52 ms  p99 330.83 ms  max 330.83 ms  (n=8)
+SAVEPOINT              expand+rollback p50   24.4 us  p99   66.2 us  max  190.3 us  (n=2000)
+stock memdb            steady state      499384 point reads/s       89543 update txns/s
+# floor data/10mb_5t.db (Shape { tables: 5, rows: 10800 })
+stock shared memdb     open          p50    9.1 us  p99   24.2 us  max   76.7 us  (n=2000)
+stock shared memdb     pragmas       p50   29.7 us  p99   78.9 us  max  150.4 us  (n=2000)
+stock shared memdb     prepare       p50    1.9 us  p99    7.3 us  max   57.3 us  (n=2000)
+stock shared memdb     first query   p50    1.2 us  p99    3.4 us  max   19.9 us  (n=2000)
+stock shared memdb     total         p50   41.9 us  p99  118.4 us  max  168.7 us  (n=2000)
+# forklite data/10mb_5t.db (10.0 MiB, Shape { tables: 5, rows: 10800 }, pool 16)
+import                 6.51 ms , resident 10.3 MiB
+snapshot (head)        mean 17 ns per call
+fork (open+pragmas)    p50   39.4 us  p99  105.5 us  max  226.5 us  (n=2000)
+prepare                p50    1.8 us  p99    6.3 us  max   44.2 us  (n=2000)
+first query            p50    1.3 us  p99    3.2 us  max  129.4 us  (n=2000)
+fork to first query    p50   42.5 us  p99  115.7 us  max  237.6 us  (n=2000)
+fork to first commit   p50   60.9 us  p99  219.2 us  max  282.1 us  (n=2000)
+expand node (apply)    p50   34.5 us  p99   69.5 us  max  238.3 us  (n=2000)
+discard snapshot       p50    1.6 us  p99    3.2 us  max   24.7 us  (n=2000)
+read one row (read)    p50    1.8 us  p99    3.7 us  max  121.8 us  (n=2000)
+memory per snapshot       1 random-row update(s): 18.5 KiB
+memory per snapshot      10 random-row update(s): 111.8 KiB
+memory per snapshot     100 random-row update(s): 498.3 KiB
+memory per snapshot    1000 random-row update(s): 1.7 MiB
+memory per idle fork   150.9 KiB
+forklite fork          steady state     1089765 point reads/s      193492 update txns/s
+# extra data/10mb_5t.db (Shape { tables: 5, rows: 10800 }, pool 16)
+chain of 1000 forks    total 15.59 ms , memory 17.8 MiB
+read at chain depth 1    p50    1.8 us  p99    3.4 us  max   62.2 us  (n=2000)
+read at chain depth 1000 p50    1.8 us  p99    3.6 us  max   31.0 us  (n=2000)
+tree 10x10x10 alive    1110 forks, total 17.01 ms , memory 20.1 MiB
+tree 10x10x10 dfs      1110 forks, total 9.36 ms , peak memory 83.5 KiB
+batch update           forklite 1119194 rows/s , stock 1323224 rows/s
+full scan of t0        forklite cold 1.66 ms warm 1.33 ms , stock cold 1.30 ms warm 1.32 ms
+discard     39 pages   p50    3.7 us  p99    7.4 us  max  100.0 us  (n=200)
+discard    893 pages   p50  355.5 us  p99  555.1 us  max  555.1 us  (n=30)
+discard   2395 pages   p50  982.8 us  p99   1.20 ms  max   1.20 ms  (n=3)
+search forklite  beam 10mb_5t.db         frontier   100   20340 expansions      52669 nodes/s  peak   32.7 MiB  (database 10.2 MiB)  pool 16
+search forklite  mcts 10mb_5t.db         frontier  1000   20000 expansions      41196 nodes/s  peak   92.4 MiB  (database 10.2 MiB)  pool 16
+search forklite  dfs  10mb_5t.db         frontier     0    1364 expansions      57487 nodes/s  peak   10.5 MiB  (database 10.2 MiB)  pool 16
+# floor data/100mb_20t.db (Shape { tables: 20, rows: 27135 })
+stock shared memdb     open          p50   10.3 us  p99   33.9 us  max   86.5 us  (n=2000)
+stock shared memdb     pragmas       p50   89.8 us  p99  220.6 us  max  310.6 us  (n=2000)
+stock shared memdb     prepare       p50    2.2 us  p99    8.4 us  max   52.4 us  (n=2000)
+stock shared memdb     first query   p50    1.8 us  p99    4.8 us  max   27.0 us  (n=2000)
+stock shared memdb     total         p50  104.6 us  p99  252.1 us  max  345.8 us  (n=2000)
+# forklite data/100mb_20t.db (100.7 MiB, Shape { tables: 20, rows: 27135 }, pool 16)
+import                 80.67 ms , resident 101.5 MiB
+snapshot (head)        mean 17 ns per call
+fork (open+pragmas)    p50  101.1 us  p99  249.2 us  max  365.2 us  (n=2000)
+prepare                p50    2.1 us  p99    7.9 us  max   50.9 us  (n=2000)
+first query            p50    2.0 us  p99    6.3 us  max   23.7 us  (n=2000)
+fork to first query    p50  105.1 us  p99  261.9 us  max  376.9 us  (n=2000)
+fork to first commit   p50  129.2 us  p99  286.7 us  max  386.8 us  (n=2000)
+expand node (apply)    p50   25.3 us  p99   78.4 us  max  152.5 us  (n=2000)
+discard snapshot       p50    1.6 us  p99    2.7 us  max   37.0 us  (n=2000)
+read one row (read)    p50    2.0 us  p99    5.6 us  max   16.8 us  (n=2000)
+memory per snapshot       1 random-row update(s): 19.2 KiB
+memory per snapshot      10 random-row update(s): 130.6 KiB
+memory per snapshot     100 random-row update(s): 698.1 KiB
+memory per snapshot    1000 random-row update(s): 2.9 MiB
+memory per idle fork   163.0 KiB
+forklite fork          steady state      482277 point reads/s      139481 update txns/s
+# extra data/100mb_20t.db (Shape { tables: 20, rows: 27135 }, pool 16)
+chain of 1000 forks    total 20.22 ms , memory 18.5 MiB
+read at chain depth 1    p50    2.1 us  p99    6.1 us  max   38.4 us  (n=2000)
+read at chain depth 1000 p50    2.1 us  p99   11.6 us  max  134.8 us  (n=2000)
+tree 10x10x10 alive    1110 forks, total 19.29 ms , memory 20.9 MiB
+tree 10x10x10 dfs      1110 forks, total 12.72 ms , peak memory 81.8 KiB
+batch update           forklite 1094835 rows/s , stock 1060749 rows/s
+full scan of t0        forklite cold 4.21 ms warm 5.03 ms , stock cold 3.75 ms warm 3.33 ms
+discard     77 pages   p50   12.4 us  p99   38.6 us  max   44.5 us  (n=200)
+discard    907 pages   p50   88.0 us  p99  294.3 us  max  294.3 us  (n=30)
+discard  24078 pages   p50   8.56 ms  p99   9.53 ms  max   9.53 ms  (n=3)
+search forklite  beam 100mb_20t.db       frontier   100   20340 expansions      31432 nodes/s  peak  128.0 MiB  (database 101.5 MiB)  pool 16
+search forklite  mcts 100mb_20t.db       frontier  1000   20000 expansions      26220 nodes/s  peak  192.6 MiB  (database 101.5 MiB)  pool 16
+search forklite  dfs  100mb_20t.db       frontier     0    1364 expansions      33815 nodes/s  peak  101.7 MiB  (database 101.5 MiB)  pool 16
+# floor data/100mb_200t.db (Shape { tables: 200, rows: 2620 })
+stock shared memdb     open          p50   13.4 us  p99   38.0 us  max  116.9 us  (n=2000)
+stock shared memdb     pragmas       p50  790.7 us  p99   1.56 ms  max   1.84 ms  (n=2000)
+stock shared memdb     prepare       p50    3.6 us  p99   10.6 us  max   60.5 us  (n=2000)
+stock shared memdb     first query   p50    2.0 us  p99    5.0 us  max   46.5 us  (n=2000)
+stock shared memdb     total         p50  810.5 us  p99   1.60 ms  max   1.88 ms  (n=2000)
+# forklite data/100mb_200t.db (100.2 MiB, Shape { tables: 200, rows: 2620 }, pool 16)
+import                 69.57 ms , resident 101.1 MiB
+snapshot (head)        mean 17 ns per call
+fork (open+pragmas)    p50  806.3 us  p99   1.51 ms  max   1.75 ms  (n=2000)
+prepare                p50    3.5 us  p99    8.9 us  max   49.3 us  (n=2000)
+first query            p50    2.3 us  p99    5.3 us  max   36.9 us  (n=2000)
+fork to first query    p50  811.9 us  p99   1.52 ms  max   1.77 ms  (n=2000)
+fork to first commit   p50  903.4 us  p99   1.54 ms  max   1.86 ms  (n=2000)
+expand node (apply)    p50   24.3 us  p99   61.2 us  max  137.8 us  (n=2000)
+discard snapshot       p50    1.6 us  p99    2.5 us  max   23.3 us  (n=2000)
+read one row (read)    p50    4.8 us  p99    6.5 us  max   98.7 us  (n=2000)
+memory per snapshot       1 random-row update(s): 18.1 KiB
+memory per snapshot      10 random-row update(s): 78.2 KiB
+memory per snapshot     100 random-row update(s): 324.7 KiB
+memory per snapshot    1000 random-row update(s): 516.1 KiB
+memory per idle fork   300.2 KiB
+forklite fork          steady state      237567 point reads/s      103217 update txns/s
+# extra data/100mb_200t.db (Shape { tables: 200, rows: 2620 }, pool 16)
+chain of 1000 forks    total 20.69 ms , memory 17.6 MiB
+read at chain depth 1    p50    5.0 us  p99   11.7 us  max   79.8 us  (n=2000)
+read at chain depth 1000 p50    5.0 us  p99   13.4 us  max   95.4 us  (n=2000)
+tree 10x10x10 alive    1110 forks, total 30.19 ms , memory 19.8 MiB
+tree 10x10x10 dfs      1110 forks, total 20.93 ms , peak memory 81.3 KiB
+batch update           forklite 1078944 rows/s , stock 1530821 rows/s
+full scan of t0        forklite cold 392.2 us warm 318.2 us , stock cold 328.5 us warm 304.2 us
+discard     17 pages   p50    3.1 us  p99    6.4 us  max   42.4 us  (n=200)
+discard    905 pages   p50   65.6 us  p99  200.3 us  max  200.3 us  (n=30)
+discard  23619 pages   p50   9.06 ms  p99   9.34 ms  max   9.34 ms  (n=3)
+search forklite  beam 100mb_200t.db      frontier   100   20340 expansions      34104 nodes/s  peak  122.5 MiB  (database 101.1 MiB)  pool 16
+search forklite  mcts 100mb_200t.db      frontier  1000   20000 expansions      29058 nodes/s  peak  179.8 MiB  (database 101.1 MiB)  pool 16
+search forklite  dfs  100mb_200t.db      frontier     0    1364 expansions      36266 nodes/s  peak  101.3 MiB  (database 101.1 MiB)  pool 16
+# floor data/1000mb_20t.db (Shape { tables: 20, rows: 268128 })
+stock shared memdb     open          p50    9.9 us  p99   32.4 us  max   58.5 us  (n=2000)
+stock shared memdb     pragmas       p50   88.9 us  p99  212.5 us  max  344.0 us  (n=2000)
+stock shared memdb     prepare       p50    2.1 us  p99    8.6 us  max   48.4 us  (n=2000)
+stock shared memdb     first query   p50    1.8 us  p99    4.8 us  max   19.8 us  (n=2000)
+stock shared memdb     total         p50  102.8 us  p99  242.6 us  max  367.0 us  (n=2000)
+# forklite data/1000mb_20t.db (1002.5 MiB, Shape { tables: 20, rows: 268128 }, pool 16)
+import                 688.20 ms , resident 1008.8 MiB
+snapshot (head)        mean 16 ns per call
+fork (open+pragmas)    p50  103.0 us  p99  239.8 us  max  368.3 us  (n=2000)
+prepare                p50    2.3 us  p99    8.4 us  max   56.5 us  (n=2000)
+first query            p50    2.4 us  p99    5.8 us  max   69.9 us  (n=2000)
+fork to first query    p50  107.9 us  p99  251.5 us  max  380.0 us  (n=2000)
+fork to first commit   p50  133.4 us  p99  303.1 us  max  433.5 us  (n=2000)
+expand node (apply)    p50   31.7 us  p99   87.4 us  max  188.0 us  (n=2000)
+discard snapshot       p50    2.2 us  p99    4.5 us  max   26.8 us  (n=2000)
+read one row (read)    p50    2.3 us  p99   10.3 us  max   56.9 us  (n=2000)
+memory per snapshot       1 random-row update(s): 19.9 KiB
+memory per snapshot      10 random-row update(s): 146.5 KiB
+memory per snapshot     100 random-row update(s): 1.2 MiB
+memory per snapshot    1000 random-row update(s): 6.7 MiB
+memory per idle fork   163.0 KiB
+forklite fork          steady state      455998 point reads/s      116140 update txns/s
+# extra data/1000mb_20t.db (Shape { tables: 20, rows: 268128 }, pool 16)
+chain of 1000 forks    total 23.27 ms , memory 19.5 MiB
+read at chain depth 1    p50    2.6 us  p99   12.1 us  max   49.4 us  (n=2000)
+read at chain depth 1000 p50    2.4 us  p99   10.4 us  max   94.1 us  (n=2000)
+tree 10x10x10 alive    1110 forks, total 17.74 ms , memory 21.7 MiB
+tree 10x10x10 dfs      1110 forks, total 16.52 ms , peak memory 86.1 KiB
+batch update           forklite 564321 rows/s , stock 466296 rows/s
+full scan of t0        forklite cold 57.55 ms warm 55.13 ms , stock cold 50.70 ms warm 34.89 ms
+discard    309 pages   p50   63.1 us  p99  201.0 us  max  272.3 us  (n=200)
+discard   1608 pages   p50  191.9 us  p99  293.0 us  max  293.0 us  (n=30)
+discard  89560 pages   p50  33.99 ms  p99  36.31 ms  max  36.31 ms  (n=3)
+search forklite  beam 1000mb_20t.db      frontier   100   20340 expansions      22914 nodes/s  peak   1.01 GiB  (database 1008.8 MiB)  pool 16
+search forklite  mcts 1000mb_20t.db      frontier  1000   20000 expansions      20562 nodes/s  peak   1.08 GiB  (database 1008.8 MiB)  pool 16
+search forklite  dfs  1000mb_20t.db      frontier     0    1364 expansions      27921 nodes/s  peak 1009.0 MiB  (database 1008.8 MiB)  pool 16
+search forklite  mcts 1000mb_20t.db      frontier 10000   40000 expansions      20106 nodes/s  peak   1.55 GiB  (database 1008.8 MiB)  pool 16
+search forklite  mcts 100mb_20t.db       frontier  1000   20000 expansions       4817 nodes/s  peak  192.4 MiB  (database 101.3 MiB)  pool 0
+search memcpy    beam 10mb_5t.db         frontier   100    1140 expansions        448 nodes/s  peak   2.01 GiB  (database 10.0 MiB)
+search memcpy    mcts 10mb_5t.db         frontier   300    1000 expansions        456 nodes/s  peak   3.00 GiB  (database 10.0 MiB)
+search memcpy    dfs  10mb_5t.db         frontier     0    1364 expansions        484 nodes/s  peak   61.1 MiB  (database 10.0 MiB)
+search backup    beam 10mb_5t.db         frontier   100    1140 expansions        260 nodes/s  peak   2.12 GiB  (database 10.0 MiB)
+search memcpy    beam 100mb_20t.db       frontier    20     244 expansions         52 nodes/s  peak   4.23 GiB  (database 100.7 MiB)
+search memcpy    mcts 100mb_20t.db       frontier    40     300 expansions         48 nodes/s  peak   4.04 GiB  (database 100.7 MiB)
+search memcpy    mcts 1000mb_20t.db      frontier     4      30 expansions          6 nodes/s  peak   3.92 GiB  (database 1002.5 MiB)
+search savepoint dfs  10mb_5t.db         frontier     0    1364 expansions      27614 nodes/s  peak   16.5 MiB  (database 10.0 MiB)
+search savepoint dfs  100mb_20t.db       frontier     0    1364 expansions      17600 nodes/s  peak  109.9 MiB  (database 100.7 MiB)
+search savepoint dfs  1000mb_20t.db      frontier     0    1364 expansions      14466 nodes/s  peak 1013.0 MiB  (database 1002.5 MiB)
+parallel 100mb_20t.db       pool 16  threads  1    30000 expansions      30693 nodes/s  (30693 per thread)
+parallel 100mb_20t.db       pool 16  threads  2    60000 expansions      49455 nodes/s  (24727 per thread)
+parallel 100mb_20t.db       pool 16  threads  4   120000 expansions      82913 nodes/s  (20728 per thread)
+parallel 100mb_20t.db       pool 16  threads  6   180000 expansions     109050 nodes/s  (18175 per thread)
+parallel 100mb_20t.db       pool 16  threads 12   360000 expansions     140360 nodes/s  (11697 per thread)
+parallel 1000mb_20t.db      pool 16  threads  1    30000 expansions      24545 nodes/s  (24545 per thread)
+parallel 1000mb_20t.db      pool 16  threads  2    60000 expansions      36144 nodes/s  (18072 per thread)
+parallel 1000mb_20t.db      pool 16  threads  4   120000 expansions      62830 nodes/s  (15707 per thread)
+parallel 1000mb_20t.db      pool 16  threads  6   180000 expansions      83215 nodes/s  (13869 per thread)
+parallel 1000mb_20t.db      pool 16  threads 12   360000 expansions      93710 nodes/s  (7809 per thread)

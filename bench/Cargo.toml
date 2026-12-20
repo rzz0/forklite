@@ -1,0 +1,15 @@
+[package]
+name = "forklite-bench"
+version = "0.0.0"
+publish = false
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+# Phase timers inside forklite, for the cost study (src/bin/study.rs).
+probe = ["forklite/probe"]
+
+[dependencies]
+forklite = { path = "../forklite" }
+rusqlite = { workspace = true, features = ["serialize", "backup"] }

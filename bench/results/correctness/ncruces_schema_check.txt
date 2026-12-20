@@ -1,0 +1,19 @@
+SCHEMACHECK	sqlite_version	[(3.55.0)]
+SCHEMACHECK	fresh	1 read: SELECT * FROM x on the branch that has only y	error: sqlite3: SQL logic error: no such table: x
+SCHEMACHECK	fresh	2 write: INSERT INTO x on the branch that has only y	error: sqlite3: SQL logic error: no such table: x
+SCHEMACHECK	fresh	2 a new connection then reads y	[(y-data)]
+SCHEMACHECK	fresh	3 write: INSERT INTO t on the branch whose index the connection does not know	[]
+SCHEMACHECK	fresh	3 a new connection: lookup through the index	[(2)]
+SCHEMACHECK	fresh	3 integrity_check of the result	[(ok)]
+SCHEMACHECK	reuse	1 read: SELECT * FROM x on the branch that has only y	[(y-data, NULL)]
+SCHEMACHECK	reuse	2 write: INSERT INTO x on the branch that has only y	[]
+SCHEMACHECK	reuse	2 a new connection then reads y	[(y-data) (written)]
+SCHEMACHECK	reuse	3 write: INSERT INTO t on the branch whose index the connection does not know	[]
+SCHEMACHECK	reuse	3 a new connection: lookup through the index	[]
+SCHEMACHECK	reuse	3 integrity_check of the result	[(wrong # of entries in index t_b) (row 2 missing from index t_b)]
+SCHEMACHECK	reload	1 read: SELECT * FROM x on the branch that has only y	error: sqlite3: SQL logic error: no such table: x
+SCHEMACHECK	reload	2 write: INSERT INTO x on the branch that has only y	error: sqlite3: SQL logic error: no such table: x
+SCHEMACHECK	reload	2 a new connection then reads y	[(y-data)]
+SCHEMACHECK	reload	3 write: INSERT INTO t on the branch whose index the connection does not know	[]
+SCHEMACHECK	reload	3 a new connection: lookup through the index	[(2)]
+SCHEMACHECK	reload	3 integrity_check of the result	[(ok)]

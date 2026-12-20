@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 440" width="760" height="440" role="img" aria-label="Throughput against threads, by pool size">
+<rect width="760" height="440" fill="#ffffff"/>
+<text x="70" y="26" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="15" font-weight="600" fill="#191919">Throughput against threads, by pool size</text>
+<line x1="70" x2="545" y1="382.0" y2="382.0" stroke="#e6e6e6" stroke-width="1"/>
+<text x="62" y="386.0" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#666666" text-anchor="end">1</text>
+<line x1="70" x2="545" y1="273.3" y2="273.3" stroke="#e6e6e6" stroke-width="1"/>
+<text x="62" y="277.3" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#666666" text-anchor="end">10</text>
+<line x1="70" x2="545" y1="164.7" y2="164.7" stroke="#e6e6e6" stroke-width="1"/>
+<text x="62" y="168.7" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#666666" text-anchor="end">100</text>
+<line x1="70" x2="545" y1="56.0" y2="56.0" stroke="#e6e6e6" stroke-width="1"/>
+<text x="62" y="60.0" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#666666" text-anchor="end">1000</text>
+<text x="117.5" y="400" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#666666" text-anchor="middle">1</text>
+<text x="212.5" y="400" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#666666" text-anchor="middle">2</text>
+<text x="307.5" y="400" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#666666" text-anchor="middle">4</text>
+<text x="402.5" y="400" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#666666" text-anchor="middle">6</text>
+<text x="497.5" y="400" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#666666" text-anchor="middle">12</text>
+<line x1="70" x2="545" y1="382" y2="382" stroke="#666666" stroke-width="1"/>
+<text x="307.5" y="426" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="12" fill="#666666" text-anchor="middle">threads (6 cores, 12 hardware threads)</text>
+<text transform="translate(16 219.0) rotate(-90)" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="12" fill="#666666" text-anchor="middle">thousand nodes per second (median)</text>
+<path d="M117.5,290.6 L212.5,282.4 L307.5,258.5 L402.5,250.4 L497.5,232.8" fill="none" stroke="#257de0" stroke-width="2" stroke-linejoin="round"/>
+<circle cx="117.5" cy="290.6" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="212.5" cy="282.4" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="307.5" cy="258.5" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="402.5" cy="250.4" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="497.5" cy="232.8" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<path d="M117.5,211.6 L212.5,208.8 L307.5,199.3 L402.5,191.3 L497.5,185.0" fill="none" stroke="#f47230" stroke-width="2" stroke-linejoin="round"/>
+<circle cx="117.5" cy="211.6" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<circle cx="212.5" cy="208.8" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<circle cx="307.5" cy="199.3" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<circle cx="402.5" cy="191.3" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<circle cx="497.5" cy="185.0" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<path d="M117.5,213.0 L212.5,200.8 L307.5,172.6 L402.5,158.3 L497.5,144.2" fill="none" stroke="#00b894" stroke-width="2" stroke-linejoin="round"/>
+<circle cx="117.5" cy="213.0" r="4" fill="#00b894" stroke="#ffffff" stroke-width="2"/>
+<circle cx="212.5" cy="200.8" r="4" fill="#00b894" stroke="#ffffff" stroke-width="2"/>
+<circle cx="307.5" cy="172.6" r="4" fill="#00b894" stroke="#ffffff" stroke-width="2"/>
+<circle cx="402.5" cy="158.3" r="4" fill="#00b894" stroke="#ffffff" stroke-width="2"/>
+<circle cx="497.5" cy="144.2" r="4" fill="#00b894" stroke="#ffffff" stroke-width="2"/>
+<path d="M117.5,210.1 L212.5,196.3 L307.5,171.8 L402.5,157.8 L497.5,142.3" fill="none" stroke="#f2a600" stroke-width="2" stroke-linejoin="round"/>
+<circle cx="117.5" cy="210.1" r="4" fill="#f2a600" stroke="#ffffff" stroke-width="2"/>
+<circle cx="212.5" cy="196.3" r="4" fill="#f2a600" stroke="#ffffff" stroke-width="2"/>
+<circle cx="307.5" cy="171.8" r="4" fill="#f2a600" stroke="#ffffff" stroke-width="2"/>
+<circle cx="402.5" cy="157.8" r="4" fill="#f2a600" stroke="#ffffff" stroke-width="2"/>
+<circle cx="497.5" cy="142.3" r="4" fill="#f2a600" stroke="#ffffff" stroke-width="2"/>
+<path d="M117.5,212.2 L212.5,197.6 L307.5,171.3 L402.5,156.7 L497.5,138.6" fill="none" stroke="#ee7fac" stroke-width="2" stroke-linejoin="round"/>
+<circle cx="117.5" cy="212.2" r="4" fill="#ee7fac" stroke="#ffffff" stroke-width="2"/>
+<circle cx="212.5" cy="197.6" r="4" fill="#ee7fac" stroke="#ffffff" stroke-width="2"/>
+<circle cx="307.5" cy="171.3" r="4" fill="#ee7fac" stroke="#ffffff" stroke-width="2"/>
+<circle cx="402.5" cy="156.7" r="4" fill="#ee7fac" stroke="#ffffff" stroke-width="2"/>
+<circle cx="497.5" cy="138.6" r="4" fill="#ee7fac" stroke="#ffffff" stroke-width="2"/>
+<rect x="555" y="133.6" width="10" height="10" rx="2" fill="#ee7fac"/>
+<text x="570" y="142.6" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#191919">pool of 64</text>
+<rect x="555" y="148.6" width="10" height="10" rx="2" fill="#f2a600"/>
+<text x="570" y="157.6" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#191919">pool of 16</text>
+<rect x="555" y="163.6" width="10" height="10" rx="2" fill="#00b894"/>
+<text x="570" y="172.6" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#191919">pool of 4</text>
+<rect x="555" y="180.0" width="10" height="10" rx="2" fill="#f47230"/>
+<text x="570" y="189.0" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#191919">pool of 1</text>
+<rect x="555" y="227.8" width="10" height="10" rx="2" fill="#257de0"/>
+<text x="570" y="236.8" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#191919">pool of 0</text>
+</svg>

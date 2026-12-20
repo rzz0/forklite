@@ -1,0 +1,70 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+
+  miri:
+    # The page table is pure safe Rust; Miri checks it for undefined
+    # behaviour. The property test is skipped because it is too slow there.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+      - run: cargo miri test -p forklite --lib page_table -- --skip matches_a_plain_vector_model
+
+  asan:
+    # AddressSanitizer over the Rust side of the VFS shim and the tests that
+    # drive SQLite through it. The same command passed locally in a Linux
+    # container on 2026-12-20; this job itself has not run on a runner yet.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+      - run: cargo test -p forklite -Zbuild-std --target x86_64-unknown-linux-gnu
+        env:
+          RUSTFLAGS: -Zsanitizer=address
+          RUSTDOCFLAGS: -Zsanitizer=address
+
+  tsan:
+    # ThreadSanitizer over the tests that use several threads. SQLite itself
+    # is C and is not instrumented, so this checks the Rust side: the page
+    # table, the file registry, the pool and promotion. Passed locally in a
+    # Linux container on 2026-12-20; not yet run on a runner.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+      # ThreadSanitizer cannot map its shadow memory with the runner's
+      # default address-space randomisation.
+      - run: sudo sysctl vm.mmap_rnd_bits=28
+      - run: >
+          cargo test -p forklite -Zbuild-std --target x86_64-unknown-linux-gnu
+          --test stress --test promotion --test pool --test smoke
+        env:
+          RUSTFLAGS: -Zsanitizer=thread

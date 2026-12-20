@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 440" width="760" height="440" role="img" aria-label="One expansion against database size, same schema">
+<rect width="760" height="440" fill="#ffffff"/>
+<text x="70" y="26" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="15" font-weight="600" fill="#191919">One expansion against database size, same schema</text>
+<line x1="70" x2="545" y1="382.0" y2="382.0" stroke="#e6e6e6" stroke-width="1"/>
+<text x="62" y="386.0" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#666666" text-anchor="end">1</text>
+<line x1="70" x2="545" y1="219.0" y2="219.0" stroke="#e6e6e6" stroke-width="1"/>
+<text x="62" y="223.0" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#666666" text-anchor="end">10</text>
+<line x1="70" x2="545" y1="56.0" y2="56.0" stroke="#e6e6e6" stroke-width="1"/>
+<text x="62" y="60.0" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#666666" text-anchor="end">100</text>
+<text x="200.7" y="400" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#666666" text-anchor="middle">1</text>
+<text x="343.2" y="400" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#666666" text-anchor="middle">10</text>
+<text x="485.8" y="400" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#666666" text-anchor="middle">100</text>
+<line x1="70" x2="545" y1="382" y2="382" stroke="#666666" stroke-width="1"/>
+<text x="307.5" y="426" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="12" fill="#666666" text-anchor="middle">database size, MiB (30 tables)</text>
+<text transform="translate(16 219.0) rotate(-90)" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="12" fill="#666666" text-anchor="middle">microseconds per expansion (median)</text>
+<path d="M70.0,70.0 L353.7,66.4 L545.0,63.8" fill="none" stroke="#257de0" stroke-width="2" stroke-linejoin="round"/>
+<circle cx="70.0" cy="70.0" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="353.7" cy="66.4" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="545.0" cy="63.8" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<path d="M70.0,105.3 L353.7,105.3 L545.0,105.4" fill="none" stroke="#f47230" stroke-width="2" stroke-linejoin="round"/>
+<circle cx="70.0" cy="105.3" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<circle cx="353.7" cy="105.3" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<circle cx="545.0" cy="105.4" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<path d="M70.0,268.1 L353.7,238.4 L545.0,219.7" fill="none" stroke="#00b894" stroke-width="2" stroke-linejoin="round"/>
+<circle cx="70.0" cy="268.1" r="4" fill="#00b894" stroke="#ffffff" stroke-width="2"/>
+<circle cx="353.7" cy="238.4" r="4" fill="#00b894" stroke="#ffffff" stroke-width="2"/>
+<circle cx="545.0" cy="219.7" r="4" fill="#00b894" stroke="#ffffff" stroke-width="2"/>
+<path d="M70.0,287.5 L353.7,268.8 L545.0,246.3" fill="none" stroke="#f2a600" stroke-width="2" stroke-linejoin="round"/>
+<circle cx="70.0" cy="287.5" r="4" fill="#f2a600" stroke="#ffffff" stroke-width="2"/>
+<circle cx="353.7" cy="268.8" r="4" fill="#f2a600" stroke="#ffffff" stroke-width="2"/>
+<circle cx="545.0" cy="246.3" r="4" fill="#f2a600" stroke="#ffffff" stroke-width="2"/>
+<rect x="555" y="58.8" width="10" height="10" rx="2" fill="#257de0"/>
+<text x="570" y="67.8" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#191919">new connection per expansion</text>
+<rect x="555" y="100.4" width="10" height="10" rx="2" fill="#f47230"/>
+<text x="570" y="109.4" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#191919">schema load alone</text>
+<rect x="555" y="214.7" width="10" height="10" rx="2" fill="#00b894"/>
+<text x="570" y="223.7" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#191919">reused, schema kept</text>
+<rect x="555" y="241.3" width="10" height="10" rx="2" fill="#f2a600"/>
+<text x="570" y="250.3" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#191919">same SQL, no fork</text>
+</svg>
