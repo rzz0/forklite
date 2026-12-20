@@ -8,7 +8,9 @@ What the README calls a *step* is an *expansion* here, and throughput is in
 nodes (expansions) per second.
 Contents:
 
-- What it costs: [tree search](#tree-search), [threads](#scaling-across-threads),
+- What it costs: [tree search](#tree-search),
+  [replay instead of states](#keeping-decisions-instead-of-states),
+  [threads](#scaling-across-threads),
   [single operations](#single-operations), [Linux](#the-same-matrix-on-linux),
   [fanout](#tree-fanout).
 - Why: [where the time of one step goes](#where-the-time-of-one-step-goes),
@@ -74,11 +76,113 @@ Peak memory, including the database itself:
 - The backup API reached 260 nodes per second on the 10 MB beam and was not
   run further. A file copy per fork is slower still (see "Single operations").
 - Without the pool, forklite MCTS at 100 MB does 5,268 nodes per second.
-- **Depth-first is the one shape `SAVEPOINT` can express.** A single
+- **Depth-first is the one shape `SAVEPOINT` can express by itself**; the
+  next section measures savepoints with replay on the other shapes. A single
   expand-and-roll-back on one stock connection is slightly faster than a
   forklite expansion (21.7 µs against 25.4 µs p50 at 100 MB). On the
   depth-5 walk forklite came out 1.6 to 2.2 times faster. That walk is
   short (1,364 expansions) and noisy, so read it as "comparable".
+
+### Keeping decisions instead of states
+
+The table above says `SAVEPOINT` cannot express a beam or an MCTS. That is
+true of savepoints alone, but there is a way to run those searches on one
+stock connection: keep, for every node, the decisions that lead to it, and
+rebuild its state when it is needed. The `replay` engine does that. Its
+connection holds the only copy of the database, with one savepoint for each
+step of the path it is on. To expand another node it rolls back to the
+deepest state the two paths share and repeats the writes of the rest of the
+path (the reads are not repeated). Nothing is ever committed: the outermost
+savepoint opens the transaction, and when the search goes back to the root
+that transaction ends with nothing in it.
+
+Both engines ran the same searches in the same session, three passes,
+`bench/run_replay.sh`. Nodes expanded per second:
+
+| Database | Shape | forklite | replay | forklite is | Earlier steps repeated per expansion |
+|---|---|---|---|---|---|
+| 10 MB | beam, width 100 | 51,170 [34,132 .. 53,622] | 10,557 | 4.8x faster | 6.1 |
+| 10 MB | MCTS, 1,000 live | 40,433 | 5,217 | 7.8x faster | 15.0 |
+| 10 MB | depth-first | 55,539 | 32,908 | 1.7x faster | 0 |
+| 100 MB | beam, width 100 | 31,859 | 6,920 | 4.6x faster | 6.0 |
+| 100 MB | MCTS, 1,000 live | 27,169 | 3,674 | 7.4x faster | 15.0 |
+| 100 MB | depth-first | 28,092 | 16,636 | 1.7x faster | 0 |
+| 1 GB | beam, width 100 | 22,708 | 4,676 | 4.9x faster | 6.0 |
+| 1 GB | MCTS, 1,000 live | 16,449 [16,413 .. 21,049] | 2,817 | 5.8x faster | 15.0 |
+| 1 GB | MCTS, 10,000 live | 19,163 | 5,121 | 3.7x faster | 8.7 |
+| 1 GB | depth-first | 23,179 | 12,892 | 1.8x faster | 0 |
+
+Peak memory of the same ten searches, including the database itself:
+
+| Database | Frontier | forklite | replay |
+|---|---|---|---|
+| 10 MB | beam, width 100 | 32.7 MiB | 26.3 MiB |
+| 10 MB | MCTS, 1,000 live | 92.4 MiB | 15.5 MiB |
+| 10 MB | depth-first | 10.5 MiB | 16.5 MiB |
+| 100 MB | beam, width 100 | 128 MiB | 210 MiB |
+| 100 MB | MCTS, 1,000 live | 193 MiB | 106 MiB |
+| 100 MB | depth-first | 102 MiB | 110 MiB |
+| 1 GB | beam, width 100 | 1.01 GiB | 1.01 GiB |
+| 1 GB | MCTS, 1,000 live | 1.08 GiB | 1009 MiB |
+| 1 GB | MCTS, 10,000 live | 1.55 GiB | 1008 MiB |
+| 1 GB | depth-first | 1009 MiB | 1013 MiB |
+
+**Do the two engines visit the same states?** The checksum printed with
+each search, the sum of the scores read, is equal for the two engines in
+every row. That is weak evidence. A score depends on an earlier write only
+when an expansion reads a row that its own path changed, and that gets
+rarer as the database grows: 101 of the 20,340 expansions of the beam at
+10 MB, 14 at 100 MB and none at 1 GB. A replay engine changed to skip the
+writes of earlier steps gives different checksums at 10 MB and 100 MB and
+the same three checksums at 1 GB.
+
+So the states are read back, apart from the timed runs.
+`bench/run_verify.sh` repeats every search of the table and, before each
+expansion, reads the node being expanded through the engine: every row an
+ancestor of the node wrote must hold the last value written on that path,
+and the rows written by the 32 latest expansions, when the node's own path
+did not write them, must hold what the dataset file holds. Both engines
+pass on the three databases. The beam, for one, read back 1.14 million rows
+written by ancestors and 1.30 million written by other nodes in 20,340
+expansions (`bench/results/replay_verify.txt`). The same check stops the
+defective replay by its sixth expansion on all three databases; an
+ignored test in `bench/src/main.rs` reproduces that. What it does not do is
+compare whole databases: a row that no expansion wrote is never read.
+
+- **Replay costs time in proportion to how far apart the nodes are.** The
+  paths reached depth 54 in the beam and 39 in the MCTS. Each expansion
+  repeated 6 earlier steps in the beam and 15 in the MCTS with 1,000 live
+  nodes; the throughput follows those numbers. In the depth-first walk
+  nothing is repeated and replay is the `SAVEPOINT` baseline again (12,892
+  against 12,083 nodes per second at 1 GB).
+- **Replay holds one copy of the database however many nodes are alive,
+  which pays off when many are.** It used less memory in all four searches
+  with 1,000 or more live nodes: 15.5 MiB against 92.4 MiB at 10 MB, and no
+  growth from 1,000 to 10,000 nodes at 1 GB, where forklite grows from 1.08
+  to 1.55 GiB. With 100 live nodes or one, it did not: of the other six
+  searches it used less in one, the same in one and more in four.
+  - In the 100 MB beam it used 210 MiB against 128 MiB. SQLite's in-memory
+    file doubles its buffer when the database gains a page, so the one copy
+    sat in a buffer twice its size, while 100 live nodes cost forklite
+    about 27 MiB over the database.
+  - In the depth-first walk, where one node is alive at a time, it used 4
+    to 8 MiB more than forklite at every size, as the `SAVEPOINT` baseline
+    does.
+- **What replay does not give.** Nothing is committed, so no other
+  connection and no other thread can read a node; the search is one thread
+  on one connection. A node cannot be handed to code that opens its own
+  transaction.
+- **What favours each side here.** A step of this workload writes two rows,
+  which makes a repeated step cheap; steps that write more make replay
+  dearer in proportion. Steps dominated by reads make it relatively cheaper,
+  because reads are not repeated. The engine expands nodes in the order the
+  search gives them. A replay engine free to reorder a beam's frontier so
+  that neighbours share long prefixes would repeat fewer steps; that was not
+  measured, because it changes which random numbers each node gets, so the
+  two engines would no longer run the same search.
+- The forklite figures in this table come from the same passes as the
+  replay figures, a later session than the passes of the first table, so the two
+  tables differ by a few percent.
 
 ## Scaling across threads
 
@@ -708,6 +812,12 @@ done
 for i in 1 2 3; do bench/run_matrix.sh bench/out/run$i.txt; done
 python bench/summarize.py bench/out/run*.txt > bench/out/summary.txt
 
+# The comparison with replay
+for i in 1 2 3; do bench/run_replay.sh bench/out/replay_run$i.txt; done
+python bench/summarize.py bench/out/replay_run*.txt > bench/out/replay_summary.txt
+bench/run_verify.sh bench/out/replay_verify.txt   # the states read back, not timed
+cargo test --release -p forklite-bench -- --ignored --nocapture   # the defective replay
+
 # The comparison with the Go implementation; needs Go, builds it first
 for i in 1 2 3; do bench/run_peers.sh bench/out/peers_run$i.txt; done
 python bench/summarize.py bench/out/peers_run*.txt > bench/out/peers_summary.txt
@@ -733,6 +843,8 @@ The recorded files:
 | Path | Content |
 |---|---|
 | `bench/results/run*.txt`, `peers_run*.txt`, `summary.txt` | the matrix and the peer comparison, Windows |
+| `bench/results/replay_run*.txt`, `replay_summary.txt` | forklite against replay, Windows |
+| `bench/results/replay_verify.txt` | the states of both engines read back in the same searches |
 | `bench/results/study/` | raw rows of the experiments, Windows |
 | `bench/results/correctness/` | output of the correctness matrix and the minimal programs |
 | `bench/results/tables/` | every generated table, with the interval of each cell |

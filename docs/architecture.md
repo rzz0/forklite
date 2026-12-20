@@ -120,6 +120,7 @@ cannot detect it.
 | `tests/pool.rs`, `promotion.rs`, `stress.rs`, `leak.rs`, `smoke.rs` | pool rules, head promotion, 12-thread stress, live-object counters back to zero, API basics |
 | unit tests in `page_table.rs` | the tree against a plain vector model; also run under Miri |
 | README examples | compiled and run as documentation tests |
+| `examples/candidates.rs`, `examples/fixtures.rs` | the tests inside the two examples: which migration passes and why, wrong migrations of eight kinds rejected, a default that changes what a table accepts, schemas that stay apart, tests that commit in parallel from one preloaded database |
 
 All of these pass on Linux, macOS and Windows in CI. CI also runs the suite
 under AddressSanitizer, the multi-threaded tests under ThreadSanitizer and

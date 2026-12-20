@@ -4,6 +4,16 @@ Versions follow [semantic versioning](https://semver.org). Before 1.0, a
 minor version may break the API. `rusqlite` types appear in the API, so
 moving to a new major version of `rusqlite` counts as a breaking change.
 
+## Unreleased
+
+- Examples `candidates` (candidate migrations tried on branches of one
+  database) and `fixtures` (tests that commit, from one preloaded
+  database). Both carry tests that `cargo test` runs.
+- Benchmark: a `replay` engine that keeps decisions instead of states and
+  rebuilds a state by rolling back and repeating writes, measured against
+  forklite on the same searches, and a `verify` command that reads the
+  states of an engine back during a search. No change to the library.
+
 ## 0.1.0
 
 First release. A research prototype: everything lives in memory.

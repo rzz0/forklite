@@ -1,0 +1,34 @@
+# median [min .. max] over 3 runs
+search forklite  beam 10mb_5t.db         frontier   100   20340 expansions      51170 [34132 .. 53622] nodes/s  peak   32.7 MiB  (database 10.2 MiB)  pool 16  checksum 61014264
+search forklite  mcts 10mb_5t.db         frontier  1000   20000 expansions      40433 [39397 .. 41169] nodes/s  peak   92.4 MiB  (database 10.2 MiB)  pool 16  checksum 60193036
+search forklite  dfs  10mb_5t.db         frontier     0    1364 expansions      55539 [54289 .. 59155] nodes/s  peak   10.5 MiB  (database 10.2 MiB)  pool 16  checksum 4095374
+search replay    beam 10mb_5t.db         frontier   100   20340 expansions      10557 [10531 .. 11682] nodes/s  peak   26.3 MiB  (database 10.0 MiB)  checksum 61014264
+       replay    beam 10mb_5t.db         repeated 123574 earlier steps, 6.1 for each expansion; deepest path 54
+search replay    mcts 10mb_5t.db         frontier  1000   20000 expansions       5217 [4990 .. 5515] nodes/s  peak   15.5 MiB  (database 10.0 MiB)  checksum 60193036
+       replay    mcts 10mb_5t.db         repeated 299014 earlier steps, 15.0 for each expansion; deepest path 39
+search replay    dfs  10mb_5t.db         frontier     0    1364 expansions      32908 [32768 .. 34580] nodes/s  peak   16.5 MiB  (database 10.0 MiB)  checksum 4095374
+       replay    dfs  10mb_5t.db         repeated 0 earlier steps, 0.0 for each expansion; deepest path 5
+search savepoint dfs  10mb_5t.db         frontier     0    1364 expansions      29962 [23532 .. 31117] nodes/s  peak   16.5 MiB  (database 10.0 MiB)  checksum 4095374
+search forklite  beam 100mb_20t.db       frontier   100   20340 expansions      31859 [30582 .. 34130] nodes/s  peak  128.0 MiB  (database 101.5 MiB)  pool 16  checksum 61024974
+search forklite  mcts 100mb_20t.db       frontier  1000   20000 expansions      27169 [22189 .. 28799] nodes/s  peak  192.6 MiB  (database 101.5 MiB)  pool 16  checksum 60021484
+search forklite  dfs  100mb_20t.db       frontier     0    1364 expansions      28092 [25721 .. 35680] nodes/s  peak  101.7 MiB  (database 101.5 MiB)  pool 16  checksum 4085088
+search replay    beam 100mb_20t.db       frontier   100   20340 expansions       6920 [6651 .. 7278] nodes/s  peak  209.7 MiB  (database 100.7 MiB)  checksum 61024974
+       replay    beam 100mb_20t.db       repeated 121530 earlier steps, 6.0 for each expansion; deepest path 54
+search replay    mcts 100mb_20t.db       frontier  1000   20000 expansions       3674 [3576 .. 4030] nodes/s  peak  106.4 MiB  (database 100.7 MiB)  checksum 60021484
+       replay    mcts 100mb_20t.db       repeated 299014 earlier steps, 15.0 for each expansion; deepest path 39
+search replay    dfs  100mb_20t.db       frontier     0    1364 expansions      16636 [13641 .. 18975] nodes/s  peak  109.9 MiB  (database 100.7 MiB)  checksum 4085088
+       replay    dfs  100mb_20t.db       repeated 0 earlier steps, 0.0 for each expansion; deepest path 5
+search savepoint dfs  100mb_20t.db       frontier     0    1364 expansions      16117 [15376 .. 17135] nodes/s  peak  109.9 MiB  (database 100.7 MiB)  checksum 4085088
+search forklite  beam 1000mb_20t.db      frontier   100   20340 expansions      22708 [22244 .. 23321] nodes/s  peak   1.01 GiB  (database 1008.8 MiB)  pool 16  checksum 60923755
+search forklite  mcts 1000mb_20t.db      frontier  1000   20000 expansions      16449 [16413 .. 21049] nodes/s  peak   1.08 GiB  (database 1008.8 MiB)  pool 16  checksum 60005459
+search forklite  dfs  1000mb_20t.db      frontier     0    1364 expansions      23179 [22478 .. 24093] nodes/s  peak 1009.0 MiB  (database 1008.8 MiB)  pool 16  checksum 4071029
+search replay    beam 1000mb_20t.db      frontier   100   20340 expansions       4676 [4463 .. 4835] nodes/s  peak   1.01 GiB  (database 1002.5 MiB)  checksum 60923755
+       replay    beam 1000mb_20t.db      repeated 121896 earlier steps, 6.0 for each expansion; deepest path 54
+search replay    mcts 1000mb_20t.db      frontier  1000   20000 expansions       2817 [2791 .. 2938] nodes/s  peak 1008.9 MiB  (database 1002.5 MiB)  checksum 60005459
+       replay    mcts 1000mb_20t.db      repeated 299014 earlier steps, 15.0 for each expansion; deepest path 39
+search replay    dfs  1000mb_20t.db      frontier     0    1364 expansions      12892 [12734 .. 13812] nodes/s  peak 1013.0 MiB  (database 1002.5 MiB)  checksum 4071029
+       replay    dfs  1000mb_20t.db      repeated 0 earlier steps, 0.0 for each expansion; deepest path 5
+search savepoint dfs  1000mb_20t.db      frontier     0    1364 expansions      12083 [11241 .. 12237] nodes/s  peak 1013.0 MiB  (database 1002.5 MiB)  checksum 4071029
+search forklite  mcts 1000mb_20t.db      frontier 10000   40000 expansions      19163 [18347 .. 19598] nodes/s  peak   1.55 GiB  (database 1008.8 MiB)  pool 16  checksum 120028952
+search replay    mcts 1000mb_20t.db      frontier 10000   40000 expansions       5121 [4795 .. 5141] nodes/s  peak 1007.7 MiB  (database 1002.5 MiB)  checksum 120028952
+       replay    mcts 1000mb_20t.db      repeated 348270 earlier steps, 8.7 for each expansion; deepest path 26
