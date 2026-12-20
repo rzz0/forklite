@@ -121,7 +121,9 @@ cannot detect it.
 | unit tests in `page_table.rs` | the tree against a plain vector model; also run under Miri |
 | README examples | compiled and run as documentation tests |
 
-All of these pass on Windows and on Linux (Debian 13). AddressSanitizer and
-ThreadSanitizer runs (Linux, nightly) passed on the Rust side of the library
-before the schema-reuse suite was added and have not been repeated since. They do not instrument SQLite itself, which is C. The CI
-workflow contains those jobs; it has not yet run on a hosted runner.
+All of these pass on Linux, macOS and Windows in CI. CI also runs the suite
+under AddressSanitizer, the multi-threaded tests under ThreadSanitizer and
+the page-table tests under Miri. The sanitizers cover the Rust side only:
+SQLite is C and is not instrumented. The variant matrix of
+[correctness.md](correctness.md) and the benchmarks are not part of CI; they
+were run on Windows and on Linux.

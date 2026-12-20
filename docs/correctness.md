@@ -107,7 +107,10 @@ and four probes of the contract's edges (X17 to X20).
 Random walk: 6 seeds, 120 steps each, over a growing tree with eight kinds of
 schema change. Concurrency: 6 threads, 25 steps each, sharing one pool.
 
-Variants are selected per database through a hidden `Experiment` option. The
+Variants are selected per database through a hidden `Experiment` option,
+which exists only when the crate is built with the cargo feature
+`experimental` (the tests and benchmarks turn it on; applications get the
+default and nothing else). The
 library's default did not change: `default_mode_passes_every_scenario` runs the
 16 groups with pools of 0, 1 and 16 as part of the normal test suite, and the
 variant matrix is an ignored test.
@@ -345,5 +348,5 @@ per commit.
 - Virtual tables, `ATTACH`, shared-cache mode, WAL mode and `sqlite3_deserialize`
   were not part of the matrix. The library refuses to pool a connection with an
   attached database and does not use WAL.
-- macOS was not run.
+- On macOS only the default suite ran (in CI), not the variant matrix.
 - `changes()` and `total_changes()` are not reset on reuse and were not tested.

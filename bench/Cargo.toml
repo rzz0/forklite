@@ -4,6 +4,7 @@ version = "0.0.0"
 publish = false
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 rust-version.workspace = true
 
 [features]
@@ -11,5 +12,5 @@ rust-version.workspace = true
 probe = ["forklite/probe"]
 
 [dependencies]
-forklite = { path = "../forklite" }
+forklite = { path = "../forklite", features = ["experimental"] }
 rusqlite = { workspace = true, features = ["serialize", "backup"] }

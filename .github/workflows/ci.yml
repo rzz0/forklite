@@ -21,7 +21,17 @@ jobs:
         with:
           components: clippy
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      # The library as an application gets it: no feature turned on.
+      - run: cargo clippy -p forklite --lib -- -D warnings
       - run: cargo test --workspace
+
+  msrv:
+    # The library builds with the oldest toolchain the manifest declares.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.95
+      - run: cargo check -p forklite --lib --locked
 
   miri:
     # The page table is pure safe Rust; Miri checks it for undefined
@@ -36,8 +46,7 @@ jobs:
 
   asan:
     # AddressSanitizer over the Rust side of the VFS shim and the tests that
-    # drive SQLite through it. The same command passed locally in a Linux
-    # container on 2026-12-20; this job itself has not run on a runner yet.
+    # drive SQLite through it.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -52,8 +61,7 @@ jobs:
   tsan:
     # ThreadSanitizer over the tests that use several threads. SQLite itself
     # is C and is not instrumented, so this checks the Rust side: the page
-    # table, the file registry, the pool and promotion. Passed locally in a
-    # Linux container on 2026-12-20; not yet run on a runner.
+    # table, the file registry, the pool and promotion.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

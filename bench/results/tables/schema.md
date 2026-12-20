@@ -71,7 +71,7 @@ three-term rival: intercept, bytes of schema text, analysed indexes.
 | open_first | counts (8 terms) | 2.2% / 9.9% | 3.4% / 14.2% | 18 of 21 | 3 | -1% |
 | open_first | bytes (3 terms) | 5.4% / 18.2% | 7.4% / 19.0% | 21 of 21 | 0 | -4% |
 
-`expand reuse` over all 22 configurations: 4.90 to 9.90 us.
+`expand reuse` over all 22 configurations: 4.90 to 9.90 µs.
 
 ## One predictor at a time
 

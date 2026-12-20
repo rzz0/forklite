@@ -7,7 +7,7 @@ connection reuse; `copy` deserializes a full copy of the parent and serializes t
 
 ## 10mb_5t.db: microseconds per node, median [95% interval]
 
-| engine | external work | 0 us | 1 us | 10 us | 100 us | 1,000 us | 10,000 us |
+| engine | external work | 0 µs | 1 µs | 10 µs | 100 µs | 1,000 µs | 10,000 µs |
 |---|---|---|---|---|---|---|---|
 | reuse | busy wait | 15.3 [14.8, 15.8] | 16.1 [15.8, 16.6] | 25.6 [25.2, 26.9] | 116 [116, 117] | 1,020 [1,019, 1,021] | 10,036 [10,034, 10,042] |
 | reuse | cache-hostile |  |  |  | 120 [120, 121] | 1,025 [1,024, 1,028] | 10,047 [10,043, 10,055] |
@@ -19,7 +19,7 @@ connection reuse; `copy` deserializes a full copy of the parent and serializes t
 Throughput ratio against `reuse`: measured, and predicted by adding the external time to the
 cost measured with no external work.
 
-| pair | external work | 0 us | 1 us | 10 us | 100 us | 1,000 us | 10,000 us |
+| pair | external work | 0 µs | 1 µs | 10 µs | 100 µs | 1,000 µs | 10,000 µs |
 |---|---|---|---|---|---|---|---|
 | new / reuse | busy wait | 4.59 (4.59) | 4.39 (4.37) | 3.13 (3.17) | 1.48 (1.48) | 1.05 (1.05) | 1.01 (1.01) |
 | new / reuse | cache-hostile |  |  |  | 1.46 (1.48) | 1.06 (1.05) | 1.01 (1.01) |
@@ -31,12 +31,12 @@ the given amount (from the costs with no external work):
 
 | replacement | cost per node (us) | >1% | >5% | >10% | >25% | >50% | >100% |
 |---|---|---|---|---|---|---|---|
-| new -> reuse | 70.3 -> 15.3 | 5,485 us | 1,085 us | 535 us | 205 us | 95 us | 40 us |
-| copy -> reuse | 2,774 -> 15.3 | 275,855 us | 55,159 us | 27,572 us | 11,020 us | 5,502 us | 2,743 us |
+| new -> reuse | 70.3 -> 15.3 | 5,485 µs | 1,085 µs | 535 µs | 205 µs | 95 µs | 40 µs |
+| copy -> reuse | 2,774 -> 15.3 | 275,855 µs | 55,159 µs | 27,572 µs | 11,020 µs | 5,502 µs | 2,743 µs |
 
 ## 100mb_20t.db: microseconds per node, median [95% interval]
 
-| engine | external work | 0 us | 1 us | 10 us | 100 us | 1,000 us | 10,000 us |
+| engine | external work | 0 µs | 1 µs | 10 µs | 100 µs | 1,000 µs | 10,000 µs |
 |---|---|---|---|---|---|---|---|
 | reuse | busy wait | 25.1 [24.9, 25.6] | 26.3 [26.0, 26.7] | 35.5 [35.3, 36.2] | 127 [127, 127] | 1,033 [1,032, 1,044] | 10,051 [10,048, 10,058] |
 | reuse | cache-hostile |  |  |  | 131 [130, 131] | 1,040 [1,038, 1,056] | 10,074 [10,068, 10,092] |
@@ -48,7 +48,7 @@ the given amount (from the costs with no external work):
 Throughput ratio against `reuse`: measured, and predicted by adding the external time to the
 cost measured with no external work.
 
-| pair | external work | 0 us | 1 us | 10 us | 100 us | 1,000 us | 10,000 us |
+| pair | external work | 0 µs | 1 µs | 10 µs | 100 µs | 1,000 µs | 10,000 µs |
 |---|---|---|---|---|---|---|---|
 | new / reuse | busy wait | 5.47 (5.47) | 5.25 (5.30) | 4.15 (4.19) | 1.88 (1.90) | 1.11 (1.11) | 1.01 (1.01) |
 | new / reuse | cache-hostile |  |  |  | 1.87 (1.90) | 1.11 (1.11) | 1.01 (1.01) |
@@ -60,5 +60,5 @@ the given amount (from the costs with no external work):
 
 | replacement | cost per node (us) | >1% | >5% | >10% | >25% | >50% | >100% |
 |---|---|---|---|---|---|---|---|
-| new -> reuse | 137 -> 25.1 | 11,185 us | 2,217 us | 1,096 us | 423 us | 199 us | 87 us |
-| copy -> reuse | 28,462 -> 25.1 | 2,843,635 us | 568,707 us | 284,341 us | 113,721 us | 56,848 us | 28,412 us |
+| new -> reuse | 137 -> 25.1 | 11,185 µs | 2,217 µs | 1,096 µs | 423 µs | 199 µs | 87 µs |
+| copy -> reuse | 28,462 -> 25.1 | 2,843,635 µs | 568,707 µs | 284,341 µs | 113,721 µs | 56,848 µs | 28,412 µs |

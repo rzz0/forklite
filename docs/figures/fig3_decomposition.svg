@@ -32,7 +32,7 @@
 <rect x="592.8" y="96" width="15.9" height="20" rx="2" fill="#6a4ce2"/>
 <rect x="610.8" y="96" width="38.2" height="20" rx="2" fill="#ec4647"/>
 <text x="629.9" y="110" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="10" fill="#ffffff" text-anchor="middle" font-weight="600">9%</text>
-<text x="658" y="111" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#191919">76.5 us</text>
+<text x="658" y="111" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#191919">76.5 µs</text>
 <text x="192" y="145" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#191919" text-anchor="end">10mb_5t  reused, schema reloaded</text>
 <rect x="201.0" y="130" width="13.1" height="20" rx="2" fill="#f47230"/>
 <rect x="216.1" y="130" width="0.8" height="20" rx="2" fill="#00b894"/>
@@ -45,7 +45,7 @@
 <rect x="593.5" y="130" width="48.1" height="20" rx="2" fill="#6a4ce2"/>
 <text x="617.6" y="144" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="10" fill="#ffffff" text-anchor="middle" font-weight="600">11%</text>
 <rect x="643.6" y="130" width="5.4" height="20" rx="2" fill="#ec4647"/>
-<text x="658" y="145" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#191919">70.2 us</text>
+<text x="658" y="145" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#191919">70.2 µs</text>
 <text x="192" y="179" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#191919" text-anchor="end">10mb_5t  reused, schema kept</text>
 <rect x="201.0" y="164" width="5.3" height="20" rx="2" fill="#00b894"/>
 <rect x="208.3" y="164" width="78.9" height="20" rx="2" fill="#f2a600"/>
@@ -57,7 +57,7 @@
 <rect x="559.8" y="164" width="71.2" height="20" rx="2" fill="#6a4ce2"/>
 <text x="595.3" y="178" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="10" fill="#ffffff" text-anchor="middle" font-weight="600">16%</text>
 <rect x="632.9" y="164" width="16.1" height="20" rx="2" fill="#ec4647"/>
-<text x="658" y="179" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#191919">20.7 us</text>
+<text x="658" y="179" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#191919">20.7 µs</text>
 <text x="192" y="213" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#191919" text-anchor="end">100mb_200t  new connection</text>
 <rect x="201.0" y="198" width="398.1" height="20" rx="2" fill="#257de0"/>
 <text x="400.1" y="212" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="10" fill="#ffffff" text-anchor="middle" font-weight="600">89%</text>
@@ -67,7 +67,7 @@
 <rect x="614.2" y="198" width="4.4" height="20" rx="2" fill="#008a17"/>
 <rect x="620.6" y="198" width="0.8" height="20" rx="2" fill="#6a4ce2"/>
 <rect x="623.4" y="198" width="25.6" height="20" rx="2" fill="#ec4647"/>
-<text x="658" y="213" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#191919">794 us</text>
+<text x="658" y="213" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#191919">794 µs</text>
 <text x="192" y="247" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#191919" text-anchor="end">100mb_200t  reused, schema reloaded</text>
 <rect x="201.0" y="232" width="22.5" height="20" rx="2" fill="#f47230"/>
 <rect x="225.5" y="232" width="386.8" height="20" rx="2" fill="#00b894"/>
@@ -76,7 +76,7 @@
 <rect x="631.9" y="232" width="3.3" height="20" rx="2" fill="#ee7fac"/>
 <rect x="637.2" y="232" width="4.3" height="20" rx="2" fill="#008a17"/>
 <rect x="643.5" y="232" width="4.9" height="20" rx="2" fill="#6a4ce2"/>
-<text x="658" y="247" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#191919">779 us</text>
+<text x="658" y="247" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#191919">779 µs</text>
 <text x="192" y="281" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#191919" text-anchor="end">100mb_200t  reused, schema kept</text>
 <rect x="201.0" y="266" width="81.8" height="20" rx="2" fill="#00b894"/>
 <text x="241.9" y="280" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="10" fill="#ffffff" text-anchor="middle" font-weight="600">19%</text>
@@ -89,7 +89,7 @@
 <rect x="565.4" y="266" width="60.1" height="20" rx="2" fill="#6a4ce2"/>
 <text x="595.5" y="280" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="10" fill="#ffffff" text-anchor="middle" font-weight="600">14%</text>
 <rect x="627.5" y="266" width="21.5" height="20" rx="2" fill="#ec4647"/>
-<text x="658" y="281" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#191919">30.8 us</text>
+<text x="658" y="281" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#191919">30.8 µs</text>
 <text x="192" y="315" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#191919" text-anchor="end">100mb_20t  new connection</text>
 <rect x="201.0" y="300" width="293.4" height="20" rx="2" fill="#257de0"/>
 <text x="347.7" y="314" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="10" fill="#ffffff" text-anchor="middle" font-weight="600">66%</text>
@@ -101,7 +101,7 @@
 <rect x="600.3" y="300" width="13.7" height="20" rx="2" fill="#6a4ce2"/>
 <rect x="616.0" y="300" width="33.0" height="20" rx="2" fill="#ec4647"/>
 <text x="632.5" y="314" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="10" fill="#ffffff" text-anchor="middle" font-weight="600">8%</text>
-<text x="658" y="315" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#191919">137 us</text>
+<text x="658" y="315" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#191919">137 µs</text>
 <text x="192" y="349" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#191919" text-anchor="end">100mb_20t  reused, schema reloaded</text>
 <rect x="201.0" y="334" width="17.1" height="20" rx="2" fill="#f47230"/>
 <rect x="220.1" y="334" width="193.7" height="20" rx="2" fill="#00b894"/>
@@ -114,7 +114,7 @@
 <rect x="608.5" y="334" width="33.6" height="20" rx="2" fill="#6a4ce2"/>
 <text x="625.3" y="348" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="10" fill="#ffffff" text-anchor="middle" font-weight="600">8%</text>
 <rect x="644.1" y="334" width="4.9" height="20" rx="2" fill="#ec4647"/>
-<text x="658" y="349" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#191919">132 us</text>
+<text x="658" y="349" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#191919">132 µs</text>
 <text x="192" y="383" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#191919" text-anchor="end">100mb_20t  reused, schema kept</text>
 <rect x="201.0" y="368" width="54.2" height="20" rx="2" fill="#00b894"/>
 <text x="228.1" y="382" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="10" fill="#ffffff" text-anchor="middle" font-weight="600">12%</text>
@@ -127,7 +127,7 @@
 <rect x="568.6" y="368" width="67.4" height="20" rx="2" fill="#6a4ce2"/>
 <text x="602.3" y="382" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="10" fill="#ffffff" text-anchor="middle" font-weight="600">15%</text>
 <rect x="638.0" y="368" width="11.0" height="20" rx="2" fill="#ec4647"/>
-<text x="658" y="383" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#191919">29.8 us</text>
+<text x="658" y="383" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#191919">29.8 µs</text>
 <text x="192" y="417" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#191919" text-anchor="end">1000mb_20t  new connection</text>
 <rect x="201.0" y="402" width="272.5" height="20" rx="2" fill="#257de0"/>
 <text x="337.2" y="416" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="10" fill="#ffffff" text-anchor="middle" font-weight="600">61%</text>
@@ -140,7 +140,7 @@
 <rect x="595.0" y="402" width="17.9" height="20" rx="2" fill="#6a4ce2"/>
 <rect x="614.9" y="402" width="34.1" height="20" rx="2" fill="#ec4647"/>
 <text x="632.0" y="416" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="10" fill="#ffffff" text-anchor="middle" font-weight="600">8%</text>
-<text x="658" y="417" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#191919">151 us</text>
+<text x="658" y="417" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#191919">151 µs</text>
 <text x="192" y="451" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#191919" text-anchor="end">1000mb_20t  reused, schema reloaded</text>
 <rect x="201.0" y="436" width="16.3" height="20" rx="2" fill="#f47230"/>
 <rect x="219.3" y="436" width="180.1" height="20" rx="2" fill="#00b894"/>
@@ -154,7 +154,7 @@
 <rect x="605.8" y="436" width="39.1" height="20" rx="2" fill="#6a4ce2"/>
 <text x="625.4" y="450" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="10" fill="#ffffff" text-anchor="middle" font-weight="600">9%</text>
 <rect x="647.0" y="436" width="2.0" height="20" rx="2" fill="#ec4647"/>
-<text x="658" y="451" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#191919">143 us</text>
+<text x="658" y="451" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#191919">143 µs</text>
 <text x="192" y="485" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#191919" text-anchor="end">1000mb_20t  reused, schema kept</text>
 <rect x="201.0" y="470" width="40.7" height="20" rx="2" fill="#00b894"/>
 <text x="221.3" y="484" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="10" fill="#ffffff" text-anchor="middle" font-weight="600">9%</text>
@@ -167,5 +167,5 @@
 <rect x="560.1" y="470" width="78.1" height="20" rx="2" fill="#6a4ce2"/>
 <text x="599.1" y="484" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="10" fill="#ffffff" text-anchor="middle" font-weight="600">18%</text>
 <rect x="640.2" y="470" width="8.8" height="20" rx="2" fill="#ec4647"/>
-<text x="658" y="485" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#191919">40.1 us</text>
+<text x="658" y="485" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#191919">40.1 µs</text>
 </svg>

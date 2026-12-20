@@ -5,7 +5,9 @@ members = ["forklite", "bench"]
 [workspace.package]
 edition = "2024"
 license = "MIT OR Apache-2.0"
-rust-version = "1.89"
+repository = "https://github.com/rzz0/forklite"
+# The highest minimum among the dependencies (parking_lot 0.13).
+rust-version = "1.95"
 
 [workspace.dependencies]
 rusqlite = { version = "0.44", features = ["bundled"] }

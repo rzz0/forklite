@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # Runs the peer comparison once and writes the raw output to a file.
+# Needs Go; it builds both programs first. Run it from the repository root.
 #
-#   cargo build --release -p forklite-bench
-#   (cd bench/peers/ncruces && go build -o peerbench.exe .)
 #   bench/run_peers.sh bench/results/peers_run1.txt
 #
 # Engines, all on the same datasets, workload and random sequence:
@@ -14,8 +13,12 @@
 # Lines that print the same checksum ran the same reads and writes.
 set -euo pipefail
 out=${1:?usage: run_peers.sh <output file>}
+case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) EXE=.exe ;; *) EXE= ;; esac
+export PATH="$HOME/.cargo/bin:/c/Program Files/Go/bin:$PATH"
+cargo build --release -p forklite-bench
+(cd bench/peers/ncruces && go build -o peerbench$EXE .)
 B=target/release/forklite-bench
-P=bench/peers/ncruces/peerbench.exe
+P=bench/peers/ncruces/peerbench$EXE
 mkdir -p "$(dirname "$out")"
 {
   for db in 10mb_5t 100mb_20t 100mb_200t 1000mb_20t; do

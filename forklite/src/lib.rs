@@ -37,6 +37,7 @@ mod vfs;
 pub use db::{
     ConnectHook, Db, Error, Fork, ForkId, ForkStats, HeadMoved, Options, Snapshot, Stats,
 };
+#[cfg(feature = "experimental")]
 #[doc(hidden)]
 pub use db::{CacheReset, Experiment, SchemaIdentity};
 pub use rusqlite;

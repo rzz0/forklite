@@ -56,6 +56,7 @@ fn fresh_unique_cookie() -> u32 {
 /// How a reused connection is made to drop the pages it cached from the
 /// snapshot it served before. Experiment switch, not part of the API.
 #[doc(hidden)]
+#[cfg_attr(not(feature = "experimental"), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CacheReset {
     /// Answer SQLite's next version read with an impossible value (default).
@@ -69,6 +70,7 @@ pub enum CacheReset {
 /// How a reused connection is kept from using a schema it parsed from a
 /// different snapshot. Experiment switch, not part of the API.
 #[doc(hidden)]
+#[cfg_attr(not(feature = "experimental"), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SchemaIdentity {
     /// Schema ids assigned by lineage; a connection only serves snapshots
@@ -137,11 +139,16 @@ fn schema_hash(conn: &Connection) -> rusqlite::Result<SchemaId> {
     Ok(hash.min(UNKNOWN_SCHEMA - 1))
 }
 
-/// Experiment switches. Not part of the API. The defaults are the
-/// library's behaviour; `FORKLITE_CACHE_RESET` (`counter`, `fcntl`, `none`)
-/// and `FORKLITE_SCHEMA_IDENTITY` (`lineage`, `cookie`, `reload`, `unique`,
-/// `unique-checked`, `hash`, `lineage-reload`)
-/// change them for a whole process.
+/// Experiment switches. Not part of the API. Some of them make the library
+/// incorrect on purpose, so they can be selected only when the crate is
+/// built with the cargo feature `experimental`, which the test matrix and
+/// the benchmarks turn on. Without the feature the library always uses the
+/// defaults and reads no environment variable.
+///
+/// With the feature, `FORKLITE_CACHE_RESET` (`counter`, `fcntl`, `none`) and
+/// `FORKLITE_SCHEMA_IDENTITY` (`lineage`, `cookie`, `reload`, `unique`,
+/// `unique-checked`, `hash`, `lineage-reload`) change the defaults for a
+/// whole process.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Experiment {
@@ -150,6 +157,12 @@ pub struct Experiment {
 }
 
 impl Default for Experiment {
+    #[cfg(not(feature = "experimental"))]
+    fn default() -> Self {
+        Experiment { cache_reset: CacheReset::Counter, schema_identity: SchemaIdentity::Lineage }
+    }
+
+    #[cfg(feature = "experimental")]
     fn default() -> Self {
         let var = |name: &str| std::env::var(name).unwrap_or_default();
         Experiment {
@@ -199,9 +212,26 @@ pub struct Options {
     /// passed to [`Snapshot::apply`] and [`Snapshot::read`] run on reused
     /// connections and must not change connection settings.
     pub on_connect: Option<ConnectHook>,
-    /// Experiment switches; leave at the default.
+    /// Experiment switches; leave at the default. Present only with the
+    /// cargo feature `experimental`.
+    #[cfg(feature = "experimental")]
     #[doc(hidden)]
     pub experiment: Experiment,
+}
+
+impl Options {
+    /// The experiment switches in force: the defaults, unless the crate was
+    /// built with the `experimental` feature.
+    fn experiment(&self) -> Experiment {
+        #[cfg(feature = "experimental")]
+        {
+            self.experiment
+        }
+        #[cfg(not(feature = "experimental"))]
+        {
+            Experiment::default()
+        }
+    }
 }
 
 impl Default for Options {
@@ -211,6 +241,7 @@ impl Default for Options {
             lookaside: true,
             pool_size: 16,
             on_connect: None,
+            #[cfg(feature = "experimental")]
             experiment: Experiment::default(),
         }
     }
@@ -223,7 +254,7 @@ impl fmt::Debug for Options {
             .field("lookaside", &self.lookaside)
             .field("pool_size", &self.pool_size)
             .field("on_connect", &self.on_connect.as_ref().map(|_| "set"))
-            .field("experiment", &self.experiment)
+            .field("experiment", &self.experiment())
             .finish()
     }
 }
@@ -391,7 +422,7 @@ impl Lease {
             // The closure changed the schema, and this connection has
             // already reloaded it.
             self.cookie = cookie;
-            match shared.opts.experiment.schema_identity {
+            match shared.opts.experiment().schema_identity {
                 SchemaIdentity::Lineage | SchemaIdentity::LineageReload => {
                     self.schema_id = fresh_schema_id();
                     schema_id = self.schema_id;
@@ -452,7 +483,7 @@ impl Shared {
     /// A connection bound to `snapshot`: a pooled one that already parsed
     /// the same schema, or a new one.
     fn checkout(&self, snapshot: &Snapshot) -> Result<Lease, Error> {
-        let experiment = self.opts.experiment;
+        let experiment = self.opts.experiment();
         let pooled = {
             let _probe = probe::span(Phase::PoolTake);
             let mut idle = self.pool.idle.lock();
@@ -562,6 +593,14 @@ impl Db {
     }
 
     /// Loads an existing SQLite database file into memory.
+    ///
+    /// The file is read as plain bytes, without SQLite's locks and without
+    /// its recovery. It must be at rest: no other process writing to it, and
+    /// no `-journal` file left beside it by a crash. A file that is being
+    /// written, or that still needs its journal rolled back, loads as an
+    /// inconsistent or corrupt database. To take a copy of a database in
+    /// use, make it with SQLite first (`VACUUM INTO` or the backup API) and
+    /// import the copy. Files in WAL mode are refused.
     pub fn import_file(path: impl AsRef<Path>, opts: Options) -> Result<Db, Error> {
         let image = std::fs::read(path)?;
         Self::import_bytes(&image, opts)
@@ -592,7 +631,7 @@ impl Db {
             ))
         })?;
         let pool = Pool { idle: Mutex::new(Vec::new()), capacity: opts.pool_size };
-        let schema_id = match opts.experiment.schema_identity {
+        let schema_id = match opts.experiment().schema_identity {
             SchemaIdentity::ContentHash => {
                 let (conn, _file, _id) = open_connection(table.clone(), &opts)?;
                 schema_hash(&conn)?
@@ -768,6 +807,11 @@ impl Snapshot {
     }
 
     /// Writes the database to a regular SQLite file.
+    ///
+    /// The file is created or replaced with a plain write, which is not
+    /// atomic: a crash part-way leaves a truncated file. Do not point this
+    /// at a database that another connection or process has open; write to
+    /// a new name and rename it into place.
     pub fn export_file(&self, path: impl AsRef<Path>) -> Result<(), Error> {
         std::fs::write(path, self.export_bytes())?;
         Ok(())
@@ -810,7 +854,7 @@ impl Fork {
         let mut table = self.file.table.lock().clone();
         let (known_cookie, mut schema_id) = self.schema.get();
         let cookie = schema_cookie(&table);
-        let identity = self.shared.opts.experiment.schema_identity;
+        let identity = self.shared.opts.experiment().schema_identity;
         if cookie != known_cookie {
             schema_id = match identity {
                 SchemaIdentity::Lineage | SchemaIdentity::LineageReload => fresh_schema_id(),

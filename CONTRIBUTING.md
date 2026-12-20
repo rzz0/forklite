@@ -5,7 +5,7 @@ measurements from other machines are the most useful contributions.
 
 ## Build and test
 
-Requires Rust 1.89 or later and a C compiler (SQLite is built from source).
+Requires Rust 1.95 or later and a C compiler (SQLite is built from source).
 
 ```sh
 cargo test --workspace
@@ -25,7 +25,9 @@ cargo test -p forklite --release --test schema_reuse variant_matrix -- --ignored
 connection may serve a snapshot. A change there must keep
 `tests/schema_reuse.rs` and `tests/differential.rs` passing, and a new way to
 make a reused connection differ from an independent copy should come with a
-scenario in `tests/schema_reuse.rs`. Read
+scenario in `tests/schema_reuse.rs`. The other mechanisms the matrix
+compares, some of them incorrect on purpose, are behind the cargo feature
+`experimental`; none of them may become reachable without it. Read
 [docs/architecture.md](docs/architecture.md) and
 [docs/correctness.md](docs/correctness.md) first.
 

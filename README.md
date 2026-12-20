@@ -1,9 +1,15 @@
 # forklite
 
-A Rust library that gives you an in-memory SQLite database you can fork in
-microseconds. A fork is a full, independent copy of the database as far as
-SQL can tell, but it shares every unchanged page with its origin, so its cost
-does not depend on how big the database is.
+[![ci](https://github.com/rzz0/forklite/actions/workflows/ci.yml/badge.svg)](https://github.com/rzz0/forklite/actions/workflows/ci.yml)
+![license](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)
+
+**Forkable in-memory SQLite databases for Rust.** Create independent
+branches of a database in microseconds, using copy-on-write snapshots, a
+custom SQLite VFS and a connection pool that follows schema changes.
+
+A fork is a full, independent copy of the database as far as SQL can tell,
+but it shares every unchanged page with its origin, so its cost does not
+depend on how big the database is.
 
 ## What it is for
 
@@ -20,13 +26,14 @@ some of them:
 With stock SQLite the choices are to copy the database for every branch,
 which is slow and takes memory in proportion to its size, or to use
 savepoints, which only work for one branch at a time. forklite keeps
-thousands of versions alive at once: ten thousand versions of a 1 GB
-database, each a few rows away from its parent, fit in 1.55 GiB.
+thousands of versions alive at once: **ten thousand versions of a 1 GB
+database, each a few rows away from its parent, fit in 1.55 GiB.**
 
 **Status: research prototype.** Everything lives in memory: no durability,
 no network, no server, no merging of branches. The API will change. The
 engine is unmodified SQLite, bundled through `rusqlite`, so SQL, JSON and
-FTS5 behave as usual. Tested and measured on Windows and Linux.
+FTS5 behave as usual. Tested on Linux, macOS and Windows; measured on
+Windows and Linux.
 
 ## Install
 
@@ -37,7 +44,7 @@ forklite is not on crates.io yet. Add it as a git dependency:
 forklite = { git = "https://github.com/rzz0/forklite" }
 ```
 
-It needs Rust 1.89 or later and a C compiler, because SQLite is built from
+It needs Rust 1.95 or later and a C compiler, because SQLite is built from
 source (the MSVC build tools on Windows, `gcc` or `clang` elsewhere).
 `rusqlite` is re-exported as `forklite::rusqlite`, so you do not need to
 depend on it yourself.
@@ -81,6 +88,8 @@ flowchart LR
 
 To start from an existing database file, use `Db::import_file("app.db", ..)`.
 Any snapshot can be written back to a file with `snapshot.export_file(..)`.
+Both read and write the file as plain bytes, so the file must not be in use
+by anything else at that moment (see [Limits](#limits)).
 
 Two complete searches come with the repository. From a checkout:
 
@@ -200,7 +209,8 @@ snapshots used before and will use after. Three things follow:
   }
   ```
 
-- `changes()` may still report the last statement of the previous user.
+- `changes()` and `total_changes()` are not reset: they may still count
+  statements of the previous user.
 - Temporary tables and attached databases work, but a connection that has
   them is closed instead of reused.
 
@@ -209,8 +219,18 @@ snapshots used before and will use after. Three things follow:
 ## Limits
 
 - One writer per fork; a fork is not shared between threads.
-- Maximum database size 512 GiB. WAL-mode files must be converted before
-  import (`PRAGMA journal_mode=DELETE`).
+- Maximum database size 512 GiB.
+- Import and export bypass SQLite's locking and recovery. Import a file only
+  when nothing is writing to it and no `-journal` file sits beside it; to
+  copy a database in use, make the copy with `VACUUM INTO` or the backup API
+  first. WAL-mode files must be converted before import
+  (`PRAGMA journal_mode=DELETE`). Export is a plain, non-atomic write: use a
+  new file name, never a database that something else has open.
+- A fork isolates data, not the machine. SQL that runs in a closure has the
+  rights of the process: it can `ATTACH` any file the process can reach and
+  write files with `VACUUM INTO`. The library installs no authorizer, so do
+  not run SQL from an untrusted source, such as text produced by a model,
+  without checking it first.
 - Connection reuse is checked against independent copies by a test suite,
   not proved. Two known gaps: setting `PRAGMA schema_version` by hand inside
   a closure can make two different schemas look alike to the pool, and after

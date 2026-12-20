@@ -4,6 +4,8 @@ Measured on 2026-12-20 on one computer (AMD Ryzen 5 5600X, 32 GB), under
 Windows 11 and again under Linux. The tables are the Windows run unless they
 say otherwise; ["The same matrix on Linux"](#the-same-matrix-on-linux)
 compares the two. Absolute figures will not transfer to another machine.
+What the README calls a *step* is an *expansion* here, and throughput is in
+nodes (expansions) per second.
 Contents:
 
 - What it costs: [tree search](#tree-search), [threads](#scaling-across-threads),
@@ -74,7 +76,7 @@ Peak memory, including the database itself:
 - Without the pool, forklite MCTS at 100 MB does 5,268 nodes per second.
 - **Depth-first is the one shape `SAVEPOINT` can express.** A single
   expand-and-roll-back on one stock connection is slightly faster than a
-  forklite expansion (21.7 us against 25.4 us p50 at 100 MB). On the
+  forklite expansion (21.7 µs against 25.4 µs p50 at 100 MB). On the
   depth-5 walk forklite came out 1.6 to 2.2 times faster. That walk is
   short (1,364 expansions) and noisy, so read it as "comparable".
 
@@ -107,17 +109,17 @@ p50, with p99 in parentheses where it was measured. "t" is tables.
 | Metric | 10 MB, 5 t | 100 MB, 20 t | 100 MB, 200 t | 1 GB, 20 t |
 |---|---|---|---|---|
 | Snapshot of the head, mean | 17 ns | 17 ns | 17 ns | 16 ns |
-| Fork to first query, new connection | 43.0 us (135) | 105 us (262) | 812 us (1,520) | 104 us (280) |
-| Same on stock SQLite with no copy at all | 42.2 us (118) | 104 us (256) | 825 us (1,600) | 103 us (274) |
-| Read one row of a snapshot, pooled | 1.7 us (3.7) | 2.0 us (5.6) | 4.8 us (11.5) | 2.3 us (10.3) |
+| Fork to first query, new connection | 43.0 µs (135) | 105 µs (262) | 812 µs (1,520) | 104 µs (280) |
+| Same on stock SQLite with no copy at all | 42.2 µs (118) | 104 µs (256) | 825 µs (1,600) | 103 µs (274) |
+| Read one row of a snapshot, pooled | 1.7 µs (3.7) | 2.0 µs (5.6) | 4.8 µs (11.5) | 2.3 µs (10.3) |
 | serialize + deserialize, then query | 1.50 ms | 13.2 ms | | 158 ms |
 | Backup API, then query | 5.05 ms | 60.9 ms | | 609 ms |
 | File copy, then query | 4.17 ms | 31.4 ms | | 292 ms |
-| Fork to first commit, new connection | 61.6 us (162) | 129 us (297) | 909 us (1,660) | 133 us (303) |
-| Expand a node with `apply`, pooled | 14.5 us (50) | 25.4 us (78) | 24.5 us (71) | 31.7 us (87) |
+| Fork to first commit, new connection | 61.6 µs (162) | 129 µs (297) | 909 µs (1,660) | 133 µs (303) |
+| Expand a node with `apply`, pooled | 14.5 µs (50) | 25.4 µs (78) | 24.5 µs (71) | 31.7 µs (87) |
 | Chain of 1,000 forks, total time | 15.7 ms | 23.9 ms | 21.0 ms | 23.3 ms |
 | Chain of 1,000 forks, memory | 17.8 MiB | 18.5 MiB | 17.6 MiB | 19.5 MiB |
-| Read at chain depth 1 / depth 1,000 | 1.7 / 1.8 us | 2.1 / 2.1 us | 5.0 / 5.0 us | 2.6 / 2.4 us |
+| Read at chain depth 1 / depth 1,000 | 1.7 / 1.8 µs | 2.1 / 2.1 µs | 5.0 / 5.0 µs | 2.6 / 2.4 µs |
 | Tree of 1,110 forks, all alive: time | 17.0 ms | 20.3 ms | 21.6 ms | 17.7 ms |
 | Tree of 1,110 forks, all alive: memory | 20.1 MiB | 20.9 MiB | 19.8 MiB | 21.7 MiB |
 | Same tree depth-first: time | 10.4 ms | 13.5 ms | 16.8 ms | 16.5 ms |
@@ -131,14 +133,14 @@ p50, with p99 in parentheses where it was measured. "t" is tables.
 | Rows/s in one batch, forklite / stock | 1.12M / 1.31M | 1.09M / 1.06M | 1.39M / 1.53M | 564k / 466k |
 | Point reads/s, forklite / stock | 1.09M / 1.23M | 515k / 563k | 238k / not run | 456k / 499k |
 | Full scan of one table, cold: forklite / stock | 1.79 / 1.30 ms | 3.97 / 3.75 ms | 0.45 / 0.33 ms | 41.2 / 41.2 ms |
-| Discard a small snapshot | 1.1 us | 1.6 us | 1.5 us | 2.2 us |
-| Discard a snapshot owning about 900 pages | 387 us | 88 us | 70 us | 192 us (1,608 pages) |
+| Discard a small snapshot | 1.1 µs | 1.6 µs | 1.5 µs | 2.2 µs |
+| Discard a snapshot owning about 900 pages | 387 µs | 88 µs | 70 µs | 192 µs (1,608 pages) |
 | Discard the largest snapshot built | 0.95 ms (2,395 pages) | 9.45 ms (24,078) | 9.06 ms (23,619) | 34.0 ms (89,560) |
 
 Reading the table:
 
-- **Fork cost does not depend on database size.** 105 us at 100 MB and
-  104 us at 1 GB with a new connection, and it equals what stock SQLite
+- **Fork cost does not depend on database size.** 105 µs at 100 MB and
+  104 µs at 1 GB with a new connection, and it equals what stock SQLite
   takes just to open a connection and parse the schema. The copy-on-write
   layer adds nothing measurable. With the pool the schema cost goes away.
 - **Read cost does not depend on how deep the chain of forks is.**
@@ -147,7 +149,7 @@ Reading the table:
 - **The file-system layer costs about 10% on point reads** and is within
   noise on writes and scans.
 - **Discarding is proportional to what the snapshot owned**, up to about
-  0.4 us per page, because each page is freed individually.
+  0.4 µs per page, because each page is freed individually.
 - Not measured: a reflink file copy (NTFS has none), and stock steady state
   for the 200-table dataset.
 
@@ -160,10 +162,10 @@ virtual machine. Raw output: `bench/results/linux/`.
 
 | | Windows | Linux |
 |---|---|---|
-| Expand a node, 100 MB, p50 | 25.4 us | 22.1 us |
-| Expand a node, 1 GB, p50 | 31.7 us | 28.4 us |
-| Read one row of a snapshot, 1 GB, p50 | 2.3 us | 2.1 us |
-| Fork to first query, new connection, 100 MB with 200 tables, p50 | 812 us | 627 us |
+| Expand a node, 100 MB, p50 | 25.4 µs | 22.1 µs |
+| Expand a node, 1 GB, p50 | 31.7 µs | 28.4 µs |
+| Read one row of a snapshot, 1 GB, p50 | 2.3 µs | 2.1 µs |
+| Fork to first query, new connection, 100 MB with 200 tables, p50 | 812 µs | 627 µs |
 | Tree search, MCTS with 1,000 live, 100 MB | 24,316 /s | 27,810 /s |
 | Tree search, beam of 100, 1 GB | 22,914 /s | 26,491 /s |
 | Tree search, MCTS with 10,000 live, 1 GB | 19,546 /s | 20,055 /s |
@@ -194,18 +196,18 @@ repeated in the same container (without the peer):
 
 | | Windows | Linux |
 |---|---|---|
-| Opening a connection, no schema read | 7.5 us | 4.9 us |
-| Schema load per table (slope over 1 to 1,000 tables) | 1.38 us | 1.05 us |
+| Opening a connection, no schema read | 7.5 µs | 4.9 µs |
+| Schema load per table (slope over 1 to 1,000 tables) | 1.38 µs | 1.05 µs |
 | First query on a new connection, 300 tables with `sqlite_stat4` | 16.2 ms | 14.1 ms |
-| Added per analysed index with samples | 10.4 to 10.6 us | 9.1 to 9.2 us |
+| Added per analysed index with samples | 10.4 to 10.6 µs | 9.1 to 9.2 µs |
 | Schema-load model: fit error, median / largest | 2.6% / 10.3% | 1.5% / 7.8% |
 | Same, leave-one-out | 4.9% / 24.8% | 2.7% / 16.1% |
 | Same, held-out mixed schema | -2% | 0% |
 | R squared of schema-load time on database bytes | 0.003 | 0.003 |
 | Reuse with the schema reloaded, against a new connection | 0.95x to 1.24x | 0.93x to 1.22x |
 | Reuse with the schema kept, against a new connection | 7.6x to 2,120x | 6.9x to 2,157x |
-| Fork itself (freeze plus re-point) inside a step | 0.11 to 0.13 us | 0.13 to 0.20 us |
-| One step with reuse, four datasets | 21 to 40 us | 21 to 44 us |
+| Fork itself (freeze plus re-point) inside a step | 0.11 to 0.13 µs | 0.13 to 0.20 µs |
+| One step with reuse, four datasets | 21 to 40 µs | 21 to 44 µs |
 | Share of a new-connection step spent opening it | 53 to 89% | 54 to 83% |
 | Throughput kept when 5% of steps change the schema, 20 / 200 tables | 29% / 9% | 32% / 8% |
 | Rollback against a fork that is rolled back | 7 to 17% cheaper | 5 to 14% cheaper |
@@ -226,10 +228,10 @@ counts. One run per setting:
 
 | Slots per node | Expand, 100 MB | 10-row snapshot, 100 MB | MCTS, 100 MB | MCTS, 1 GB |
 |---|---|---|---|---|
-| 512 | 40.2 us | 213 KiB | 16,167 /s | 11,398 /s |
-| 64 | 26.3 us | 136 KiB | 27,493 /s | 21,498 /s |
-| 32 (chosen) | 24.7 us | 131 KiB | 30,093 /s | 22,856 /s |
-| 16 | 25.2 us | 127 KiB | 30,100 /s | 23,379 /s |
+| 512 | 40.2 µs | 213 KiB | 16,167 /s | 11,398 /s |
+| 64 | 26.3 µs | 136 KiB | 27,493 /s | 21,498 /s |
+| 32 (chosen) | 24.7 µs | 131 KiB | 30,093 /s | 22,856 /s |
+| 16 | 25.2 µs | 127 KiB | 30,100 /s | 23,379 /s |
 
 32 and 16 are within noise of each other; 32 keeps the tree one level
 shorter.
@@ -288,7 +290,7 @@ Wall time per step with timers off, microseconds:
 | 1 GB, 20 tables | 151 | 143 | 40.1 | 3.8x | 3.6x | 61% |
 
 - **The fork is not the cost.** Freezing the fork and pointing the connection
-  at it take 0.13 us of the step above.
+  at it take 0.13 µs of the step above.
 - **Opening the connection is.** It is 54 to 89% of a step that opens one,
   and nearly all of that is loading the schema.
 - **Reuse is worth nothing unless the parsed schema is kept.** `reload` is
@@ -330,19 +332,19 @@ microseconds:
 | combined | 100 tables, 16 columns, 4 indexes, view, trigger, foreign key, statistics | 57,251 | 4.1 | 5,712 | 5,700 | 5,747 | 5,959 | 8.6 |
 
 Opening and closing a stock in-memory connection with no schema is 7.45 to
-7.60 us in all 22 configurations.
+7.60 µs in all 22 configurations.
 
 ![One step against schema size](figures/fig1_schema_tables.svg)
 
 ![One step against database size](figures/fig2_database_size.svg)
 
 - **The load follows the schema, not the size of the database.** With the
-  size under 4 MiB the load goes from 9 to 1,393 us as tables are added. With
+  size under 4 MiB the load goes from 9 to 1,393 µs as tables are added. With
   the schema fixed and the database grown from 0.1 to 260 MiB it stays at
-  49.9, 49.9 and 49.8 us. Over all 22 configurations, load time regressed on
+  49.9, 49.9 and 49.8 µs. Over all 22 configurations, load time regressed on
   database bytes gives R2 = 0.003.
 - **A count of schema objects predicts it.** An additive model (per table
-  0.52 us, per column 0.22, per index 1.08, per view 1.82, per trigger 1.70)
+  0.52 µs, per column 0.22, per index 1.08, per view 1.82, per trigger 1.70)
   fits the one-factor schemas with a median error of 2.6% (largest 10.3%) and
   predicts the mixed schema of the last row, which it never saw, within 2%.
 - **Planner statistics dominate where they exist, through the
@@ -350,7 +352,7 @@ Opening and closing a stock in-memory connection with no schema is 7.45 to
 
 The same schemas analysed, then with the samples deleted:
 
-| Tables | Indexes per table | Statistics | Schema load (us) | Added per analysed index (us) | Expand new / reuse |
+| Tables | Indexes per table | Statistics | Schema load (µs) | Added per analysed index (µs) | Expand new / reuse |
 |---|---|---|---|---|---|
 | 30 | 1 | none | 83.2 | | 19x |
 | 30 | 1 | `sqlite_stat1` only | 103 | 0.65 | 22x |
@@ -362,7 +364,7 @@ The same schemas analysed, then with the samples deleted:
 | 300 | 4 | `sqlite_stat1` only | 2,021 | 0.22 | 268x |
 | 300 | 4 | `sqlite_stat1` + `sqlite_stat4` | 16,567 | 12.3 | 2,075x |
 
-Each stored sample costs about 0.44 us on every schema load, and `ANALYZE`
+Each stored sample costs about 0.44 µs on every schema load, and `ANALYZE`
 stores at most 24 per index, which a 200-row table already fills. Both
 SQLite builds used here are compiled with `SQLITE_ENABLE_STAT4`.
 
@@ -500,7 +502,7 @@ child. Five rounds.
 
 **100 MB, 20 tables**
 
-| Pair | External work | 0 us | 1 us | 10 us | 100 us | 1 ms | 10 ms |
+| Pair | External work | 0 µs | 1 µs | 10 µs | 100 µs | 1 ms | 10 ms |
 |---|---|---|---|---|---|---|---|
 | new / reuse | busy wait | 5.47 | 5.25 (5.30) | 4.15 (4.19) | 1.88 (1.90) | 1.11 (1.11) | 1.01 (1.01) |
 | new / reuse | cache-hostile | | | | 1.87 (1.90) | 1.11 (1.11) | 1.01 (1.01) |
@@ -511,10 +513,10 @@ The largest disagreement over both datasets is 4.5%. Largest external time
 per node at which the replacement still raises throughput by the stated
 amount, computed from the measured costs:
 
-| Replacement | Costs per node (us) | > 1% | > 5% | > 10% | > 25% | > 50% | > 100% |
+| Replacement | Costs per node (µs) | > 1% | > 5% | > 10% | > 25% | > 50% | > 100% |
 |---|---|---|---|---|---|---|---|
-| new connection → reuse, 10 MB, 5 tables | 70.3 → 15.3 | 5.5 ms | 1.1 ms | 0.54 ms | 0.21 ms | 95 us | 40 us |
-| new connection → reuse, 100 MB, 20 tables | 137 → 25.1 | 11 ms | 2.2 ms | 1.1 ms | 0.42 ms | 0.20 ms | 87 us |
+| new connection → reuse, 10 MB, 5 tables | 70.3 → 15.3 | 5.5 ms | 1.1 ms | 0.54 ms | 0.21 ms | 95 µs | 40 µs |
+| new connection → reuse, 100 MB, 20 tables | 137 → 25.1 | 11 ms | 2.2 ms | 1.1 ms | 0.42 ms | 0.20 ms | 87 µs |
 | new connection → reuse, 100 MB, 200 tables | 794 → 30.8 | 76 ms | 15 ms | 7.6 ms | 3.0 ms | 1.5 ms | 0.73 ms |
 | new connection → reuse, 300 tables, 4 indexes each, `sqlite_stat4` | 16,429 → 7.8 | 1.6 s | 0.33 s | 0.16 s | 66 ms | 33 ms | 16 ms |
 | copy in and copy out → fork, 10 MB | 2,774 → 15.3 | 0.28 s | 55 ms | 28 ms | 11 ms | 5.5 ms | 2.7 ms |
@@ -577,14 +579,14 @@ data back. Three passes, median shown. One thread. Raw output is in
 
 | | 10 MB | 100 MB | 100 MB, 200 tables | 1 GB |
 |---|---|---|---|---|
-| Expand a node: forklite | 13.5 us | 24.6 us | 23.5 us | 32.8 us |
-| Expand a node: forklite, fcntl | 13.3 us | 24.9 us | 23.5 us | 30.4 us |
-| Expand a node: ncruces | 260 us | 360 us | 1.76 ms | 389 us |
-| Expand a node: ncruces + reuse | 20.8 us | 24.9 us | 23.3 us | 28.0 us |
-| Read one row of a snapshot: forklite | 1.6 us | 2.0 us | 4.7 us | 2.2 us |
-| Read one row of a snapshot: ncruces + reuse | 2.0 us | 2.4 us | 2.3 us | 2.5 us |
-| Fork to first query, new connection: forklite | 42.4 us | 99.5 us | 777 us | 101 us |
-| Fork to first query, new connection: ncruces | 168 us | 253 us | 1.57 ms | 290 us |
+| Expand a node: forklite | 13.5 µs | 24.6 µs | 23.5 µs | 32.8 µs |
+| Expand a node: forklite, fcntl | 13.3 µs | 24.9 µs | 23.5 µs | 30.4 µs |
+| Expand a node: ncruces | 260 µs | 360 µs | 1.76 ms | 389 µs |
+| Expand a node: ncruces + reuse | 20.8 µs | 24.9 µs | 23.3 µs | 28.0 µs |
+| Read one row of a snapshot: forklite | 1.6 µs | 2.0 µs | 4.7 µs | 2.2 µs |
+| Read one row of a snapshot: ncruces + reuse | 2.0 µs | 2.4 µs | 2.3 µs | 2.5 µs |
+| Fork to first query, new connection: forklite | 42.4 µs | 99.5 µs | 777 µs | 101 µs |
+| Fork to first query, new connection: ncruces | 168 µs | 253 µs | 1.57 ms | 290 µs |
 | The fork alone, no connection: forklite `head()` | 16 ns | 16 ns | 16 ns | 16 ns |
 | The fork alone: ncruces create + snapshot + delete | 235 ns | 231 ns | 226 ns | 269 ns |
 
@@ -684,7 +686,8 @@ run alternately:
 
 - The computer was a desktop with other applications open during every run.
 - Linux was measured in a container on the same computer, not on a
-  separate machine or a server. macOS is untested.
+  separate machine or a server. On macOS only the test suite ran (in CI);
+  nothing was measured there.
 - Memory is allocator accounting, not process resident size.
 - A reflink file copy (NTFS has none) and a process `fork()`.
 
@@ -696,24 +699,28 @@ for spec in "10 5" "100 20" "100 200" "1000 20"; do
   target/release/forklite-bench gen $spec
 done
 
-# The matrix of the first sections
+# The matrix of the first sections (one output file per run)
 bench/run_matrix.sh bench/results/run1.txt
-python bench/summarize.py bench/results/run*.txt
-bench/run_peers.sh                    # needs Go
+python bench/summarize.py bench/results/run*.txt > bench/results/summary.txt
+
+# The comparison with the Go implementation; needs Go, builds it first
+bench/run_peers.sh bench/results/peers_run1.txt
+python bench/summarize.py bench/results/peers_run*.txt > bench/results/peers_summary.txt
 
 # The experiments from "Where the time of one step goes" on (about 40 minutes)
 bash bench/study/run_study.sh
 bash bench/study/run_peer_work.sh     # needs Go
 python bench/study/analyze.py         # tables and figures
 
-# The correctness matrix of docs/correctness.md
-cargo test -p forklite --release --test schema_reuse -- --ignored --nocapture
+# The correctness matrix of docs/correctness.md (a few minutes)
+bash bench/study/run_correctness.sh   # overwrites bench/results/correctness/
 python bench/study/correctness_matrix.py
 ```
 
-The scripts are bash; on Windows they run under Git Bash. With
-`STUDY_PLATFORM=linux` set, `run_study.sh` and `analyze.py` use
-`bench/results/linux/` instead.
+The scripts are bash; on Windows they run under Git Bash. Each of them
+writes over the recorded files it names, so a rerun replaces the numbers
+quoted on this page. With `STUDY_PLATFORM=linux` set, `run_study.sh` and
+`analyze.py` use `bench/results/linux/` instead.
 
 | Path | Content |
 |---|---|
@@ -734,7 +741,7 @@ How to read the numbers:
 - Every round replays the same seeded sequence of operations, so the spread
   between rounds is the machine's noise only.
 - Compare numbers inside one experiment. The same nominal step (100 MB, 20
-  tables, pooled) costs 20 to 30 us in four experiments that differ in
+  tables, pooled) costs 20 to 30 µs in four experiments that differ in
   frontier size, statement cache and loop structure.
 - Nothing was removed as an outlier.
 - Differences of 2x and more are safe; differences under about 15% are not.

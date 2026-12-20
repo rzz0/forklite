@@ -369,7 +369,7 @@ def schema():
     lines += table(["target", "model", "fit error, median / max", "leave-one-out error, median / max",
                     "configurations left out in turn", "skipped", "held-out `combined`"], body)
     reuse = [med[c + ("expand_reuse",)] for c in configs]
-    lines += ["", f"`expand reuse` over all {len(configs)} configurations: {us(min(reuse))} to {us(max(reuse))} us."]
+    lines += ["", f"`expand reuse` over all {len(configs)} configurations: {us(min(reuse))} to {us(max(reuse))} µs."]
 
     lines += ["", "## One predictor at a time", ""]
     body = []
@@ -563,7 +563,7 @@ def decompose():
             shares = [sum(med[(db, variant, k)] for k in keys) / wall for _, keys in PARTS[:-1]]
             shares.append(max(0.0, 1 - sum(shares)))
             total = sum(shares)
-            bars.append((f"{db.replace('.db', '')}  {label}", f"{us(med[(db, variant, 'plain')])} us", [s / total for s in shares]))
+            bars.append((f"{db.replace('.db', '')}  {label}", f"{us(med[(db, variant, 'plain')])} µs", [s / total for s in shares]))
     share_bars("fig3_decomposition.svg", "Where one expansion's time goes",
                "Share of the time per expansion, phase timers on; the figure at the right is the time with timers off.",
                bars, [p for p, _ in PARTS])
@@ -664,7 +664,7 @@ def breakeven():
         for engine in ["reuse", "new", "copy"]:
             body.append([engine, "busy wait"] + [cell(cells[(engine, str(x), "0")]) for x in externals])
             body.append([engine, "cache-hostile"] + [cell(cells[(engine, str(x), "1")]) if (engine, str(x), "1") in cells else "" for x in externals])
-        lines += table(["engine", "external work"] + [f"{x:,} us" for x in externals], body)
+        lines += table(["engine", "external work"] + [f"{x:,} µs" for x in externals], body)
 
         lines += ["", "Throughput ratio against `reuse`: measured, and predicted by adding the external time to the",
                   "cost measured with no external work.", ""]
@@ -680,7 +680,7 @@ def breakeven():
                     predicted = (med[(other, "0", "0")] + x * 1000) / (med[("reuse", "0", "0")] + x * 1000)
                     row.append(f"{measured:.2f} ({predicted:.2f})")
                 body.append(row)
-        lines += table(["pair", "external work"] + [f"{x:,} us" for x in externals], body)
+        lines += table(["pair", "external work"] + [f"{x:,} µs" for x in externals], body)
 
         lines += ["", "Largest external time per node at which replacing the slower engine still raises throughput by",
                   "the given amount (from the costs with no external work):", ""]
@@ -691,7 +691,7 @@ def breakeven():
             row = [f"{other} -> reuse", f"{us(slow)} -> {us(fast)}"]
             for gain in gains:
                 limit = (slow - (1 + gain) * fast) / gain
-                row.append(f"{limit / 1000:,.0f} us" if limit > 0 else "never")
+                row.append(f"{limit / 1000:,.0f} µs" if limit > 0 else "never")
             body.append(row)
         lines += table(["replacement", "cost per node (us)"] + [f">{g * 100:.0f}%" for g in gains], body)
 

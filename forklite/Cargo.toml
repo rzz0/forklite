@@ -7,16 +7,23 @@ readme = "../README.md"
 categories = ["database-implementations"]
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 rust-version.workspace = true
 
 [features]
 # Phase timers for the experiments in bench/study/. Off by default.
 probe = []
+# Lets tests and benchmarks select other cache-reset and schema-identity
+# mechanisms, some of them incorrect on purpose, through `Options` or
+# environment variables. Off by default; applications should not turn it on.
+experimental = []
 
 [dependencies]
 rusqlite = { workspace = true }
 parking_lot = { workspace = true }
 
 [dev-dependencies]
+# The tests compare the default with the experimental variants.
+forklite = { path = ".", features = ["experimental"] }
 proptest = { workspace = true }
 rusqlite = { workspace = true, features = ["serialize", "backup"] }
