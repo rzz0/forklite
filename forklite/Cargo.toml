@@ -39,3 +39,12 @@ rusqlite = { workspace = true, features = ["serialize", "backup"] }
 [[test]]
 name = "schema_reuse"
 required-features = ["experimental"]
+
+# These two examples carry their own tests, which `cargo test` runs.
+[[example]]
+name = "candidates"
+test = true
+
+[[example]]
+name = "fixtures"
+test = true

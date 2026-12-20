@@ -257,3 +257,33 @@ pub fn expand_node(conn: &Connection, shape: Shape, rng: &mut Rng) -> rusqlite::
     }
     Ok(score + rng.below(1_000) as i64)
 }
+
+/// The two updates that [`expand_node`] makes from this generator state, as
+/// (table, row id, new value), in the order it makes them.
+pub fn planned_writes(shape: Shape, rng: &mut Rng) -> [(u64, i64, i64); 2] {
+    let table = rng.below(shape.tables);
+    for _ in 0..5 {
+        rng.below(shape.rows);
+    }
+    std::array::from_fn(|_| {
+        let id = rng.below(shape.rows) as i64 + 1;
+        (table, id, rng.below(1_000) as i64)
+    })
+}
+
+/// Repeats the two updates of the expansion that [`expand_node`] made from
+/// the same generator state, without its reads. This is what an engine that
+/// keeps decisions instead of states has to run to rebuild a state.
+pub fn replay_writes(conn: &Connection, shape: Shape, rng: &mut Rng) -> rusqlite::Result<()> {
+    let table = rng.below(shape.tables);
+    for _ in 0..5 {
+        rng.below(shape.rows);
+    }
+    let mut write = conn.prepare_cached(&format!("UPDATE t{table} SET v = ?1 WHERE id = ?2"))?;
+    for _ in 0..2 {
+        let id = rng.below(shape.rows) as i64 + 1;
+        let value = rng.below(1_000) as i64;
+        write.execute((value, id))?;
+    }
+    Ok(())
+}

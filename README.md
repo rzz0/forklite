@@ -22,6 +22,9 @@ some of them:
 - A planner or solver that tries a hundred next moves from the current
   state, scores each result with a query, and continues from the best few
   (beam search, Monte Carlo tree search, best-first search).
+- A tool, or an agent, that has several candidate changes for a database,
+  such as migrations or data repairs, runs each against the real data and
+  keeps the one that passes its checks.
 - A simulation that branches at every decision and compares the outcomes.
 - Tests that all start from the same preloaded database, commit freely, and
   run in parallel.
@@ -100,12 +103,75 @@ Any snapshot can be written back to a file with `snapshot.export_file(..)`.
 Both read and write the file as plain bytes, so the file must not be in use
 by anything else at that moment (see [Limits](#limits)).
 
-Two complete searches come with the repository. From a checkout:
+## Examples
 
-```sh
-cargo run --release -p forklite --example beam
-cargo run --release -p forklite --example mcts
+Complete programs in [forklite/examples](forklite/examples). From a checkout,
+`cargo run --release -p forklite --example <name>` runs one.
+
+| Example | The situation |
+|---|---|
+| [`candidates`](forklite/examples/candidates.rs) | One change request, five candidate migrations. Each runs against the whole database on its own branch and thread, the same checks judge every result, and the one that passes becomes the head. |
+| [`fixtures`](forklite/examples/fixtures.rs) | A test suite for code that commits its own transactions, so a rollback cannot undo it. The database is loaded once and every test gets a private copy. |
+| [`beam`](forklite/examples/beam.rs), [`mcts`](forklite/examples/mcts.rs) | The two search shapes the benchmarks measure, on small textbook problems: every state of the search is a snapshot. |
+
+`candidates` turns a price column from dollars in a `REAL` into cents in an
+`INTEGER`, with nothing else changed. Four checks judge a result: the table
+has the columns that were asked for, declared as the old ones were; every
+item is still there with its order, product and quantity, and its amount is
+a whole number within half a cent of the old price; no foreign key is
+broken; and the query the application runs for one order is still an index
+search. The second one reads the old and the new database at the same
+moment:
+
+```text
+200000 orders, 26.3 MiB, loaded in 561 ms
+
+cast     rejected    514 ms  28588 of 500662 amounts are more than half a cent off; item 18: $138.14 became 13813 cents
+strict   failed        0 ms  sqlite: Cannot add a NOT NULL column with default value NULL
+default  rejected    561 ms  column `price_cents INTEGER NOT NULL DEFAULT 0` should be `price_cents INTEGER NOT NULL`
+rebuild  rejected    843 ms  the total of one order is no longer an index search: SCAN order_item
+backfill passed      858 ms
+
+5 candidates in 859 ms; 4 results alive next to the base hold 67.1 MiB of pages of their own
+promoted backfill: the head totals 15086699382 cents, the base still answers $150866993.82
 ```
+
+`default` is the one to look at. It is what `strict` becomes once SQLite
+refuses it, and it converts every amount correctly. But the table used to
+refuse an item without a price, and with that default it stores one at
+zero cents.
+
+Read it for what it shows and for what it costs. The candidates ran at the
+same time, the script that failed left nothing behind, and the rejected
+results could still be queried to see what went wrong. But a migration that
+rewrites a table copies that table: four results hold 67.1 MiB of pages of
+their own next to a 26.3 MiB database. That figure counts the pages the
+results keep, not the memory the checks use while they compare rows. And
+five candidates tried one after another need none of this: a transaction
+that is rolled back does it, with the old rows read beforehand.
+
+The tests of the example hold the checks to data they did not produce: the
+winner must store the integer cents the prices were generated from, and
+eight migrations that convert every price correctly and break something
+else (a kept column, zeroed quantities, lost rows, an index that does not
+help, a dropped foreign key, a dropped primary key, a dropped `NOT NULL`, a
+fraction of a cent) must each be rejected. The checks are what this request
+can break in this schema, not a general verifier of migrations: there are
+no triggers, views, `CHECK` or `UNIQUE` constraints here, and none is
+looked at.
+
+`fixtures` is also a test file: `cargo test -p forklite --example fixtures`
+runs eight tests in parallel from one preloaded database. Seven assert
+exact balances on the same two accounts, and the eighth checks that
+foreign keys are enforced in a copy; one of the seven holds eight copies
+alive at the same moment to make sure they overlap. `cargo run` times the
+pattern, each figure a median of five rounds: on the computer of the
+benchmarks a run on a private copy took 60 to 90 µs, against 35 to 50 ms to
+load the 50,000 rows again. Both figures moved that much from one
+invocation to the next. Loading again is the dearest way to reset a
+database, and a test that does not commit needs none of this: a transaction
+that is rolled back is cheaper
+([measured here](docs/benchmarks.md#resetting-state-between-tests)).
 
 ## How it works
 
@@ -197,6 +263,12 @@ number, where the time of a step goes, and how to reproduce it.
   most of the speed is gone.
 - **Your search is depth-first on one thread.** `SAVEPOINT` and
   `ROLLBACK TO` already do that at comparable speed.
+- **Memory matters more than time, and one thread is enough.** Keeping the
+  decisions that lead to each state and replaying them on one connection
+  holds a single copy of the database however many states are alive. On
+  the beam and MCTS searches measured it was 4 to 8 times slower than
+  forklite, and it used less memory whenever 1,000 or more states were
+  alive.
 - **You need the data to survive a crash**, or you need to merge branches.
 - **Your database is a few megabytes and you keep a handful of versions.**
   Copying it with `sqlite3_serialize` is simple and fast enough.
