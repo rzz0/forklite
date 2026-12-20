@@ -1,8 +1,8 @@
 //! The connection pool behind `Snapshot::apply` and `Snapshot::read`: a
 //! reused connection must behave like a new one.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use forklite::{Db, Error, Options, Snapshot};
 
@@ -18,12 +18,22 @@ fn db_with_pool(pool_size: usize) -> Result<(Db, Snapshot), Error> {
     Ok((db, base))
 }
 
+/// `Stats::live_forks` counts the forks of the whole process, and the tests
+/// of this file run in parallel. A test that opens a fork or counts forks
+/// holds this lock while it does, so that none sees the fork of another.
+static FORKS: Mutex<()> = Mutex::new(());
+
+fn forks() -> MutexGuard<'static, ()> {
+    FORKS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 fn sum(snapshot: &Snapshot) -> Result<i64, Error> {
     snapshot.read(|c| c.query_row("SELECT sum(v) FROM t", [], |r| r.get(0)))
 }
 
 #[test]
 fn one_connection_serves_many_snapshots() -> Result<(), Error> {
+    let _forks = forks();
     let (db, base) = db_with_pool(1)?;
     assert_eq!(db.stats().pooled_connections, 1);
 
@@ -203,6 +213,7 @@ fn the_connect_hook_configures_every_connection_once() -> Result<(), Error> {
     assert_eq!(opened.load(Ordering::Relaxed), 1, "the pooled connection was reopened");
 
     // So does a dedicated fork, which opens its own connection.
+    let _forks = forks();
     let fork = base.fork()?;
     assert!(fork.conn().execute(orphan, []).is_err());
     assert_eq!(opened.load(Ordering::Relaxed), 2);
@@ -211,6 +222,7 @@ fn the_connect_hook_configures_every_connection_once() -> Result<(), Error> {
 
 #[test]
 fn a_failing_connect_hook_fails_the_fork() -> Result<(), Error> {
+    let _forks = forks();
     let db = Db::new(Options {
         on_connect: Some(Arc::new(|conn| conn.execute_batch("PRAGMA no_such_syntax ("))),
         ..Options::default()
