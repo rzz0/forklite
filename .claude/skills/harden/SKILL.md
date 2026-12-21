@@ -81,9 +81,14 @@ and green by hand: with the test written and the fix not yet made, run the
 check and keep its output; make the fix; run it again. Paste both outputs
 and say that `prove` could not separate them.
 
-A lint added before anything breaks it has no fix to take away. Plant one
-use of the construct in a scratch module, show the error, remove the module,
-and say that this is what was done.
+A rule added before anything breaks it (a lint, a forbidden call, a protected
+path) has no fix to take away. Give it a case in `xtask/src/selftest.rs`: the
+file, the fault to plant, the check that has to fail and the words its output
+has to contain. `cargo xtask selftest <words of the case's name>` plants it in
+a copy of the tree and must print `caught`. Then take the rule away in the
+working tree, run the same command, and show that it prints `MISSED`; put the
+rule back. CI runs every case on every pull request, so the rule cannot be
+removed later without that job failing.
 
 ## 4. Report
 

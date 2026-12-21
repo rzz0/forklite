@@ -16,6 +16,7 @@
 //! included and ignored ones left out, under `target/prove/tree`. Its build
 //! output goes to `target/prove/target`, which is kept between runs.
 
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -158,18 +159,19 @@ pub fn run(root: &Path, request: &Request) -> Result<Outcome, String> {
     let without_log = work.join("without-the-fix.log");
     let with_log = work.join("with-the-fix.log");
     let target = work.join("target");
-    let without_passed = check(&copy, &request.check, Some(&target), &without_log)?;
-    let with_passed = check(root, &request.check, None, &with_log)?;
+    let in_its_own_target = [("CARGO_TARGET_DIR", target.as_os_str())];
+    let without_passed = check(&copy, &request.check, &in_its_own_target, &without_log)?;
+    let with_passed = check(root, &request.check, &[], &with_log)?;
     Ok(Outcome { verdict: Verdict::of(without_passed, with_passed), without_log, with_log })
 }
 
 /// Runs the check in `dir` with both streams in `log`. `Ok(true)` is exit
 /// code 0. A check that could not be started is an error, not a failure:
 /// "the program is not installed" must not count as red.
-fn check(
+pub fn check(
     dir: &Path,
     argv: &[String],
-    target_dir: Option<&Path>,
+    env: &[(&str, &OsStr)],
     log: &Path,
 ) -> Result<bool, String> {
     let (program, args) = argv.split_first().ok_or("no check to run")?;
@@ -177,9 +179,7 @@ fn check(
     let err = out.try_clone().map_err(|e| format!("cannot share {}: {e}", log.display()))?;
     let mut child = Command::new(program);
     child.args(args).current_dir(dir).stdin(Stdio::null()).stdout(out).stderr(err);
-    if let Some(target_dir) = target_dir {
-        child.env("CARGO_TARGET_DIR", target_dir);
-    }
+    child.envs(env.iter().copied());
     let status = child.status().map_err(|e| format!("cannot start `{program}`: {e}"))?;
     Ok(status.success())
 }

@@ -42,3 +42,10 @@ tsan:
 # versions. Needs the network; the first run compiles cargo-deny.
 deny:
     cargo xtask deny
+
+# The checks, checked: one fault per rule is committed in a copy of the tree,
+# and the check of that rule has to fail and name it. Minutes the first time,
+# when the copy is built. `cargo xtask selftest <words>` runs the cases with
+# those words in their name.
+selftest:
+    cargo xtask selftest

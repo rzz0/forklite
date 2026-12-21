@@ -15,6 +15,7 @@ mod prove;
 mod run;
 #[cfg(test)]
 mod scratch;
+mod selftest;
 mod steps;
 mod stop_hook;
 
@@ -41,6 +42,8 @@ usage: cargo xtask <command>
   guard-pr        the protected paths a branch touches, and whose its commits are
   gate            in CI: every job the gate waits for ended in success
   prove           a check fails without its fix and passes with it (prove --help)
+  selftest        one fault planted per rule, each caught by its check;
+                  `selftest <words>` runs the cases with that in their name
 
 `verify` and `evidence` write target/verify/evidence.md and one log per step
 under target/verify/logs/; the others do the same under target/verify/<name>/.
@@ -79,6 +82,9 @@ fn main() -> ExitCode {
     }
     if let Some((&"prove", rest)) = args.split_first() {
         return prove(rest);
+    }
+    if let Some((&"selftest", rest)) = args.split_first() {
+        return selftest(rest);
     }
     let Some((mode, print_evidence)) = parse(&args) else {
         eprintln!("{USAGE}");
@@ -250,6 +256,28 @@ fn ask(refusal: &guard::Refusal) -> String {
 }
 
 /// The repository, found from where this crate was compiled.
+/// Runs the cases of the self-test, all of them or those named.
+fn selftest(args: &[&str]) -> ExitCode {
+    let filter = (!args.is_empty()).then(|| args.join(" "));
+    match selftest::run(&repo_root(), filter.as_deref()) {
+        Ok(true) => {
+            println!("PASSED: every planted fault was caught");
+            ExitCode::SUCCESS
+        }
+        Ok(false) => {
+            println!("FAILED: the verification let a planted fault through");
+            ExitCode::FAILURE
+        }
+        Err(why) => {
+            eprintln!(
+                "selftest: {why}
+FAILED: a run that could not be made shows nothing"
+            );
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -422,7 +450,9 @@ mod tests {
             }
             let words: Vec<&str> = line.split_whitespace().collect();
             assert_eq!(words[..2], ["cargo", "xtask"], "`{line}` in {path}");
-            assert!(parse(&words[2..]).is_some(), "`{line}` is not a command of xtask");
+            // `selftest` is not a list of steps, so `parse` does not know it.
+            let known = parse(&words[2..]).is_some() || words[2..] == ["selftest"];
+            assert!(known, "`{line}` is not a command of xtask");
             recipes += 1;
         }
         assert!(recipes >= 6, "found only {recipes} recipe lines in {path}");

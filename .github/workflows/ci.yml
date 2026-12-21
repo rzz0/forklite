@@ -114,6 +114,18 @@ jobs:
           GUARD_APPROVED: ${{ contains(github.event.pull_request.labels.*.name, 'owner-approved') }}
         run: cargo xtask guard-pr
 
+  selftest:
+    # `just selftest`: the checks, checked. One fault per rule is committed
+    # in a copy of the tree, and the check of that rule has to fail and name
+    # the fault: a lint that was taken away, a guard that stopped looking or
+    # a job the gate no longer waits for fails here. It installs cargo-deny
+    # for the case of a dependency taken from git, which compiles it: minutes.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - run: rustup toolchain install
+      - run: cargo xtask selftest
+
   gate:
     # The one check for branch protection to require. It passes only when
     # every other job ended in `success`, so jobs can be added or renamed
@@ -122,7 +134,7 @@ jobs:
     # abandoned, or any result it adds later, fails. A test in xtask/ holds
     # `needs` equal to the list of the other jobs.
     if: always()
-    needs: [verify, msrv, miri, asan, tsan, deny, guard]
+    needs: [verify, msrv, miri, asan, tsan, deny, guard, selftest]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
