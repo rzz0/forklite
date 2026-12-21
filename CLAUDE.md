@@ -2,12 +2,13 @@
 
 A Rust library: an in-memory SQLite database that forks in constant time. A
 copy-on-write page tree (`forklite/src/page_table.rs`) sits under a custom
-SQLite VFS (`vfs.rs`), and `db.rs` reuses pooled connections across snapshots.
+SQLite VFS (`ffi/vfs.rs`), and `db.rs` reuses pooled connections across
+snapshots.
 That reuse is the delicate part: a wrong change still passes
 `PRAGMA integrity_check` and reads as correct code. Read
 [docs/architecture.md](docs/architecture.md) and
 [docs/correctness.md](docs/correctness.md) before touching `db.rs` or
-`vfs.rs`.
+`ffi/`.
 
 ## Checking a change
 
@@ -50,9 +51,10 @@ no machine enforces yet, and a line leaves when its check exists.
 
 ## Not enforced by a machine yet
 
-- `unsafe` belongs in `vfs.rs` and in the FFI calls of `db.rs`. A lint
-  asks for a `SAFETY` comment on every block; that the comment is true of
-  the block as it is now is yours to check.
+- A lint asks for a `SAFETY` comment on every `unsafe` block and a test
+  keeps the blocks in `forklite/src/ffi/`. That the comment is true of the
+  block as it is now, and that a function `ffi` offers as safe is safe for
+  every caller, are yours to check.
 - The lints of `forklite/src/lib.rs` and the calls forbidden in
   `forklite/clippy.toml` are not silenced with `#[allow]`. A site that must
   make a forbidden call takes `#[expect(..., reason = "...")]`, and the pull

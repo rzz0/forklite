@@ -37,7 +37,7 @@ against a plain vector and by Miri. The choice of 32 slots is measured in
 
 ## Virtual file system
 
-`forklite/src/vfs.rs`. A `sqlite3_vfs` written by hand over
+`forklite/src/ffi/vfs.rs`. A `sqlite3_vfs` written by hand over
 `libsqlite3-sys`, registered under the name `forklite`. Each fork has one
 file, named after its id, backed by its page table. The page size is fixed at
 4096. Locks are tracked in memory. There is no journal file and no WAL:

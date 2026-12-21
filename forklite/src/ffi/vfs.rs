@@ -1,7 +1,7 @@
 //! SQLite VFS that stores each database file in a [`PageTable`].
 //!
-//! This is the only module with `unsafe`. It holds no logic of its own: every
-//! callback forwards to the safe page table or to the platform's default VFS.
+//! It holds no logic of its own: every callback forwards to the safe page
+//! table or to the platform's default VFS.
 //!
 //! A main database file is addressed by name, `forklite-<id>`. The creator
 //! registers the file under that id, opens one connection, and unregisters

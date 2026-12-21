@@ -9,9 +9,10 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use parking_lot::Mutex;
 use rusqlite::{Connection, OpenFlags, TransactionState, ffi};
 
+use crate::ffi::conn as raw;
+use crate::ffi::vfs::{self, ForkFile};
 use crate::page_table::{self, PageTable};
 use crate::probe::{self, Phase};
-use crate::vfs::{self, ForkFile};
 
 const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 /// Header value at bytes 18 and 19 that marks a WAL-mode database.
@@ -387,21 +388,9 @@ fn open_connection(
     vfs::unpublish(id);
     let conn = opened?;
     if !opts.lookaside {
-        // SAFETY: the raw handle goes to the one call below, which leaves the
-        // connection in a state rusqlite expects.
-        let handle = unsafe { conn.handle() };
-        // SAFETY: called on a fresh connection before any statement, as
-        // SQLITE_DBCONFIG_LOOKASIDE requires. A null buffer with zero slots
-        // disables lookaside.
-        unsafe {
-            ffi::sqlite3_db_config(
-                handle,
-                ffi::SQLITE_DBCONFIG_LOOKASIDE,
-                std::ptr::null_mut::<std::ffi::c_void>(),
-                0 as std::ffi::c_int,
-                0 as std::ffi::c_int,
-            );
-        }
+        // Before any statement: SQLite refuses the change once the
+        // connection has used lookaside.
+        raw::disable_lookaside(&conn);
     }
     // The rollback journal must stay in memory: the VFS has no journal
     // files. Durability settings are meaningless here.
@@ -476,12 +465,7 @@ impl Lease {
         if !self.file.is_unlocked() || !self.conn.is_autocommit() || self.conn.is_busy() {
             return false;
         }
-        // SAFETY: the raw handle goes to the one call below, which reads a
-        // name and changes nothing.
-        let handle = unsafe { self.conn.handle() };
-        // SAFETY: the handle is valid for the life of `conn`. Index 2 is the
-        // first attached database; null means there is none.
-        if !unsafe { ffi::sqlite3_db_name(handle, 2) }.is_null() {
+        if raw::has_attached_database(&self.conn) {
             return false;
         }
         // Temporary tables, views and triggers live in the connection.
@@ -530,21 +514,9 @@ impl Shared {
             }
             if experiment.cache_reset == CacheReset::FileControl {
                 let _probe = probe::span(Phase::CacheReset);
-                // SAFETY: the raw handle goes to the one call below, which
-                // purges the page cache and leaves the connection usable.
-                let handle = unsafe { lease.conn.handle() };
-                // SAFETY: the handle is valid for the life of `conn`, the
-                // name is a NUL-terminated string and this opcode takes no
-                // argument. The lease is idle, so no transaction is open and
-                // SQLite does purge the cache.
-                let rc = unsafe {
-                    ffi::sqlite3_file_control(
-                        handle,
-                        c"main".as_ptr(),
-                        ffi::SQLITE_FCNTL_RESET_CACHE,
-                        std::ptr::null_mut(),
-                    )
-                };
+                // The lease is idle, so no transaction is open and SQLite
+                // does purge the cache.
+                let rc = raw::reset_page_cache(&lease.conn);
                 debug_assert_eq!(rc, ffi::SQLITE_OK);
             }
             let reload = match experiment.schema_identity {
@@ -560,11 +532,7 @@ impl Shared {
             }
             lease.schema_id = snapshot.schema_id;
             lease.cookie = schema_cookie(&snapshot.table);
-            // SAFETY: the raw handle goes to the one call below, which only
-            // sets the value `last_insert_rowid` reports.
-            let handle = unsafe { lease.conn.handle() };
-            // SAFETY: the handle is valid for the life of `conn`.
-            unsafe { ffi::sqlite3_set_last_insert_rowid(handle, 0) };
+            raw::clear_last_insert_rowid(&lease.conn);
             return Ok(lease);
         }
         let (conn, file, _) = open_connection(snapshot.table.clone(), &self.opts)?;
