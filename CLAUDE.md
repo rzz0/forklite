@@ -50,10 +50,13 @@ no machine enforces yet, and a line leaves when its check exists.
 
 ## Not enforced by a machine yet
 
-- `unsafe` belongs in `vfs.rs` and in the FFI calls of `db.rs`, each block
-  with a `SAFETY` comment that is true of the block as it is now.
-- No `unwrap`, `expect` or `panic!` in library code. Return `Error`.
-- The library opens connections only through `open_connection` in `db.rs`.
+- `unsafe` belongs in `vfs.rs` and in the FFI calls of `db.rs`. A lint
+  asks for a `SAFETY` comment on every block; that the comment is true of
+  the block as it is now is yours to check.
+- The lints of `forklite/src/lib.rs` and the calls forbidden in
+  `forklite/clippy.toml` are not silenced with `#[allow]`. A site that must
+  make a forbidden call takes `#[expect(..., reason = "...")]`, and the pull
+  request names it.
 - A failing oracle is fixed in the code. Do not relax
   `tests/differential.rs`, `tests/schema_reuse.rs` or a recorded outcome to
   make a run green; if a record has to change, the pull request says why.

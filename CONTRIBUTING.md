@@ -41,6 +41,14 @@ unsafe code and the oracle tests) until the owner puts the label
 `owner-approved` on it. `cargo xtask guard-pr` shows what a branch touches
 before it is pushed.
 
+The library's own rules are lints. `forklite/src/lib.rs` denies `unwrap`,
+`expect`, `panic!`, printing, an `unsafe` block without a `SAFETY` comment or
+with more than one unsafe operation, and the calls listed in
+`forklite/clippy.toml` with the promise each one protects: opening a
+connection outside `open_connection`, reading the environment, touching a
+file outside import and export. A site that must make one of those calls
+says so with `#[expect(clippy::disallowed_methods, reason = "...")]`.
+
 The full run also packs the crate as crates.io receives it, unpacks it outside
 the workspace and runs its tests there. The matrix in `tests/schema_reuse.rs`
 needs the `experimental` feature, which only the repository turns on, so the

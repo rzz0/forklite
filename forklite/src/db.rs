@@ -164,6 +164,10 @@ impl Default for Experiment {
 
     #[cfg(feature = "experimental")]
     fn default() -> Self {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the one place that reads the environment, compiled only with `experimental`"
+        )]
         let var = |name: &str| std::env::var(name).unwrap_or_default();
         Experiment {
             cache_reset: match var("FORKLITE_CACHE_RESET").as_str() {
@@ -369,6 +373,10 @@ fn open_connection(
     let _probe = probe::span(Phase::Open);
     let file = ForkFile::new(table);
     let (id, name) = vfs::publish(file.clone());
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "this is the one function that opens a connection, and it names the forklite VFS"
+    )]
     let opened = Connection::open_with_flags_and_vfs(
         &name,
         OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -379,12 +387,15 @@ fn open_connection(
     vfs::unpublish(id);
     let conn = opened?;
     if !opts.lookaside {
+        // SAFETY: the raw handle goes to the one call below, which leaves the
+        // connection in a state rusqlite expects.
+        let handle = unsafe { conn.handle() };
         // SAFETY: called on a fresh connection before any statement, as
         // SQLITE_DBCONFIG_LOOKASIDE requires. A null buffer with zero slots
         // disables lookaside.
         unsafe {
             ffi::sqlite3_db_config(
-                conn.handle(),
+                handle,
                 ffi::SQLITE_DBCONFIG_LOOKASIDE,
                 std::ptr::null_mut::<std::ffi::c_void>(),
                 0 as std::ffi::c_int,
@@ -465,9 +476,12 @@ impl Lease {
         if !self.file.is_unlocked() || !self.conn.is_autocommit() || self.conn.is_busy() {
             return false;
         }
+        // SAFETY: the raw handle goes to the one call below, which reads a
+        // name and changes nothing.
+        let handle = unsafe { self.conn.handle() };
         // SAFETY: the handle is valid for the life of `conn`. Index 2 is the
         // first attached database; null means there is none.
-        if !unsafe { ffi::sqlite3_db_name(self.conn.handle(), 2) }.is_null() {
+        if !unsafe { ffi::sqlite3_db_name(handle, 2) }.is_null() {
             return false;
         }
         // Temporary tables, views and triggers live in the connection.
@@ -516,13 +530,16 @@ impl Shared {
             }
             if experiment.cache_reset == CacheReset::FileControl {
                 let _probe = probe::span(Phase::CacheReset);
+                // SAFETY: the raw handle goes to the one call below, which
+                // purges the page cache and leaves the connection usable.
+                let handle = unsafe { lease.conn.handle() };
                 // SAFETY: the handle is valid for the life of `conn`, the
                 // name is a NUL-terminated string and this opcode takes no
                 // argument. The lease is idle, so no transaction is open and
                 // SQLite does purge the cache.
                 let rc = unsafe {
                     ffi::sqlite3_file_control(
-                        lease.conn.handle(),
+                        handle,
                         c"main".as_ptr(),
                         ffi::SQLITE_FCNTL_RESET_CACHE,
                         std::ptr::null_mut(),
@@ -543,8 +560,11 @@ impl Shared {
             }
             lease.schema_id = snapshot.schema_id;
             lease.cookie = schema_cookie(&snapshot.table);
+            // SAFETY: the raw handle goes to the one call below, which only
+            // sets the value `last_insert_rowid` reports.
+            let handle = unsafe { lease.conn.handle() };
             // SAFETY: the handle is valid for the life of `conn`.
-            unsafe { ffi::sqlite3_set_last_insert_rowid(lease.conn.handle(), 0) };
+            unsafe { ffi::sqlite3_set_last_insert_rowid(handle, 0) };
             return Ok(lease);
         }
         let (conn, file, _) = open_connection(snapshot.table.clone(), &self.opts)?;
@@ -612,6 +632,10 @@ impl Db {
     /// use, make it with SQLite first (`VACUUM INTO` or the backup API) and
     /// import the copy. Files in WAL mode are refused.
     pub fn import_file(path: impl AsRef<Path>, opts: Options) -> Result<Db, Error> {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "reading the file is what this function is for"
+        )]
         let image = std::fs::read(path)?;
         Self::import_bytes(&image, opts)
     }
@@ -821,6 +845,10 @@ impl Snapshot {
     /// at a database that another connection or process has open; write to
     /// a new name and rename it into place.
     pub fn export_file(&self, path: impl AsRef<Path>) -> Result<(), Error> {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writing the file is what this function is for"
+        )]
         std::fs::write(path, self.export_bytes())?;
         Ok(())
     }

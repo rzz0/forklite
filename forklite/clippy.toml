@@ -1,0 +1,55 @@
+# Clippy's configuration for the forklite package.
+#
+# `src/lib.rs` denies `clippy::disallowed_methods` and the lints these options
+# tune, for the library. The manifest allows `disallowed_methods` everywhere
+# else in the package: the tests open plain SQLite connections on purpose, as
+# the twins the library is compared with.
+
+# Unit tests inside `src/` may unwrap, panic and print.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-dbg-in-tests = true
+allow-print-in-tests = true
+
+# Each entry is a promise of the library. A site that has to make the call
+# says so with `#[expect(clippy::disallowed_methods, reason = "...")]`, which
+# also fails when the call is no longer there.
+disallowed-methods = [
+    # Every connection of the library is opened by `open_connection` in
+    # `db.rs`, on the forklite VFS. One opened any other way reads and writes
+    # the real file system and skips the rules of the pool.
+    { path = "rusqlite::Connection::open", reason = "connections are opened only by `open_connection`, on the forklite VFS" },
+    { path = "rusqlite::Connection::open_in_memory", reason = "connections are opened only by `open_connection`, on the forklite VFS" },
+    { path = "rusqlite::Connection::open_with_flags", reason = "connections are opened only by `open_connection`, on the forklite VFS" },
+    { path = "rusqlite::Connection::open_with_flags_and_vfs", reason = "connections are opened only by `open_connection`, on the forklite VFS" },
+    { path = "rusqlite::Connection::open_in_memory_with_flags", reason = "connections are opened only by `open_connection`, on the forklite VFS" },
+    { path = "rusqlite::Connection::open_in_memory_with_flags_and_vfs", reason = "connections are opened only by `open_connection`, on the forklite VFS" },
+
+    # "Without the `experimental` feature the library reads no environment
+    # variable."
+    { path = "std::env::var", reason = "the library reads no environment variable outside the `experimental` feature" },
+    { path = "std::env::var_os", reason = "the library reads no environment variable outside the `experimental` feature" },
+    { path = "std::env::vars", reason = "the library reads no environment variable outside the `experimental` feature" },
+    { path = "std::env::vars_os", reason = "the library reads no environment variable outside the `experimental` feature" },
+
+    # The library touches a file only in `Db::import_file` and
+    # `Snapshot::export_file`.
+    { path = "std::fs::read", reason = "the library touches files only in `import_file` and `export_file`" },
+    { path = "std::fs::read_to_string", reason = "the library touches files only in `import_file` and `export_file`" },
+    { path = "std::fs::write", reason = "the library touches files only in `import_file` and `export_file`" },
+    { path = "std::fs::remove_file", reason = "the library touches files only in `import_file` and `export_file`" },
+    { path = "std::fs::File::open", reason = "the library touches files only in `import_file` and `export_file`" },
+    { path = "std::fs::File::create", reason = "the library touches files only in `import_file` and `export_file`" },
+    { path = "std::fs::OpenOptions::open", reason = "the library touches files only in `import_file` and `export_file`" },
+
+    # Giving up ownership by hand belongs to the VFS, which hands pointers to
+    # SQLite and takes them back.
+    { path = "std::boxed::Box::leak", reason = "ownership is given to SQLite only in the VFS" },
+    { path = "std::mem::forget", reason = "ownership is given to SQLite only in the VFS" },
+    { path = "std::sync::Arc::into_raw", reason = "ownership is given to SQLite only in the VFS" },
+    { path = "std::sync::Arc::from_raw", reason = "ownership is given to SQLite only in the VFS" },
+
+    # Nothing in the library waits for time to pass.
+    { path = "std::thread::sleep", reason = "the library does not wait on time" },
+]

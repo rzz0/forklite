@@ -29,6 +29,12 @@ experimental = []
 rusqlite = { workspace = true }
 parking_lot = { workspace = true }
 
+# `src/lib.rs` denies this lint for the library, against the list in
+# clippy.toml. Everywhere else in the package it is off: the tests open plain
+# SQLite connections on purpose, as the twins the library is compared with.
+[lints.clippy]
+disallowed_methods = "allow"
+
 [dev-dependencies]
 # The tests compare the default with the experimental variants. Cargo leaves
 # this entry out of the published crate, where schema_reuse is then skipped.
