@@ -5,11 +5,13 @@
 //! on Linux. The crate uses only `std`.
 
 mod evidence;
+mod guard;
+mod json;
 mod run;
 mod steps;
 
 use std::fs;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
@@ -25,6 +27,7 @@ usage: cargo xtask <command>
   miri            Miri over the page table
   asan            the tests under AddressSanitizer (Linux x86-64 only)
   tsan            the threaded tests under ThreadSanitizer (Linux x86-64 only)
+  guard-bash      the hook that reads a shell command before an agent runs it
 
 `verify` and `evidence` write target/verify/evidence.md and one log per step
 under target/verify/logs/; the others do the same under target/verify/<name>/.
@@ -48,6 +51,9 @@ fn parse(args: &[&str]) -> Option<(Mode, bool)> {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    if args.as_slice() == ["guard-bash"] {
+        return guard_bash();
+    }
     let Some((mode, print_evidence)) = parse(&args) else {
         eprintln!("{USAGE}");
         return ExitCode::from(2);
@@ -57,6 +63,61 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     verify(mode, print_evidence)
+}
+
+/// The `PreToolUse` hook for shell commands (`.claude/settings.json`). It
+/// reads the hook's JSON on standard input and answers the way the hook
+/// protocol asks: exit 0 and no output to let the command run, exit 2 with the
+/// reason on standard error to refuse it, or a JSON decision of "ask" to put
+/// it to the person at the keyboard. When the input cannot be read the
+/// command is refused, because a guard that fails open is not one.
+fn guard_bash() -> ExitCode {
+    let refused = |why: String| {
+        eprintln!("{why}");
+        ExitCode::from(2)
+    };
+    let mut input = String::new();
+    if let Err(e) = std::io::stdin().read_to_string(&mut input) {
+        return refused(format!("guard: cannot read the hook input: {e}"));
+    }
+    let input = match json::Json::parse(&input) {
+        Ok(input) => input,
+        Err(e) => return refused(format!("guard: the hook input is not JSON: {e}")),
+    };
+    let command =
+        input.get("tool_input").and_then(|tool| tool.get("command")).and_then(json::Json::as_str);
+    let Some(command) = command else {
+        return refused("guard: the hook input has no `tool_input.command`".to_string());
+    };
+    // The command will run in the session's directory, so that is where the
+    // branch and the clone's configuration are read.
+    let dir = input
+        .get("cwd")
+        .and_then(json::Json::as_str)
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_dir())
+        .unwrap_or_else(repo_root);
+    match guard::check(command, &guard::GitRepo { dir }) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(refusal) if refusal.asks_the_owner() => {
+            println!("{}", ask(&refusal));
+            ExitCode::SUCCESS
+        }
+        Err(refusal) => refused(format!(
+            "Refused by this repository's guard (rule `{}`): {}. This is not a failure to work \
+             around: say what was refused and let the owner decide.",
+            refusal.rule, refusal.why
+        )),
+    }
+}
+
+/// The hook's answer that puts the command to the person at the keyboard.
+fn ask(refusal: &guard::Refusal) -> String {
+    let reason = format!("{} (rule `{}` of this repository's guard)", refusal.why, refusal.rule);
+    format!(
+        "{{\"hookSpecificOutput\":{{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"ask\",\"permissionDecisionReason\":{}}}}}",
+        json::quote(&reason)
+    )
 }
 
 /// The repository, found from where this crate was compiled.
@@ -163,6 +224,20 @@ mod tests {
         for bad in [&[][..], &["verify", "--fast"], &["verify", "--full", "x"], &["test"]] {
             assert!(parse(bad).is_none(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn the_answer_that_asks_is_the_json_the_hook_protocol_names() {
+        let refusal = guard::Refusal { rule: "cloud", why: "only with the \"owner\"".to_string() };
+        let answer = json::Json::parse(&ask(&refusal)).unwrap();
+        let decision = answer.get("hookSpecificOutput").unwrap();
+        let field = |name| decision.get(name).and_then(json::Json::as_str);
+        assert_eq!(field("hookEventName"), Some("PreToolUse"));
+        assert_eq!(field("permissionDecision"), Some("ask"));
+        assert_eq!(
+            field("permissionDecisionReason"),
+            Some("only with the \"owner\" (rule `cloud` of this repository's guard)")
+        );
     }
 
     /// `just` is not needed to check the `justfile`: every recipe line must
