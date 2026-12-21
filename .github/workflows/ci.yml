@@ -104,14 +104,18 @@ jobs:
 
   gate:
     # The one check for branch protection to require. It passes only when
-    # every other job succeeded, so jobs can be added or renamed without the
-    # required check changing its name. A test in xtask/ holds `needs` equal
-    # to the list of the other jobs.
+    # every other job ended in `success`, so jobs can be added or renamed
+    # without the required check changing its name. `cargo xtask gate` reads
+    # the result of each and passes on that one word alone: a job GitHub
+    # abandoned, or any result it adds later, fails. A test in xtask/ holds
+    # `needs` equal to the list of the other jobs.
     if: always()
     needs: [verify, msrv, miri, asan, tsan, guard]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - run: rustup toolchain install
       - name: Every other job succeeded
-        run: |
-          echo '${{ toJSON(needs) }}'
-          ${{ !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') && !contains(needs.*.result, 'skipped') }}
+        env:
+          GATE_NEEDS: ${{ toJSON(needs) }}
+        run: cargo xtask gate

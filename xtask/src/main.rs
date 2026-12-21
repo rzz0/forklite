@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 mod evidence;
+mod gate;
 mod guard;
 mod guard_pr;
 mod json;
@@ -35,7 +36,8 @@ usage: cargo xtask <command>
   tsan            the threaded tests under ThreadSanitizer (Linux x86-64 only)
   guard-bash      the hook that reads a shell command before an agent runs it
   stop-hook       the hook that verifies a changed tree when an agent ends its turn
-  guard-pr        the protected paths a branch touches, and whether it is one step
+  guard-pr        the protected paths a branch touches, and whose its commits are
+  gate            in CI: every job the gate waits for ended in success
 
 `verify` and `evidence` write target/verify/evidence.md and one log per step
 under target/verify/logs/; the others do the same under target/verify/<name>/.
@@ -67,6 +69,9 @@ fn main() -> ExitCode {
     }
     if args.as_slice() == ["guard-pr"] {
         return guard_pr();
+    }
+    if args.as_slice() == ["gate"] {
+        return gate();
     }
     let Some((mode, print_evidence)) = parse(&args) else {
         eprintln!("{USAGE}");
@@ -165,6 +170,26 @@ fn guard_pr() -> ExitCode {
     let owner = setting("GUARD_OWNER");
     let approved = setting("GUARD_APPROVED").as_deref() == Some("true");
     match guard_pr::check(&repo_root(), &base, &head, owner.as_deref(), approved) {
+        Ok(note) => {
+            println!("{note}");
+            ExitCode::SUCCESS
+        }
+        Err(why) => {
+            eprintln!("{why}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// The `gate` job of ci.yml: the results of the jobs it needs arrive as JSON
+/// in `GATE_NEEDS`. Without the variable there is nothing to pass on.
+fn gate() -> ExitCode {
+    let Ok(needs) = std::env::var("GATE_NEEDS") else {
+        eprintln!("gate: GATE_NEEDS is not set; this command is for the `gate` job of ci.yml");
+        return ExitCode::FAILURE;
+    };
+    println!("{needs}");
+    match gate::check(&needs) {
         Ok(note) => {
             println!("{note}");
             ExitCode::SUCCESS
@@ -388,5 +413,13 @@ mod tests {
         let others: Vec<&str> = jobs.iter().copied().filter(|job| *job != "gate").collect();
         assert_eq!(needed, others, "the gate must need every other job, in order");
         assert!(gate.contains("if: always()"), "the gate must run when a job it needs failed");
+        // The decision is `gate::check`, which passes on `success` alone. An
+        // expression in the workflow that lists the results that fail passed
+        // a job GitHub had abandoned.
+        assert!(
+            gate.contains("GATE_NEEDS: ${{ toJSON(needs) }}") && gate.contains("cargo xtask gate"),
+            "the gate must hand every result to `cargo xtask gate`"
+        );
+        assert!(!gate.contains("contains(needs"), "the gate decides in xtask, not in the workflow");
     }
 }
