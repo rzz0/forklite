@@ -9,6 +9,7 @@ mod guard;
 mod json;
 mod run;
 mod steps;
+mod stop_hook;
 
 use std::fs;
 use std::io::{Read as _, Write as _};
@@ -28,6 +29,7 @@ usage: cargo xtask <command>
   asan            the tests under AddressSanitizer (Linux x86-64 only)
   tsan            the threaded tests under ThreadSanitizer (Linux x86-64 only)
   guard-bash      the hook that reads a shell command before an agent runs it
+  stop-hook       the hook that verifies a changed tree when an agent ends its turn
 
 `verify` and `evidence` write target/verify/evidence.md and one log per step
 under target/verify/logs/; the others do the same under target/verify/<name>/.
@@ -53,6 +55,9 @@ fn main() -> ExitCode {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     if args.as_slice() == ["guard-bash"] {
         return guard_bash();
+    }
+    if args.as_slice() == ["stop-hook"] {
+        return stop_hook();
     }
     let Some((mode, print_evidence)) = parse(&args) else {
         eprintln!("{USAGE}");
@@ -111,6 +116,35 @@ fn guard_bash() -> ExitCode {
     }
 }
 
+/// The `Stop` hook (`.claude/settings.json`). Exit 0 lets the turn end; exit
+/// 2 keeps it going, with standard error as the reason the agent is given.
+/// Input that cannot be read ends the turn unchecked, with exit 1 so that the
+/// person sees it: a hook that blocked on it would block every time.
+fn stop_hook() -> ExitCode {
+    let mut input = String::new();
+    let read = std::io::stdin().read_to_string(&mut input).map_err(|e| e.to_string());
+    let already_told = match read.and_then(|_| json::Json::parse(&input)) {
+        Ok(input) => input.get("stop_hook_active") == Some(&json::Json::Bool(true)),
+        Err(e) => {
+            eprintln!("stop hook: the hook input cannot be read ({e}); the tree was not verified");
+            return ExitCode::FAILURE;
+        }
+    };
+    let root = repo_root();
+    let tree = stop_hook::tree(&root);
+    let last_green = stop_hook::last_green(&root);
+    let decision = stop_hook::decide(already_told, tree.as_deref(), last_green.as_deref(), || {
+        stop_hook::run_verify(&root)
+    });
+    match decision.blocks() {
+        Some(reason) => {
+            eprintln!("{reason}");
+            ExitCode::from(2)
+        }
+        None => ExitCode::SUCCESS,
+    }
+}
+
 /// The hook's answer that puts the command to the person at the keyboard.
 fn ask(refusal: &guard::Refusal) -> String {
     let reason = format!("{} (rule `{}` of this repository's guard)", refusal.why, refusal.rule);
@@ -147,6 +181,9 @@ fn verify(mode: Mode, print_evidence: bool) -> ExitCode {
     }
 
     let context = evidence::Context::gather(&root, mode);
+    // Read before the steps run, so that an edit made while they run is not
+    // recorded as verified.
+    let tree = matches!(mode, Mode::Fast | Mode::Full).then(|| stop_hook::tree(&root));
     let mut rows = Vec::new();
     let mut failed_logs = Vec::new();
     for (index, step) in steps::for_mode(mode).iter().enumerate() {
@@ -170,6 +207,12 @@ fn verify(mode: Mode, print_evidence: bool) -> ExitCode {
             seconds,
             tail,
         });
+    }
+
+    // Both sizes of `verify` contain the quick one, which is what the stop
+    // hook would run.
+    if let Some(tree) = &tree {
+        stop_hook::record(&root, tree.as_deref(), evidence::passed(&rows));
     }
 
     let report = evidence::render(&context, &rows);

@@ -40,6 +40,18 @@
           }
         ]
       }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "shell": "bash",
+            "timeout": 600,
+            "command": "cargo run --quiet --manifest-path \"${CLAUDE_PROJECT_DIR}/xtask/Cargo.toml\" -- stop-hook"
+          }
+        ]
+      }
     ]
   }
 }
