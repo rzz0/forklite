@@ -10,16 +10,24 @@ repository pins the toolchain it is checked with in `rust-toolchain.toml`,
 and rustup installs that version the first time `cargo` runs here. The
 library itself builds with Rust 1.95 or later, which CI checks on its own.
 
+One command checks a change, in two sizes:
+
 ```sh
-cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
-cargo fmt --all -- --check
+just verify        # format, lints and the quick tests; seconds on a warm build
+just verify-full   # every test, the long random run, the docs, the packed crate
 ```
 
-CI also builds the crate as crates.io receives it and runs its tests from
-there. The matrix in `tests/schema_reuse.rs` needs the `experimental`
-feature, which only the repository turns on, so the published crate skips
-that file.
+Without [just](https://github.com/casey/just), `cargo xtask verify` and
+`cargo xtask verify --full` are the same two commands. Each run writes
+`target/verify/evidence.md`: the commit and tree it ran on, every command with
+its exit code and time, and the end of the output of any that failed.
+`just evidence` prints that file. The steps are listed in
+`xtask/src/steps.rs`, and the full run needs `tar`.
+
+The full run also packs the crate as crates.io receives it, unpacks it outside
+the workspace and runs its tests there. The matrix in `tests/schema_reuse.rs`
+needs the `experimental` feature, which only the repository turns on, so the
+published crate skips that file.
 
 Longer runs:
 
