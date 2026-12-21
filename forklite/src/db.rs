@@ -162,6 +162,35 @@ fn schema_hash(conn: &Connection) -> rusqlite::Result<SchemaId> {
     Ok(SchemaId::of_hash(hash))
 }
 
+/// One mechanism taken away, to show that a test fails without it. Every
+/// variant but `None` makes the library incorrect. Not part of the API: it
+/// is selected through `Options::fault`, a field that exists only when the
+/// crate is built with the cargo feature `experimental`, and
+/// `tests/faults.rs` says which test has to catch each one.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fault {
+    /// Nothing is taken away (default).
+    None,
+    /// A connection returns to the pool without the check that it is clean.
+    DirtyConnection,
+    /// A reused connection keeps the last rowid of its previous use.
+    StaleRowid,
+    /// An idle connection stays bound to the snapshot it served, and keeps
+    /// its pages alive.
+    BoundWhileIdle,
+    /// `compare_and_promote` moves the head whatever `expected` is.
+    IgnoreExpected,
+    /// `apply` gives a snapshot whose schema changed the schema id of its
+    /// parent.
+    ApplyKeepsSchemaId,
+    /// `Fork::snapshot` gives a snapshot whose schema changed the schema id
+    /// of the fork's parent.
+    ForkKeepsSchemaId,
+    /// `Fork::snapshot` freezes a fork that has a write transaction open.
+    FreezeInTransaction,
+}
+
 /// Experiment switches. Not part of the API. Some of them make the library
 /// incorrect on purpose, so they can be selected only when the crate is
 /// built with the cargo feature `experimental`, which the test matrix and
@@ -244,6 +273,11 @@ pub struct Options {
     #[cfg(feature = "experimental")]
     #[doc(hidden)]
     pub experiment: Experiment,
+    /// A mechanism to take away; leave at the default. Present only with
+    /// the cargo feature `experimental`.
+    #[cfg(feature = "experimental")]
+    #[doc(hidden)]
+    pub fault: Fault,
 }
 
 impl Options {
@@ -259,6 +293,23 @@ impl Options {
             Experiment::default()
         }
     }
+
+    /// The fault selected: none, unless the crate was built with the
+    /// `experimental` feature.
+    fn fault(&self) -> Fault {
+        #[cfg(feature = "experimental")]
+        {
+            self.fault
+        }
+        #[cfg(not(feature = "experimental"))]
+        {
+            Fault::None
+        }
+    }
+
+    fn has(&self, fault: Fault) -> bool {
+        self.fault() == fault
+    }
 }
 
 impl Default for Options {
@@ -270,6 +321,8 @@ impl Default for Options {
             on_connect: None,
             #[cfg(feature = "experimental")]
             experiment: Experiment::default(),
+            #[cfg(feature = "experimental")]
+            fault: Fault::None,
         }
     }
 }
@@ -282,6 +335,7 @@ impl fmt::Debug for Options {
             .field("pool_size", &self.pool_size)
             .field("on_connect", &self.on_connect.as_ref().map(|_| "set"))
             .field("experiment", &self.experiment())
+            .field("fault", &self.fault())
             .finish()
     }
 }
@@ -459,8 +513,10 @@ impl Lease {
             self.cookie = cookie;
             match shared.opts.experiment().schema_identity {
                 SchemaIdentity::Lineage | SchemaIdentity::LineageReload => {
-                    schema_id = SchemaId::fresh();
-                    self.schema_id = Some(schema_id);
+                    if !shared.opts.has(Fault::ApplyKeepsSchemaId) {
+                        schema_id = SchemaId::fresh();
+                        self.schema_id = Some(schema_id);
+                    }
                 }
                 SchemaIdentity::CookieOnly | SchemaIdentity::AlwaysReload => {}
                 SchemaIdentity::ContentHash => {
@@ -557,7 +613,9 @@ impl Shared {
             }
             lease.schema_id = Some(snapshot.schema_id);
             lease.cookie = schema_cookie(&snapshot.table);
-            raw::clear_last_insert_rowid(&lease.conn);
+            if !self.opts.has(Fault::StaleRowid) {
+                raw::clear_last_insert_rowid(&lease.conn);
+            }
             return Ok(lease);
         }
         let (conn, file, _) = open_connection(snapshot.table.clone(), &self.opts)?;
@@ -572,7 +630,10 @@ impl Shared {
     /// Returns a connection for reuse, or closes it if it is not clean.
     fn checkin(&self, lease: Lease) {
         let _probe = probe::span(Phase::Checkin);
-        if self.pool.capacity == 0 || !lease.is_reusable() {
+        if self.pool.capacity == 0 {
+            return;
+        }
+        if !self.opts.has(Fault::DirtyConnection) && !lease.is_reusable() {
             return;
         }
         // A `read` closure may have changed the schema; `apply` records such
@@ -582,7 +643,9 @@ impl Shared {
             return;
         }
         // An idle connection must not keep any snapshot's pages alive.
-        lease.file.rebind(PageTable::new(), true);
+        if !self.opts.has(Fault::BoundWhileIdle) {
+            lease.file.rebind(PageTable::new(), true);
+        }
         let evicted = {
             let mut idle = self.pool.idle.lock();
             let evicted = (idle.len() >= self.pool.capacity).then(|| idle.remove(0));
@@ -712,7 +775,8 @@ impl Db {
         winner: &Snapshot,
     ) -> Result<(), HeadMoved> {
         let mut head = self.inner.head.lock();
-        if !head.0.ptr_eq(&expected.table) {
+        let ignore_expected = self.inner.shared.opts.has(Fault::IgnoreExpected);
+        if !ignore_expected && !head.0.ptr_eq(&expected.table) {
             return Err(HeadMoved {
                 current: Snapshot {
                     table: head.0.clone(),
@@ -878,15 +942,23 @@ impl Fork {
     /// Freezes the committed state of this fork. O(1). Fails while a write
     /// transaction is in progress.
     pub fn snapshot(&self) -> Result<Snapshot, Error> {
-        if self.conn.transaction_state(None::<&str>)? == TransactionState::Write {
+        let opts = &self.shared.opts;
+        if !opts.has(Fault::FreezeInTransaction)
+            && self.conn.transaction_state(None::<&str>)? == TransactionState::Write
+        {
             return Err(Error::TransactionOpen);
         }
         let mut table = self.file.table.lock().clone();
         let (known_cookie, mut schema_id) = self.schema.get();
         let cookie = schema_cookie(&table);
-        let identity = self.shared.opts.experiment().schema_identity;
+        let identity = opts.experiment().schema_identity;
         if cookie != known_cookie {
             schema_id = match identity {
+                SchemaIdentity::Lineage | SchemaIdentity::LineageReload
+                    if opts.has(Fault::ForkKeepsSchemaId) =>
+                {
+                    schema_id
+                }
                 SchemaIdentity::Lineage | SchemaIdentity::LineageReload => SchemaId::fresh(),
                 SchemaIdentity::CookieOnly | SchemaIdentity::AlwaysReload => schema_id,
                 SchemaIdentity::ContentHash => schema_hash(&self.conn)?,

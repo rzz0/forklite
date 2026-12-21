@@ -70,7 +70,7 @@ pub mod probe;
 
 #[cfg(feature = "experimental")]
 #[doc(hidden)]
-pub use db::{CacheReset, Experiment, SchemaIdentity};
+pub use db::{CacheReset, Experiment, Fault, SchemaIdentity};
 pub use db::{
     ConnectHook, Db, Error, Fork, ForkId, ForkStats, HeadMoved, Options, Snapshot, Stats,
 };
