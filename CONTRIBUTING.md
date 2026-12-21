@@ -5,7 +5,10 @@ measurements from other machines are the most useful contributions.
 
 ## Build and test
 
-Requires Rust 1.95 or later and a C compiler (SQLite is built from source).
+Requires rustup and a C compiler (SQLite is built from source). The
+repository pins the toolchain it is checked with in `rust-toolchain.toml`,
+and rustup installs that version the first time `cargo` runs here. The
+library itself builds with Rust 1.95 or later, which CI checks on its own.
 
 ```sh
 cargo test --workspace

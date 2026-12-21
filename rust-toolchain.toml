@@ -1,0 +1,11 @@
+# The toolchain this repository is developed and checked with. rustup installs
+# it on first use. It is pinned so that a new stable release cannot turn a
+# correct change red; moving it is a change of its own.
+#
+# This is not the minimum supported version. That is `rust-version` in
+# Cargo.toml, and CI checks it separately. The file is not part of the
+# published crate, so it does not bind users of the library.
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"
+components = ["clippy", "rustfmt"]

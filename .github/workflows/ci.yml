@@ -7,6 +7,9 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  # The nightly that Miri and the sanitizers run on. Stable comes from
+  # rust-toolchain.toml; `cargo +name` takes precedence over that file.
+  NIGHTLY: nightly-2026-12-20
 
 jobs:
   test:
@@ -17,9 +20,10 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
+      - name: Install the toolchain that rust-toolchain.toml pins
+        run: |
+          rustup toolchain install
+          cargo --version
       - run: cargo clippy --workspace --all-targets -- -D warnings
       # The library as an application gets it: no feature turned on.
       - run: cargo clippy -p forklite --lib -- -D warnings
@@ -29,9 +33,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt
+      - name: Install the toolchain that rust-toolchain.toml pins
+        run: |
+          rustup toolchain install
+          cargo --version
       - run: cargo fmt --all -- --check
 
   package:
@@ -40,7 +45,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Install the toolchain that rust-toolchain.toml pins
+        run: |
+          rustup toolchain install
+          cargo --version
       - run: cargo package -p forklite --locked
       - run: tar -xzf target/package/forklite-*.crate -C "$RUNNER_TEMP"
       - run: cargo test --manifest-path "$(echo "$RUNNER_TEMP"/forklite-*/Cargo.toml)"
@@ -51,8 +59,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.95
-      - run: cargo check -p forklite --lib --locked
+      - run: rustup toolchain install 1.95 --profile minimal
+      - run: cargo +1.95 --version
+      - run: cargo +1.95 check -p forklite --lib --locked
 
   miri:
     # The page table is pure safe Rust; Miri checks it for undefined
@@ -60,10 +69,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@nightly
-        with:
-          components: miri
-      - run: cargo miri test -p forklite --lib page_table -- --skip matches_a_plain_vector_model
+      - run: rustup toolchain install "$NIGHTLY" --profile minimal --component miri
+      - run: cargo "+$NIGHTLY" miri test -p forklite --lib page_table -- --skip matches_a_plain_vector_model
 
   asan:
     # AddressSanitizer over the Rust side of the VFS shim and the tests that
@@ -71,10 +78,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@nightly
-        with:
-          components: rust-src
-      - run: cargo test -p forklite -Zbuild-std --target x86_64-unknown-linux-gnu
+      - run: rustup toolchain install "$NIGHTLY" --profile minimal --component rust-src
+      - run: cargo "+$NIGHTLY" test -p forklite -Zbuild-std --target x86_64-unknown-linux-gnu
         env:
           RUSTFLAGS: -Zsanitizer=address
           RUSTDOCFLAGS: -Zsanitizer=address
@@ -86,14 +91,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@nightly
-        with:
-          components: rust-src
+      - run: rustup toolchain install "$NIGHTLY" --profile minimal --component rust-src
       # ThreadSanitizer cannot map its shadow memory with the runner's
       # default address-space randomisation.
       - run: sudo sysctl vm.mmap_rnd_bits=28
       - run: >
-          cargo test -p forklite -Zbuild-std --target x86_64-unknown-linux-gnu
+          cargo "+$NIGHTLY" test -p forklite -Zbuild-std --target x86_64-unknown-linux-gnu
           --test stress --test promotion --test pool --test smoke
         env:
           RUSTFLAGS: -Zsanitizer=thread
