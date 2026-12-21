@@ -11,6 +11,7 @@ mod gate;
 mod guard;
 mod guard_pr;
 mod json;
+mod prove;
 mod run;
 #[cfg(test)]
 mod scratch;
@@ -39,6 +40,7 @@ usage: cargo xtask <command>
   stop-hook       the hook that verifies a changed tree when an agent ends its turn
   guard-pr        the protected paths a branch touches, and whose its commits are
   gate            in CI: every job the gate waits for ended in success
+  prove           a check fails without its fix and passes with it (prove --help)
 
 `verify` and `evidence` write target/verify/evidence.md and one log per step
 under target/verify/logs/; the others do the same under target/verify/<name>/.
@@ -74,6 +76,9 @@ fn main() -> ExitCode {
     }
     if args.as_slice() == ["gate"] {
         return gate();
+    }
+    if let Some((&"prove", rest)) = args.split_first() {
+        return prove(rest);
     }
     let Some((mode, print_evidence)) = parse(&args) else {
         eprintln!("{USAGE}");
@@ -201,6 +206,38 @@ fn gate() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// `cargo xtask prove`: the check after `--` fails with the named paths as
+/// they are at the base, and passes on the tree as it is. Exit 0 only then.
+fn prove(args: &[&str]) -> ExitCode {
+    if args == ["--help"] {
+        println!("{}", prove::USAGE);
+        return ExitCode::SUCCESS;
+    }
+    let request = match prove::parse(args) {
+        Ok(request) => request,
+        Err(why) => {
+            eprintln!("prove: {why}\n{}", prove::USAGE);
+            return ExitCode::from(2);
+        }
+    };
+    let outcome = match prove::run(&repo_root(), &request) {
+        Ok(outcome) => outcome,
+        Err(why) => {
+            eprintln!("prove: {why}\nNOT PROVED: a run that could not be made proves nothing");
+            return ExitCode::FAILURE;
+        }
+    };
+    let check = request.check.join(" ");
+    println!("$ {check}");
+    println!("--- without the fix ({} as at {}):", request.without.join(", "), request.base);
+    println!("{}", prove::tail(&outcome.without_log, 20));
+    println!("--- with the fix (the working tree):");
+    println!("{}", prove::tail(&outcome.with_log, 20));
+    println!("--- logs: {} and {}", outcome.without_log.display(), outcome.with_log.display());
+    println!("{}", outcome.verdict.line());
+    if outcome.verdict == prove::Verdict::Proved { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }
 
 /// The hook's answer that puts the command to the person at the keyboard.

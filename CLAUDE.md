@@ -49,6 +49,10 @@ Turn it into a check: a lint level, a `clippy.toml` entry, a test, or a step
 in `xtask`. Do not add a sentence here in its place. This file holds only what
 no machine enforces yet, and a line leaves when its check exists.
 
+A check that was only ever seen to pass has shown nothing. `cargo xtask
+prove --without <paths of the fix> -- <the check>` runs it without the fix,
+where it must fail, and with it. `/harden` is the procedure.
+
 ## Not enforced by a machine yet
 
 - A lint asks for a `SAFETY` comment on every `unsafe` block and a test
