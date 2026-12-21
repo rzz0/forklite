@@ -5,6 +5,7 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::time::SystemTime;
 
 /// How a step ended. Only `Code(0)` is a pass.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -124,13 +125,23 @@ fn packaged_crate(root: &Path, log: &mut File) -> Exit {
         return extracted;
     }
 
+    // `cargo package` gives every file in the archive one fixed date, and
+    // cargo decides what to rebuild by dates. Unpacked as they are, the files
+    // of today's archive look as old as those of the first one ever tested
+    // here, and the build kept under `target` from that day is run again in
+    // their place. Dated now, they are newer than any build.
+    if let Err(e) = stamp(&unpacked, SystemTime::now()) {
+        return Exit::NotRun(format!("cannot date the unpacked files: {e}"));
+    }
+
     let manifest = unpacked.join(name).join("Cargo.toml");
     let Some(manifest) = manifest.to_str() else {
         return Exit::NotRun(format!("{} is not valid UTF-8", manifest.display()));
     };
     // Built under the repository's target directory, so that a second run
-    // does not compile SQLite again. Run from the repository, so that the
-    // pinned toolchain applies.
+    // does not compile SQLite again: the dependencies are kept, and the
+    // crate itself is built every time, because of the dates above. Run
+    // from the repository, so that the pinned toolchain applies.
     let target = root.join("target").join("verify").join("packaged-crate");
     let Some(target) = target.to_str() else {
         return Exit::NotRun(format!("{} is not valid UTF-8", target.display()));
@@ -142,6 +153,22 @@ fn packaged_crate(root: &Path, log: &mut File) -> Exit {
         None,
         log,
     )
+}
+
+/// Sets the modification time of every file under `dir` to `when`. Returns
+/// how many files that was.
+fn stamp(dir: &Path, when: SystemTime) -> std::io::Result<usize> {
+    let mut files = 0usize;
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.is_dir() {
+            files = files.saturating_add(stamp(&path, when)?);
+        } else {
+            File::options().write(true).open(&path)?.set_modified(when)?;
+            files = files.saturating_add(1);
+        }
+    }
+    Ok(files)
 }
 
 /// The `forklite-<version>.crate` files in `dir`. None when `dir` is missing.
@@ -171,6 +198,37 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn stamping_dates_every_file_however_deep() {
+        use std::time::Duration;
+
+        let dir = scratch("stamp");
+        let deep = dir.join("crate").join("src").join("ffi");
+        fs::create_dir_all(&deep).unwrap();
+        let files = [dir.join("crate").join("Cargo.toml"), deep.join("vfs.rs")];
+        // The date `cargo package` writes is decades old.
+        let archived = SystemTime::UNIX_EPOCH + Duration::from_secs(1_153_704_088);
+        for file in &files {
+            fs::write(file, "x").unwrap();
+            File::options().write(true).open(file).unwrap().set_modified(archived).unwrap();
+            assert_eq!(fs::metadata(file).unwrap().modified().unwrap(), archived);
+        }
+
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        assert_eq!(stamp(&dir, now).unwrap(), 2);
+        for file in &files {
+            assert_eq!(fs::metadata(file).unwrap().modified().unwrap(), now, "{}", file.display());
+            assert_eq!(fs::read_to_string(file).unwrap(), "x");
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn stamping_a_directory_that_is_not_there_is_an_error() {
+        let dir = scratch("stamp-missing").join("nothing");
+        assert!(stamp(&dir, SystemTime::now()).is_err());
     }
 
     #[test]
