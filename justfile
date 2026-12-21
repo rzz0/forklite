@@ -16,9 +16,23 @@ verify:
 verify-full:
     cargo xtask verify --full
 
-# What the CI job runs.
-ci: verify-full
-
-# verify-full, then print the evidence file it wrote.
+# verify-full, then print the evidence file it wrote. What CI runs on each
+# system.
 evidence:
     cargo xtask evidence
+
+# The library builds with the oldest supported Rust.
+msrv:
+    cargo xtask msrv
+
+# Miri over the page table. Minutes, on a nightly that rustup installs.
+miri:
+    cargo xtask miri
+
+# The tests under AddressSanitizer. Linux x86-64 only: CI, or WSL.
+asan:
+    cargo xtask asan
+
+# The threaded tests under ThreadSanitizer. Linux x86-64 only: CI, or WSL.
+tsan:
+    cargo xtask tsan

@@ -1,23 +1,78 @@
-//! What `verify` runs, as data.
+//! What each command runs, as data.
 //!
-//! One list serves both sizes, so that the quick run cannot drift into
-//! checking something the full run does not.
+//! One list serves every command, so that the quick run cannot drift into
+//! checking something the full run does not, and so that the toolchains the
+//! slower checks need are named in one place.
 
-/// The two sizes of `verify`.
+/// The nightly that Miri and the sanitizers run on, named here and nowhere
+/// else. Stable comes from `rust-toolchain.toml`; `cargo +name` takes
+/// precedence over that file.
+macro_rules! nightly {
+    () => {
+        "nightly-2026-12-20"
+    };
+}
+
+/// The minimum supported Rust version. A test holds it equal to
+/// `rust-version` in the workspace manifest.
+macro_rules! msrv {
+    () => {
+        "1.95"
+    };
+}
+
+#[cfg(test)]
+pub const MSRV: &str = msrv!();
+const SANITIZER_TARGET: &str = "x86_64-unknown-linux-gnu";
+
+/// What a command of this program runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     /// Format, lints and the quick tests. The budget is 30 seconds on a warm
     /// build.
     Fast,
-    /// Everything one machine can check.
+    /// Everything one machine can check on the pinned toolchain.
     Full,
+    /// The library builds with the oldest toolchain the manifest declares.
+    Msrv,
+    /// Miri over the page table, which is pure safe Rust. The property test
+    /// is skipped because it is too slow there.
+    Miri,
+    /// AddressSanitizer over the Rust side of the VFS shim and the tests
+    /// that drive SQLite through it.
+    Asan,
+    /// ThreadSanitizer over the tests that use several threads. SQLite is C
+    /// and is not instrumented, so this checks the Rust side.
+    Tsan,
 }
 
 impl Mode {
+    #[cfg(test)]
+    pub const ALL: [Mode; 6] =
+        [Mode::Fast, Mode::Full, Mode::Msrv, Mode::Miri, Mode::Asan, Mode::Tsan];
+
     pub fn name(self) -> &'static str {
         match self {
             Mode::Fast => "fast",
             Mode::Full => "full",
+            Mode::Msrv => "msrv",
+            Mode::Miri => "miri",
+            Mode::Asan => "asan",
+            Mode::Tsan => "tsan",
+        }
+    }
+
+    /// Why this mode cannot run on the given system, if it cannot. A check
+    /// that cannot run must say so and fail; it never passes by not running.
+    pub fn unsupported(self, os: &str, arch: &str) -> Option<String> {
+        match self {
+            Mode::Asan | Mode::Tsan if os != "linux" || arch != "x86_64" => Some(format!(
+                "`{}` builds the standard library with a sanitizer for {SANITIZER_TARGET} and runs \
+                 only on Linux x86-64. This machine is {os} {arch}. Run it in CI, or in WSL with a \
+                 Linux distribution installed.",
+                self.name()
+            )),
+            _ => None,
         }
     }
 }
@@ -26,8 +81,7 @@ pub struct Step {
     /// Short and safe as a file name: it names the step's log.
     pub name: &'static str,
     pub action: Action,
-    pub fast: bool,
-    pub full: bool,
+    pub modes: &'static [Mode],
 }
 
 pub enum Action {
@@ -60,13 +114,14 @@ const fn command(argv: &'static [&'static str]) -> Action {
     Action::Command { argv, env: &[] }
 }
 
+const BOTH: &[Mode] = &[Mode::Fast, Mode::Full];
+
 pub fn all() -> Vec<Step> {
     vec![
         Step {
             name: "fmt",
             action: command(&["cargo", "fmt", "--all", "--", "--check"]),
-            fast: true,
-            full: true,
+            modes: BOTH,
         },
         Step {
             name: "clippy",
@@ -80,8 +135,7 @@ pub fn all() -> Vec<Step> {
                 "-D",
                 "warnings",
             ]),
-            fast: true,
-            full: true,
+            modes: BOTH,
         },
         Step {
             // The library as an application gets it: no feature turned on.
@@ -89,8 +143,7 @@ pub fn all() -> Vec<Step> {
             action: command(&[
                 "cargo", "clippy", "-p", "forklite", "--lib", "--locked", "--", "-D", "warnings",
             ]),
-            fast: true,
-            full: true,
+            modes: BOTH,
         },
         Step {
             // Unit tests and the integration files that finish in seconds.
@@ -115,14 +168,12 @@ pub fn all() -> Vec<Step> {
                 "--test",
                 "leak",
             ]),
-            fast: true,
-            full: false,
+            modes: &[Mode::Fast],
         },
         Step {
             name: "test",
             action: command(&["cargo", "test", "--workspace", "--locked"]),
-            fast: false,
-            full: true,
+            modes: &[Mode::Full],
         },
         Step {
             name: "differential-long",
@@ -139,8 +190,7 @@ pub fn all() -> Vec<Step> {
                 "--",
                 "--ignored",
             ]),
-            fast: false,
-            full: true,
+            modes: &[Mode::Full],
         },
         Step {
             name: "doc",
@@ -148,21 +198,125 @@ pub fn all() -> Vec<Step> {
                 argv: &["cargo", "doc", "-p", "forklite", "--no-deps", "--locked"],
                 env: &[("RUSTDOCFLAGS", "-D warnings")],
             },
-            fast: false,
-            full: true,
+            modes: &[Mode::Full],
         },
-        Step { name: "packaged-crate", action: Action::PackagedCrate, fast: false, full: true },
+        Step { name: "packaged-crate", action: Action::PackagedCrate, modes: &[Mode::Full] },
+        Step {
+            name: "msrv-toolchain",
+            action: command(&["rustup", "toolchain", "install", msrv!(), "--profile", "minimal"]),
+            modes: &[Mode::Msrv],
+        },
+        Step {
+            name: "msrv-check",
+            action: command(&[
+                "cargo",
+                concat!("+", msrv!()),
+                "check",
+                "-p",
+                "forklite",
+                "--lib",
+                "--locked",
+            ]),
+            modes: &[Mode::Msrv],
+        },
+        Step {
+            name: "miri-toolchain",
+            action: command(&[
+                "rustup",
+                "toolchain",
+                "install",
+                nightly!(),
+                "--profile",
+                "minimal",
+                "--component",
+                "miri",
+            ]),
+            modes: &[Mode::Miri],
+        },
+        Step {
+            name: "miri-page-table",
+            action: command(&[
+                "cargo",
+                concat!("+", nightly!()),
+                "miri",
+                "test",
+                "-p",
+                "forklite",
+                "--lib",
+                "--locked",
+                "page_table",
+                "--",
+                "--skip",
+                "matches_a_plain_vector_model",
+            ]),
+            modes: &[Mode::Miri],
+        },
+        Step {
+            name: "sanitizer-toolchain",
+            action: command(&[
+                "rustup",
+                "toolchain",
+                "install",
+                nightly!(),
+                "--profile",
+                "minimal",
+                "--component",
+                "rust-src",
+            ]),
+            modes: &[Mode::Asan, Mode::Tsan],
+        },
+        Step {
+            name: "asan-tests",
+            action: Action::Command {
+                argv: &[
+                    "cargo",
+                    concat!("+", nightly!()),
+                    "test",
+                    "-p",
+                    "forklite",
+                    "--locked",
+                    "-Zbuild-std",
+                    "--target",
+                    SANITIZER_TARGET,
+                ],
+                env: &[
+                    ("RUSTFLAGS", "-Zsanitizer=address"),
+                    ("RUSTDOCFLAGS", "-Zsanitizer=address"),
+                ],
+            },
+            modes: &[Mode::Asan],
+        },
+        Step {
+            name: "tsan-tests",
+            action: Action::Command {
+                argv: &[
+                    "cargo",
+                    concat!("+", nightly!()),
+                    "test",
+                    "-p",
+                    "forklite",
+                    "--locked",
+                    "-Zbuild-std",
+                    "--target",
+                    SANITIZER_TARGET,
+                    "--test",
+                    "stress",
+                    "--test",
+                    "promotion",
+                    "--test",
+                    "pool",
+                    "--test",
+                    "smoke",
+                ],
+                env: &[("RUSTFLAGS", "-Zsanitizer=thread")],
+            },
+            modes: &[Mode::Tsan],
+        },
     ]
 }
 
 pub fn for_mode(mode: Mode) -> Vec<Step> {
-    all()
-        .into_iter()
-        .filter(|step| match mode {
-            Mode::Fast => step.fast,
-            Mode::Full => step.full,
-        })
-        .collect()
+    all().into_iter().filter(|step| step.modes.contains(&mode)).collect()
 }
 
 #[cfg(test)]
@@ -184,9 +338,12 @@ mod tests {
     }
 
     #[test]
-    fn every_step_belongs_to_a_mode() {
+    fn every_step_runs_somewhere_and_every_mode_runs_something() {
         for step in all() {
-            assert!(step.fast || step.full, "{} never runs", step.name);
+            assert!(!step.modes.is_empty(), "{} never runs", step.name);
+        }
+        for mode in Mode::ALL {
+            assert!(!for_mode(mode).is_empty(), "{} runs nothing", mode.name());
         }
     }
 
@@ -209,5 +366,44 @@ mod tests {
             doc.command_line(),
             "RUSTDOCFLAGS=\"-D warnings\" cargo doc -p forklite --no-deps --locked"
         );
+    }
+
+    #[test]
+    fn msrv_is_the_rust_version_of_the_manifest() {
+        let manifest = concat!(env!("CARGO_MANIFEST_DIR"), "/../Cargo.toml");
+        let text = std::fs::read_to_string(manifest).unwrap();
+        let declared: Vec<&str> =
+            text.lines().filter(|line| line.trim_start().starts_with("rust-version")).collect();
+        assert_eq!(declared, [format!("rust-version = \"{MSRV}\"")], "in {manifest}");
+    }
+
+    #[test]
+    fn a_step_on_another_toolchain_installs_it_first() {
+        for mode in [Mode::Msrv, Mode::Miri, Mode::Asan, Mode::Tsan] {
+            let steps = for_mode(mode);
+            let Action::Command { argv: first, .. } = &steps[0].action else {
+                panic!("{} does not start with a command", mode.name());
+            };
+            assert_eq!(first[..3], ["rustup", "toolchain", "install"], "{}", mode.name());
+            let toolchain = first[3];
+            for step in &steps[1..] {
+                let Action::Command { argv, .. } = &step.action else { continue };
+                assert_eq!(argv[1], format!("+{toolchain}"), "{} in {}", step.name, mode.name());
+            }
+        }
+    }
+
+    #[test]
+    fn the_sanitizers_refuse_to_run_where_they_cannot() {
+        for mode in [Mode::Asan, Mode::Tsan] {
+            assert!(mode.unsupported("linux", "x86_64").is_none());
+            for (os, arch) in [("windows", "x86_64"), ("macos", "aarch64"), ("linux", "aarch64")] {
+                let why = mode.unsupported(os, arch).unwrap();
+                assert!(why.contains(mode.name()) && why.contains(os), "{why}");
+            }
+        }
+        for mode in [Mode::Fast, Mode::Full, Mode::Msrv, Mode::Miri] {
+            assert!(mode.unsupported("windows", "x86_64").is_none(), "{}", mode.name());
+        }
     }
 }
