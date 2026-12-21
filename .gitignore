@@ -6,3 +6,13 @@
 /bench/results/linux/tables/
 /bench/results/linux/figures/
 /bench/out/
+/python/.venv/
+/python/target/
+__pycache__/
+*.pyd
+*.so
+/python/.hypothesis/
+/python/.pytest_cache/
+*.pdb
+.hypothesis/
+.pytest_cache/

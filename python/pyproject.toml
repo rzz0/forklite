@@ -1,0 +1,29 @@
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[project]
+name = "forklite"
+description = "Forkable in-memory SQLite databases with copy-on-write snapshots"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT OR Apache-2.0"
+keywords = ["sqlite", "database", "snapshot", "copy-on-write", "branching"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Programming Language :: Rust",
+    "Programming Language :: Python :: 3",
+    "Topic :: Database",
+    "Typing :: Typed",
+]
+dynamic = ["version"]
+
+[project.optional-dependencies]
+test = ["pytest>=8", "hypothesis>=6"]
+
+[tool.maturin]
+python-source = "python"
+module-name = "forklite._forklite"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

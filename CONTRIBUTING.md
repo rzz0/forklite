@@ -35,6 +35,13 @@ The first one takes its seeds from `FORKLITE_FIRST_SEED` (64 seeds from that
 number; 1000 if unset). A failure prints its seed. A nightly job runs it with
 new seeds (`.github/workflows/scheduled.yml`).
 
+## The Python package
+
+`python/` is a crate of its own, outside the Rust workspace, because it needs
+a Python at build time. Its README says how to build and test it. Format and
+lint it with `cargo fmt --manifest-path python/Cargo.toml` and
+`cargo clippy --manifest-path python/Cargo.toml -- -D warnings`.
+
 ## Changes to connection reuse
 
 `forklite/src/db.rs` and `forklite/src/vfs.rs` decide when a pooled

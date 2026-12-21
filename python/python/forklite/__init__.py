@@ -1,0 +1,50 @@
+"""Forkable in-memory SQLite databases with copy-on-write snapshots.
+
+A :class:`Database` points at a head :class:`Snapshot`. A snapshot never
+changes: running a statement on one returns a new snapshot, and the two share
+every page the statement did not write.
+
+    import forklite
+
+    db = forklite.load("app.db")
+    base = db.head
+    rows = base.query("SELECT name FROM users WHERE id = ?", (1,))
+    child = base.execute("UPDATE users SET name = ? WHERE id = ?", ("Ada", 1))
+    with base.begin() as tx:
+        tx.execute("DELETE FROM users WHERE id = ?", (2,))
+        left = tx.query("SELECT count(*) FROM users")
+    other = tx.snapshot
+    db.promote(child)
+"""
+
+from ._forklite import (
+    ClosedError,
+    Database,
+    Error,
+    Fork,
+    InvalidImageError,
+    Snapshot,
+    SqliteError,
+    Transaction,
+    TransactionOpenError,
+    __version__,
+    load,
+    loads,
+    sqlite_version,
+)
+
+__all__ = [
+    "ClosedError",
+    "Database",
+    "Error",
+    "Fork",
+    "InvalidImageError",
+    "Snapshot",
+    "SqliteError",
+    "Transaction",
+    "TransactionOpenError",
+    "__version__",
+    "load",
+    "loads",
+    "sqlite_version",
+]

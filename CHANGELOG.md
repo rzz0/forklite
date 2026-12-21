@@ -16,11 +16,22 @@ moving to a new major version of `rusqlite` counts as a breaking change.
   version this release was tested with (every patch release of 3.55). The
   bundled SQLite is always one of them; a system SQLite or a later
   `libsqlite3-sys` may not be.
+- `Stats` has three new fields, `pool_opened`, `pool_reused` and
+  `pool_discarded`: how often a pooled call opened a connection, was served
+  by an idle one, or left one unfit for reuse.
+- Python bindings in `python/`, not released: `Database`, `Snapshot`,
+  `Transaction` and `Fork`, built with PyO3 as one wheel per platform for
+  Python 3.11 and later, with SQLite compiled in. Their tests compare every
+  snapshot and every value with the standard `sqlite3` module.
+- `Snapshot::begin` and `OpenTransaction`, hidden from the documentation and
+  not part of the stable API: a transaction on a pooled connection that is
+  handed out instead of taking a closure. The Python bindings need it.
 - Tests: every cell of the variant matrix is compared with its record on each
   run, and the long differential run takes its seeds from
   `FORKLITE_FIRST_SEED`.
-- CI: a nightly long differential run with new seeds, and weekly runs
-  against the newest `libsqlite3-sys` and SQLite trunk.
+- CI: a nightly long differential run with new seeds, weekly runs against
+  the newest `libsqlite3-sys` and SQLite trunk, and a workflow that builds
+  the Python wheels and tests each one installed.
 
 ## 0.1.1
 
