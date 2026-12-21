@@ -1,0 +1,52 @@
+# forklite
+
+A Rust library: an in-memory SQLite database that forks in constant time. A
+copy-on-write page tree (`forklite/src/page_table.rs`) sits under a custom
+SQLite VFS (`vfs.rs`), and `db.rs` reuses pooled connections across snapshots.
+That reuse is the delicate part: a wrong change still passes
+`PRAGMA integrity_check` and reads as correct code. Read
+[docs/architecture.md](docs/architecture.md) and
+[docs/correctness.md](docs/correctness.md) before touching `db.rs` or
+`vfs.rs`.
+
+## Checking a change
+
+- `cargo xtask verify` (`just verify`): format, lints, quick tests. Seconds.
+  Run it before every commit.
+- `cargo xtask verify --full` (`just verify-full`): every test, the long
+  random run, the docs, the packed crate. About two minutes. Run it before a
+  pull request and put `target/verify/evidence.md` in the description.
+- Say that something passes only with the output that shows it. CI decides
+  what merges, not a statement that it passed.
+- The steps are data in `xtask/src/steps.rs`. A new check goes there, and it
+  then runs locally and in CI alike.
+
+## How a change lands
+
+- One step, one branch from `main`, one commit, one pull request.
+- `main` changes only through a pull request, merged by rebase.
+- The owner is the only author. No co-author line in a commit and no
+  "generated with" line in a pull request.
+- Releases, tags, publishing a package, repository settings and cloud
+  resources are the owner's acts. Ask; do not do them.
+- `.claude/settings.json` runs `cargo xtask guard-bash` before every shell
+  command (`xtask/src/guard.rs`). A refusal is a decision to report to the
+  owner, not an obstacle to get around.
+
+## When something goes wrong twice
+
+Turn it into a check: a lint level, a `clippy.toml` entry, a test, or a step
+in `xtask`. Do not add a sentence here in its place. This file holds only what
+no machine enforces yet, and a line leaves when its check exists.
+
+## Not enforced by a machine yet
+
+- `unsafe` belongs in `vfs.rs` and in the FFI calls of `db.rs`, each block
+  with a `SAFETY` comment that is true of the block as it is now.
+- No `unwrap`, `expect` or `panic!` in library code. Return `Error`.
+- The library opens connections only through `open_connection` in `db.rs`.
+- A failing oracle is fixed in the code. Do not relax
+  `tests/differential.rs`, `tests/schema_reuse.rs` or a recorded outcome to
+  make a run green; if a record has to change, the pull request says why.
+- No new dependency without asking the owner first.
+- Everything written to the repository is in English.

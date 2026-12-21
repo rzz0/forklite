@@ -58,7 +58,7 @@ impl Context {
 }
 
 /// The trimmed standard output of a command, or `None` if it did not succeed.
-fn capture(root: &Path, argv: &[&str]) -> Option<String> {
+pub fn capture(root: &Path, argv: &[&str]) -> Option<String> {
     let (program, args) = argv.split_first()?;
     let output = Command::new(program).args(args).current_dir(root).output().ok()?;
     if !output.status.success() {
