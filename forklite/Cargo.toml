@@ -51,6 +51,13 @@ required-features = ["experimental"]
 name = "faults"
 required-features = ["experimental"]
 
+# Counts connections opened and pages read, which `probe` does only with
+# its feature. The verification runs it with the feature in a step of its
+# own; a plain `cargo test` leaves it out.
+[[test]]
+name = "cost"
+required-features = ["experimental", "probe"]
+
 # These two examples carry their own tests, which `cargo test` runs.
 [[example]]
 name = "candidates"

@@ -92,6 +92,7 @@ Longer runs:
 cargo test -p forklite --test differential -- --ignored
 cargo test -p forklite --release --test schema_reuse variant_matrix -- --ignored --nocapture
 PROPTEST_CASES=4000 cargo test -p forklite --test model
+cargo test -p forklite --features probe --test cost
 ```
 
 `tests/model.rs` runs random lists of the public operations against a naive
@@ -99,6 +100,14 @@ model, 256 lists by default. When it fails it prints the shortest list it
 could find that still fails and writes the seed to
 `forklite/proptest-regressions/model.txt`. Commit that file with the fix: every
 later run replays it first.
+
+`tests/cost.rs` checks what operations cost on counters, not on a clock:
+pages and tree nodes alive, connections opened, pages read through the VFS.
+The last two are counted only with the cargo feature `probe`, so a plain
+`cargo test` leaves the file out and the full verification runs it in a step
+of its own. A change that makes an operation cost more than its bound fails
+there with the number it reached; raise a bound only with the reason in the
+pull request.
 
 ## Changes to connection reuse
 
@@ -109,7 +118,8 @@ and a new way to
 make a reused connection differ from an independent copy should come with a
 scenario in `tests/schema_reuse.rs`. A new mechanism comes with a variant of
 `Fault` that takes it away and a line in `tests/faults.rs`, which then shows
-that the model oracle fails without it. The other mechanisms the matrix
+that the model oracle fails without it, or that `tests/cost.rs` does when the
+mechanism is about cost and not about answers. The other mechanisms the matrix
 compares, some of them incorrect on purpose, are behind the cargo feature
 `experimental`; none of them may become reachable without it. Read
 [docs/architecture.md](docs/architecture.md) and

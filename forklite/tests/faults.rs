@@ -12,12 +12,15 @@
 //! exist only with the cargo feature `experimental`, which this crate's tests
 //! turn on and the published crate cannot.
 //!
-//! Two things the plan for this file named are not here, because neither
-//! can be seen through the public API with lineage ids, the default:
+//! Three things the plan for this file named are not caught here. Two cannot
+//! be seen through the public API with lineage ids, the default; the third
+//! belongs to another file:
 //!
 //! - Keeping the work of an `apply` whose closure failed. `apply` returns
 //!   the snapshot together with the closure's value, so without the value
 //!   there is no snapshot to return, kept or not.
+//! - Opening a connection on every call is a variant of `Fault`, but it
+//!   changes no answer: `tests/cost.rs` is what has to fail with it.
 //! - Skipping the cookie check when a connection returns to the pool. A
 //!   connection that changed its schema inside a `read` would be filed under
 //!   a schema id whose snapshots all carry the older cookie, and SQLite
@@ -41,28 +44,41 @@ use std::cell::Cell;
 /// measured against.
 const SOUND_CASES: u32 = 512;
 
-/// How many cases a fault may survive, and the fault after it in the list.
+/// Who has to catch a fault.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Catcher {
+    /// Nothing: this is the library as it is.
+    Nobody,
+    /// The model oracle, within this many cases.
+    Model(u32),
+    /// `tests/cost.rs`: the answers stay right and only the cost changes, so
+    /// the model has nothing to see.
+    Cost,
+}
+
+/// Where a fault stands in `Fault::ALL`, and who has to catch it.
 ///
 /// The match is exhaustive, so a new variant of `Fault` does not compile
-/// until it has a line here, and the line is where it gets its number.
-/// Today every fault is caught within the first ten cases
+/// until it has a line here, and the line is where it gets its catcher.
+/// Today every fault the model catches is caught within the first ten cases
 /// (`how_long_each_fault_survives` prints where); the numbers leave room for
 /// the operations to change before this test fails.
-fn budget(fault: Fault) -> (u32, Option<Fault>) {
+fn line(fault: Fault) -> (usize, Catcher) {
     match fault {
-        Fault::None => (SOUND_CASES, Some(Fault::DirtyConnection)),
-        Fault::DirtyConnection => (64, Some(Fault::StaleRowid)),
-        Fault::StaleRowid => (64, Some(Fault::BoundWhileIdle)),
-        Fault::BoundWhileIdle => (64, Some(Fault::IgnoreExpected)),
-        Fault::IgnoreExpected => (64, Some(Fault::ApplyKeepsSchemaId)),
-        Fault::ApplyKeepsSchemaId => (64, Some(Fault::ForkKeepsSchemaId)),
-        Fault::ForkKeepsSchemaId => (64, Some(Fault::FreezeInTransaction)),
-        Fault::FreezeInTransaction => (64, None),
+        Fault::None => (0, Catcher::Nobody),
+        Fault::DirtyConnection => (1, Catcher::Model(64)),
+        Fault::StaleRowid => (2, Catcher::Model(64)),
+        Fault::BoundWhileIdle => (3, Catcher::Model(64)),
+        Fault::IgnoreExpected => (4, Catcher::Model(64)),
+        Fault::ApplyKeepsSchemaId => (5, Catcher::Model(64)),
+        Fault::ForkKeepsSchemaId => (6, Catcher::Model(64)),
+        Fault::FreezeInTransaction => (7, Catcher::Model(64)),
+        Fault::OpenEveryTime => (8, Catcher::Cost),
     }
 }
 
-/// The library with something taken away: a name, the settings that take it
-/// away, and the cases it may survive.
+/// The library with something taken away that the model has to notice: a
+/// name, the settings that take it away, and the cases it may survive.
 fn broken() -> Vec<(String, Options, u32)> {
     let sound =
         Experiment { cache_reset: CacheReset::Counter, schema_identity: SchemaIdentity::Lineage };
@@ -79,12 +95,11 @@ fn broken() -> Vec<(String, Options, u32)> {
             64,
         ),
     ];
-    let mut next = budget(Fault::None).1;
-    while let Some(fault) = next {
-        let (cases, after) = budget(fault);
-        let opts = Options { fault, experiment: sound, ..Options::default() };
-        out.push((format!("Fault::{fault:?}"), opts, cases));
-        next = after;
+    for fault in Fault::ALL {
+        if let Catcher::Model(cases) = line(fault).1 {
+            let opts = Options { fault, experiment: sound, ..Options::default() };
+            out.push((format!("Fault::{fault:?}"), opts, cases));
+        }
     }
     out
 }
@@ -113,6 +128,13 @@ fn first_failure(base: &Options, cases: u32) -> Option<(u32, String)> {
 
 #[test]
 fn every_fault_fails_the_model_oracle() {
+    // `Fault::ALL` is every variant: each has its own place in it, and the
+    // match in `line` cannot leave one out.
+    for (at, fault) in Fault::ALL.into_iter().enumerate() {
+        assert_eq!(line(fault).0, at, "{fault:?} is not where `Fault::ALL` has it");
+    }
+    assert_eq!(line(Fault::None).1, Catcher::Nobody);
+
     // With nothing taken away the same cases pass. Without this, a model
     // that fails on everything would catch every fault.
     let sound = Options::default();

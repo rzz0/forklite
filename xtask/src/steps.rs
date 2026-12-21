@@ -159,6 +159,25 @@ pub fn all() -> Vec<Step> {
             modes: BOTH,
         },
         Step {
+            // The phase counters are compiled only with their feature, and
+            // nothing else builds the library with it.
+            name: "clippy-lib-probe",
+            action: command(&[
+                "cargo",
+                "clippy",
+                "-p",
+                "forklite",
+                "--lib",
+                "--features",
+                "probe",
+                "--locked",
+                "--",
+                "-D",
+                "warnings",
+            ]),
+            modes: BOTH,
+        },
+        Step {
             // Unit tests and the integration files that finish in seconds.
             // The full run replaces this step with every test. The model
             // oracle runs 16 of its random cases here and 256 there; no
@@ -195,6 +214,23 @@ pub fn all() -> Vec<Step> {
         Step {
             name: "test",
             action: command(&["cargo", "test", "--workspace", "--locked"]),
+            modes: &[Mode::Full],
+        },
+        Step {
+            // What operations cost, on counters. `cargo test --workspace`
+            // leaves this file out: it needs the feature that counts.
+            name: "cost",
+            action: command(&[
+                "cargo",
+                "test",
+                "-p",
+                "forklite",
+                "--locked",
+                "--features",
+                "probe",
+                "--test",
+                "cost",
+            ]),
             modes: &[Mode::Full],
         },
         Step {

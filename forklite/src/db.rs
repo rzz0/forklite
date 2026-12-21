@@ -189,6 +189,26 @@ pub enum Fault {
     ForkKeepsSchemaId,
     /// `Fork::snapshot` freezes a fork that has a write transaction open.
     FreezeInTransaction,
+    /// `apply` and `read` open a connection every time and never take one
+    /// from the pool. The answers stay right; only the cost changes.
+    OpenEveryTime,
+}
+
+#[cfg(feature = "experimental")]
+impl Fault {
+    /// Every variant, in the order of the declaration. `tests/faults.rs`
+    /// fails when one is missing.
+    pub const ALL: [Fault; 9] = [
+        Fault::None,
+        Fault::DirtyConnection,
+        Fault::StaleRowid,
+        Fault::BoundWhileIdle,
+        Fault::IgnoreExpected,
+        Fault::ApplyKeepsSchemaId,
+        Fault::ForkKeepsSchemaId,
+        Fault::FreezeInTransaction,
+        Fault::OpenEveryTime,
+    ];
 }
 
 /// Experiment switches. Not part of the API. Some of them make the library
@@ -584,7 +604,11 @@ impl Shared {
                 SchemaIdentity::LineageReload => exact.or(idle.len().checked_sub(1)),
                 _ => exact,
             };
-            at.map(|at| idle.swap_remove(at))
+            if self.opts.has(Fault::OpenEveryTime) {
+                None
+            } else {
+                at.map(|at| idle.swap_remove(at))
+            }
         };
         if let Some(mut lease) = pooled {
             {
