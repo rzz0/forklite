@@ -49,8 +49,9 @@ jobs:
       - run: cargo xtask msrv
 
   miri:
-    # `just miri`: the page table is pure safe Rust; Miri checks it for
-    # undefined behaviour.
+    # `just miri`: the library's unit tests under Miri. The page table is
+    # safe Rust; the callbacks of the VFS are the `unsafe` code, called
+    # directly because Miri cannot run SQLite.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0

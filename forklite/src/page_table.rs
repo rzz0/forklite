@@ -737,18 +737,39 @@ mod tests {
         Reset { table: usize },
     }
 
-    // Offsets reach past one leaf (2 MiB) so node splits and growth happen.
-    const MAX_OFFSET: u64 = 3 << 20;
+    // Offsets reach past two levels of the tree (32 pages to a leaf, 1,024
+    // to the level above) so that it grows and its nodes are path-copied.
+    // Under Miri a megabyte is slow to compare, and 64 pages still cross a
+    // leaf and grow the tree.
+    const MAX_OFFSET: u64 = if cfg!(miri) { 64 * P } else { 3 << 20 };
     const TABLES: usize = 4;
+    /// One more than the longest list of operations in a case.
+    const MAX_OPS: usize = if cfg!(miri) { 12 } else { 40 };
+
+    #[cfg(not(miri))]
+    fn data_strategy() -> impl Strategy<Value = Vec<u8>> {
+        prop_oneof![
+            proptest::collection::vec(any::<u8>(), 1..64),
+            proptest::collection::vec(any::<u8>(), PAGE_SIZE..=PAGE_SIZE),
+            proptest::collection::vec(any::<u8>(), 1..3 * PAGE_SIZE),
+        ]
+    }
+
+    /// Under Miri: the same lengths, filled from one drawn byte. Drawing
+    /// twelve thousand bytes one at a time takes Miri minutes, and what the
+    /// bytes are does not change which code runs.
+    #[cfg(miri)]
+    fn data_strategy() -> impl Strategy<Value = Vec<u8>> {
+        let len = prop_oneof![1..64usize, PAGE_SIZE..=PAGE_SIZE, 1..3 * PAGE_SIZE];
+        (any::<u8>(), len).prop_map(|(first, len)| {
+            (0..len).map(|i| first.wrapping_add((i % 251) as u8)).collect()
+        })
+    }
 
     fn op_strategy() -> impl Strategy<Value = Op> {
         let aligned = (0..MAX_OFFSET / P).prop_map(|p| p * P);
         let offset = prop_oneof![aligned, 0..MAX_OFFSET];
-        let data = prop_oneof![
-            proptest::collection::vec(any::<u8>(), 1..64),
-            proptest::collection::vec(any::<u8>(), PAGE_SIZE..=PAGE_SIZE),
-            proptest::collection::vec(any::<u8>(), 1..3 * PAGE_SIZE),
-        ];
+        let data = data_strategy();
         prop_oneof![
             6 => (0..TABLES, offset, data)
                 .prop_map(|(table, offset, data)| Op::Write { table, offset, data }),
@@ -766,11 +787,23 @@ mod tests {
         model[offset as usize..end].copy_from_slice(data);
     }
 
+    /// Under Miri: a few cases, and no file of earlier failures, which Miri
+    /// does not let a test open.
+    fn config() -> ProptestConfig {
+        if cfg!(miri) {
+            ProptestConfig { cases: 6, failure_persistence: None, ..ProptestConfig::default() }
+        } else {
+            ProptestConfig { cases: 64, ..ProptestConfig::default() }
+        }
+    }
+
     proptest! {
-        #![proptest_config(ProptestConfig { cases: 64, ..ProptestConfig::default() })]
+        #![proptest_config(config())]
 
         #[test]
-        fn matches_a_plain_vector_model(ops in proptest::collection::vec(op_strategy(), 1..40)) {
+        fn matches_a_plain_vector_model(
+            ops in proptest::collection::vec(op_strategy(), 1..MAX_OPS),
+        ) {
             let mut tables: Vec<PageTable> = (0..TABLES).map(|_| PageTable::new()).collect();
             let mut models: Vec<Vec<u8>> = vec![Vec::new(); TABLES];
             for op in ops {

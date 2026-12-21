@@ -294,7 +294,12 @@ pub fn all() -> Vec<Step> {
             modes: &[Mode::Miri],
         },
         Step {
-            name: "miri-page-table",
+            // Every unit test of the library: the page table, and the
+            // callbacks of the VFS called directly. A unit test that calls
+            // into SQLite cannot run here and says so with
+            // `#[cfg_attr(miri, ignore = "...")]`; one that does not say so
+            // fails this step, which is how a new one is noticed.
+            name: "miri-lib",
             action: command(&[
                 "cargo",
                 concat!("+", nightly!()),
@@ -304,10 +309,6 @@ pub fn all() -> Vec<Step> {
                 "forklite",
                 "--lib",
                 "--locked",
-                "page_table",
-                "--",
-                "--skip",
-                "matches_a_plain_vector_model",
             ]),
             modes: &[Mode::Miri],
         },

@@ -122,13 +122,17 @@ cannot detect it.
 | `tests/cost.rs` | what operations cost, on counters and at two database sizes with the same bounds: a head, a clone and a fork allocate nothing; a read leaves nothing behind; a one-row step costs at most two pages and two paths of the page tree, a ten-row step eleven; a read 300 steps from the base reads the pages a read one step from it does; a thousand steps and reads open no connection, and a schema change opens one; a thousand live snapshots cost what they changed and nothing once dropped. With connections opened on every call, or left bound while idle, it fails. Needs the cargo feature `probe` |
 | `tests/schema_reuse.rs` | trees of branches whose schemas diverge, compared node by node with independent copies: statement results, schema rows, table contents, `PRAGMA integrity_check`; pools of 0, 1 and 16 |
 | `tests/pool.rs`, `promotion.rs`, `stress.rs`, `leak.rs`, `smoke.rs` | pool rules, head promotion, 12-thread stress, live-object counters back to zero, API basics |
-| unit tests in `page_table.rs` | the tree against a plain vector model; also run under Miri |
+| unit tests in `page_table.rs` | the tree against a plain vector model; also run under Miri, the random cases fewer and shorter there |
+| unit tests in `ffi/vfs.rs` | every callback of the VFS called the way SQLite calls it, on a buffer the size of its file handle and with no SQLite: open by name and without one, names nobody published, reads past the end, negative amounts, truncation, lock levels, the forged version read, close twice, the callbacks that forward to the platform's VFS. Run under Miri, whose leak check holds `xClose` to releasing what `xOpen` took |
 | README examples | compiled and run as documentation tests |
 | `examples/candidates.rs`, `examples/fixtures.rs` | the tests inside the two examples: which migration passes and why, wrong migrations of eight kinds rejected, a default that changes what a table accepts, schemas that stay apart, tests that commit in parallel from one preloaded database |
 
 All of these pass on Linux, macOS and Windows in CI. CI also runs the suite
 under AddressSanitizer, the multi-threaded tests under ThreadSanitizer and
-the page-table tests under Miri. The sanitizers cover the Rust side only:
-SQLite is C and is not instrumented. The variant matrix of
+the library's unit tests under Miri: the page table and the callbacks of the
+VFS. Miri cannot run SQLite, so what it sees of the `unsafe` code is those
+callbacks called directly; the two wrappers in `ffi/conn.rs` and the
+registration of the VFS call into SQLite and are left to AddressSanitizer.
+The sanitizers cover the Rust side only: SQLite is C and is not instrumented. The variant matrix of
 [correctness.md](correctness.md) and the benchmarks are not part of CI; they
 were run on Windows and on Linux.
