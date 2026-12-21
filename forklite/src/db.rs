@@ -31,14 +31,37 @@ static NEXT_SCHEMA_ID: AtomicU64 = AtomicU64::new(1);
 /// A child keeps its parent's id when the schema cookie did not change, and
 /// gets a fresh id when it did. Ids are never reused, so two branches that
 /// each ran DDL get different ids even if their cookies are equal.
-type SchemaId = u64;
+///
+/// A snapshot always has one. A pooled connection has `Option<SchemaId>`:
+/// `None` is a connection whose parsed schema matches no snapshot, and it is
+/// equal to no snapshot's id because it is not an id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SchemaId(u64);
 
-fn fresh_schema_id() -> SchemaId {
-    NEXT_SCHEMA_ID.fetch_add(1, Ordering::Relaxed)
+impl SchemaId {
+    /// An id no snapshot has had.
+    fn fresh() -> SchemaId {
+        SchemaId(NEXT_SCHEMA_ID.fetch_add(1, Ordering::Relaxed))
+    }
+
+    /// The id of the schema a snapshot with this cookie has, in the modes
+    /// that give every schema a cookie of its own.
+    fn of_cookie(cookie: u32) -> SchemaId {
+        SchemaId(u64::from(cookie))
+    }
+
+    /// The id of the schema with this content hash.
+    fn of_hash(hash: u64) -> SchemaId {
+        SchemaId(hash)
+    }
+
+    /// The cookie this id was made from, as the header stores it. For an id
+    /// made any other way these are its low four bytes.
+    fn cookie_bytes(self) -> [u8; 4] {
+        let [.., a, b, c, d] = self.0.to_be_bytes();
+        [a, b, c, d]
+    }
 }
-
-/// Schema id of a connection whose parsed schema matches no snapshot.
-const UNKNOWN_SCHEMA: SchemaId = u64::MAX;
 
 /// Distance between the cookies handed out by `fresh_unique_cookie`. SQLite
 /// adds one to the cookie for every schema-changing statement, so a
@@ -136,8 +159,7 @@ fn schema_hash(conn: &Connection) -> rusqlite::Result<SchemaId> {
         }
         mix(&mut hash, &row.get::<_, i64>(3)?.to_be_bytes());
     }
-    // Never the reserved value.
-    Ok(hash.min(UNKNOWN_SCHEMA - 1))
+    Ok(SchemaId::of_hash(hash))
 }
 
 /// Experiment switches. Not part of the API. Some of them make the library
@@ -413,44 +435,47 @@ struct Lease {
     conn: Connection,
     file: Arc<ForkFile>,
     /// The schema this connection has parsed, or will parse on first use.
-    schema_id: SchemaId,
+    /// `None` when it matches no snapshot.
+    schema_id: Option<SchemaId>,
     /// Schema cookie of the snapshot the lease was bound to.
     cookie: u32,
 }
 
 impl Lease {
     /// The committed contents as a snapshot, with the right schema id.
-    fn freeze(&mut self, shared: &Arc<Shared>) -> Result<Snapshot, Error> {
+    /// `base` is the id of the snapshot this lease was checked out for.
+    fn freeze(&mut self, base: SchemaId, shared: &Arc<Shared>) -> Result<Snapshot, Error> {
         let _probe = probe::span(Phase::Freeze);
         if self.conn.transaction_state(None::<&str>)? == TransactionState::Write {
             return Err(Error::TransactionOpen);
         }
         let mut table = self.file.table.lock().clone();
         let cookie = schema_cookie(&table);
-        let mut schema_id = self.schema_id;
+        debug_assert_eq!(self.schema_id, Some(base));
+        let mut schema_id = base;
         if cookie != self.cookie {
             // The closure changed the schema, and this connection has
             // already reloaded it.
             self.cookie = cookie;
             match shared.opts.experiment().schema_identity {
                 SchemaIdentity::Lineage | SchemaIdentity::LineageReload => {
-                    self.schema_id = fresh_schema_id();
-                    schema_id = self.schema_id;
+                    schema_id = SchemaId::fresh();
+                    self.schema_id = Some(schema_id);
                 }
                 SchemaIdentity::CookieOnly | SchemaIdentity::AlwaysReload => {}
                 SchemaIdentity::ContentHash => {
-                    self.schema_id = schema_hash(&self.conn)?;
-                    schema_id = self.schema_id;
+                    schema_id = schema_hash(&self.conn)?;
+                    self.schema_id = Some(schema_id);
                 }
                 SchemaIdentity::UniqueCookie | SchemaIdentity::UniqueCookieChecked => {
                     let unique = fresh_unique_cookie();
                     table
                         .write_at(SCHEMA_COOKIE_OFFSET, &unique.to_be_bytes())
                         .map_err(|_| Error::TooLarge)?;
-                    schema_id = SchemaId::from(unique);
+                    schema_id = SchemaId::of_cookie(unique);
                     // This connection remembers the cookie SQLite wrote,
                     // which no snapshot carries.
-                    self.schema_id = UNKNOWN_SCHEMA;
+                    self.schema_id = None;
                 }
             }
         }
@@ -495,7 +520,7 @@ impl Shared {
         let pooled = {
             let _probe = probe::span(Phase::PoolTake);
             let mut idle = self.pool.idle.lock();
-            let exact = idle.iter().rposition(|lease| lease.schema_id == snapshot.schema_id);
+            let exact = idle.iter().rposition(|lease| lease.schema_id == Some(snapshot.schema_id));
             let at = match experiment.schema_identity {
                 // Any connection is safe: SQLite reloads on a cookie
                 // mismatch. An exact match only saves that reload.
@@ -522,7 +547,7 @@ impl Shared {
             let reload = match experiment.schema_identity {
                 SchemaIdentity::AlwaysReload => true,
                 SchemaIdentity::UniqueCookieChecked | SchemaIdentity::LineageReload => {
-                    lease.schema_id != snapshot.schema_id
+                    lease.schema_id != Some(snapshot.schema_id)
                 }
                 _ => false,
             };
@@ -530,7 +555,7 @@ impl Shared {
                 let _probe = probe::span(Phase::SchemaReload);
                 lease.conn.execute_batch("PRAGMA writable_schema=RESET")?;
             }
-            lease.schema_id = snapshot.schema_id;
+            lease.schema_id = Some(snapshot.schema_id);
             lease.cookie = schema_cookie(&snapshot.table);
             raw::clear_last_insert_rowid(&lease.conn);
             return Ok(lease);
@@ -539,7 +564,7 @@ impl Shared {
         Ok(Lease {
             conn,
             file,
-            schema_id: snapshot.schema_id,
+            schema_id: Some(snapshot.schema_id),
             cookie: schema_cookie(&snapshot.table),
         })
     }
@@ -643,12 +668,12 @@ impl Db {
                 table
                     .write_at(SCHEMA_COOKIE_OFFSET, &unique.to_be_bytes())
                     .map_err(|_| Error::TooLarge)?;
-                SchemaId::from(unique)
+                SchemaId::of_cookie(unique)
             }
             // An empty database has cookie zero, which no handed-out
             // cookie equals.
-            identity if identity.rewrites_cookie() => 0,
-            _ => fresh_schema_id(),
+            identity if identity.rewrites_cookie() => SchemaId::of_cookie(0),
+            _ => SchemaId::fresh(),
         };
         Ok(Db {
             inner: Arc::new(DbInner {
@@ -773,7 +798,7 @@ impl Snapshot {
         // connection only if that left it clean, so an ordinary SQL error
         // does not cost the next caller a schema parse.
         let outcome = match result {
-            Ok(out) => lease.freeze(&self.shared).map(|snapshot| (out, snapshot)),
+            Ok(out) => lease.freeze(self.schema_id, &self.shared).map(|snapshot| (out, snapshot)),
             Err(e) => Err(Error::Sqlite(e)),
         };
         self.shared.checkin(lease);
@@ -862,20 +887,18 @@ impl Fork {
         let identity = self.shared.opts.experiment().schema_identity;
         if cookie != known_cookie {
             schema_id = match identity {
-                SchemaIdentity::Lineage | SchemaIdentity::LineageReload => fresh_schema_id(),
+                SchemaIdentity::Lineage | SchemaIdentity::LineageReload => SchemaId::fresh(),
                 SchemaIdentity::CookieOnly | SchemaIdentity::AlwaysReload => schema_id,
                 SchemaIdentity::ContentHash => schema_hash(&self.conn)?,
-                _ => SchemaId::from(fresh_unique_cookie()),
+                _ => SchemaId::of_cookie(fresh_unique_cookie()),
             };
             self.schema.set((cookie, schema_id));
         }
-        if identity.rewrites_cookie() && SchemaId::from(cookie) != schema_id {
+        if identity.rewrites_cookie() && SchemaId::of_cookie(cookie) != schema_id {
             // The fork's own file keeps the cookie SQLite wrote; the
             // snapshot carries the unique one.
             table
-                // The low four bytes. In the modes that rewrite the cookie
-                // the id was made from a cookie, so they are the whole id.
-                .write_at(SCHEMA_COOKIE_OFFSET, &schema_id.to_be_bytes()[4..])
+                .write_at(SCHEMA_COOKIE_OFFSET, &schema_id.cookie_bytes())
                 .map_err(|_| Error::TooLarge)?;
         }
         Ok(Snapshot { table, schema_id, shared: self.shared.clone() })
