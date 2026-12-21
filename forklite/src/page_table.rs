@@ -10,6 +10,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Size of one copy-on-write granule in bytes.
 pub const PAGE_SIZE: usize = 4096;
+/// The same number as a distance in the file.
+const PAGE_BYTES: u64 = 4096;
+const _: () = assert!(PAGE_BYTES == PAGE_SIZE as u64);
 
 /// Slots per tree node, as a power of two. A write copies one node per
 /// level on the way to the granule, so small nodes make small snapshots,
@@ -22,6 +25,55 @@ const _: () = assert!(7 * FANOUT_BITS >= 27 && 7 * FANOUT_BITS < 64);
 
 /// Largest supported file: 512 GiB.
 pub const MAX_PAGES: u64 = 1 << 27;
+
+/// A position in the file, in bytes from its start.
+///
+/// Offsets and granule indexes are both `u64` in the public functions. Inside
+/// the module they are two types, so one cannot be passed for the other, and
+/// the arithmetic that turns one into the other is in this one place.
+#[derive(Clone, Copy)]
+struct ByteOffset(u64);
+
+/// The index of a granule, counted from the start of the file.
+#[derive(Clone, Copy)]
+struct Granule(u64);
+
+impl ByteOffset {
+    /// The granule this byte is in.
+    fn granule(self) -> Granule {
+        Granule(self.0 / PAGE_BYTES)
+    }
+
+    /// The position of this byte inside its granule, below [`PAGE_SIZE`].
+    fn within(self) -> usize {
+        // The remainder is below 4096, so it fits in any `usize`.
+        usize::try_from(self.0 % PAGE_BYTES).unwrap_or(0)
+    }
+
+    /// How many granules a file that ends here has.
+    fn granules(self) -> u64 {
+        self.0.div_ceil(PAGE_BYTES)
+    }
+
+    /// The offset `len` bytes further on, or `None` when no `u64` holds it.
+    fn checked_add(self, len: usize) -> Option<ByteOffset> {
+        self.0.checked_add(u64::try_from(len).ok()?).map(ByteOffset)
+    }
+
+    /// The offset `len` bytes further on, for a caller that has already
+    /// found it to exist. It stops at the last offset and does not wrap.
+    fn advanced(self, len: usize) -> ByteOffset {
+        ByteOffset(self.0.saturating_add(u64::try_from(len).unwrap_or(u64::MAX)))
+    }
+}
+
+/// The position in a node's array for an index inside that node.
+///
+/// An index that does not fit in a `usize` is past the end of every array,
+/// and `usize::MAX` keeps it there.
+fn position(idx: u64) -> usize {
+    usize::try_from(idx).unwrap_or(usize::MAX)
+}
 
 static LIVE_PAGES: AtomicUsize = AtomicUsize::new(0);
 static LIVE_NODES: AtomicUsize = AtomicUsize::new(0);
@@ -118,6 +170,9 @@ type Slot = Option<Arc<Page>>;
 /// whole node covers.
 trait Level: Clone {
     const BITS: u32;
+    /// The low `BITS` bits: an index inside this node. Computed when the
+    /// crate is compiled, where an overflow is an error.
+    const MASK: u64 = (1 << Self::BITS) - 1;
 
     fn empty() -> Self;
     fn get(&self, idx: u64) -> Option<&Page>;
@@ -143,15 +198,16 @@ impl Level for Leaf {
     }
 
     fn get(&self, idx: u64) -> Option<&Page> {
-        self.pages[idx as usize].as_deref()
+        self.pages[position(idx)].as_deref()
     }
 
     fn slot_mut(&mut self, idx: u64) -> &mut Slot {
-        &mut self.pages[idx as usize]
+        &mut self.pages[position(idx)]
     }
 
     fn truncate(&mut self, keep: u64) {
-        for slot in &mut self.pages[keep as usize..] {
+        debug_assert!(keep <= Self::MASK);
+        for slot in self.pages.iter_mut().skip(position(keep)) {
             *slot = None;
         }
     }
@@ -159,7 +215,8 @@ impl Level for Leaf {
     fn collect(&self, stats: &mut TableStats) {
         for page in self.pages.iter().flatten() {
             if Arc::strong_count(page) == 1 {
-                stats.unique_pages += 1;
+                // A count of granules in memory: it cannot reach usize::MAX.
+                stats.unique_pages = stats.unique_pages.saturating_add(1);
             }
         }
     }
@@ -187,27 +244,31 @@ impl<T: Level> Level for Inner<T> {
     }
 
     fn get(&self, idx: u64) -> Option<&Page> {
-        let child = self.children[(idx >> T::BITS) as usize].as_ref()?;
-        child.get(idx & ((1 << T::BITS) - 1))
+        let child = self.children[position(idx >> T::BITS)].as_ref()?;
+        child.get(idx & T::MASK)
     }
 
     fn slot_mut(&mut self, idx: u64) -> &mut Slot {
         let child =
-            self.children[(idx >> T::BITS) as usize].get_or_insert_with(|| Arc::new(T::empty()));
-        Arc::make_mut(child).slot_mut(idx & ((1 << T::BITS) - 1))
+            self.children[position(idx >> T::BITS)].get_or_insert_with(|| Arc::new(T::empty()));
+        Arc::make_mut(child).slot_mut(idx & T::MASK)
     }
 
     fn truncate(&mut self, keep: u64) {
-        let full = (keep >> T::BITS) as usize;
-        let rest = keep & ((1 << T::BITS) - 1);
-        let mut first_dropped = full;
-        if rest > 0 {
-            if let Some(child) = &mut self.children[full] {
-                Arc::make_mut(child).truncate(rest);
-            }
-            first_dropped = full + 1;
+        debug_assert!(keep <= Self::MASK);
+        // The children before `full` are kept whole. The one at `full` keeps
+        // its first `rest` granules, when there are any. The ones after it
+        // are dropped.
+        let full = position(keep >> T::BITS);
+        let rest = keep & T::MASK;
+        let mut from_full = self.children.iter_mut().skip(full);
+        if rest > 0
+            && let Some(partly_kept) = from_full.next()
+            && let Some(child) = partly_kept
+        {
+            Arc::make_mut(child).truncate(rest);
         }
-        for child in &mut self.children[first_dropped..] {
+        for child in from_full {
             *child = None;
         }
     }
@@ -215,7 +276,8 @@ impl<T: Level> Level for Inner<T> {
     fn collect(&self, stats: &mut TableStats) {
         for child in self.children.iter().flatten() {
             if Arc::strong_count(child) == 1 {
-                stats.unique_nodes += 1;
+                // A count of nodes in memory: it cannot reach usize::MAX.
+                stats.unique_nodes = stats.unique_nodes.saturating_add(1);
                 child.collect(stats);
             }
         }
@@ -283,22 +345,27 @@ impl Root {
         true
     }
 
-    fn get(&self, idx: u64) -> Option<&Page> {
-        on_root!(self, n => n.get(idx))
+    /// The granule at `at`, which must be below [`Root::capacity`].
+    fn get(&self, at: Granule) -> Option<&Page> {
+        on_root!(self, n => n.get(at.0))
     }
 
-    fn slot_mut(&mut self, idx: u64) -> &mut Slot {
-        on_root!(self, n => Arc::make_mut(n).slot_mut(idx))
+    /// The slot of the granule at `at`, which must be below
+    /// [`Root::capacity`].
+    fn slot_mut(&mut self, at: Granule) -> &mut Slot {
+        on_root!(self, n => Arc::make_mut(n).slot_mut(at.0))
     }
 
-    fn truncate(&mut self, keep: u64) {
-        on_root!(self, n => Arc::make_mut(n).truncate(keep))
+    /// Drops every granule from `keep` on. `keep` must be below
+    /// [`Root::capacity`].
+    fn truncate(&mut self, keep: Granule) {
+        on_root!(self, n => Arc::make_mut(n).truncate(keep.0))
     }
 
     fn collect(&self, stats: &mut TableStats) {
         on_root!(self, n => {
             if Arc::strong_count(n) == 1 {
-                stats.unique_nodes += 1;
+                stats.unique_nodes = stats.unique_nodes.saturating_add(1);
                 n.collect(stats);
             }
         })
@@ -344,7 +411,9 @@ impl PageTable {
 
     /// The whole file as one contiguous buffer.
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = vec![0u8; self.size as usize];
+        // A file longer than the address space has no buffer to go in, and
+        // the allocation of `usize::MAX` bytes says so.
+        let mut out = vec![0u8; usize::try_from(self.size).unwrap_or(usize::MAX)];
         self.read_at(0, &mut out);
         out
     }
@@ -362,25 +431,28 @@ impl PageTable {
     /// Copies bytes starting at `offset` into `buf`. Returns how many bytes
     /// were inside the file; the rest of `buf` is left untouched.
     pub fn read_at(&self, offset: u64, buf: &mut [u8]) -> usize {
-        if offset >= self.size {
+        // The bytes of the file from `offset` on; none when it is at the end
+        // or past it.
+        let Some(in_file) = self.size.checked_sub(offset) else {
             return 0;
-        }
-        let end = (offset + buf.len() as u64).min(self.size);
-        let mut pos = offset;
-        let mut done = 0usize;
-        while pos < end {
-            let idx = pos / PAGE_SIZE as u64;
-            let within = (pos % PAGE_SIZE as u64) as usize;
-            let n = (PAGE_SIZE - within).min((end - pos) as usize);
-            let dst = &mut buf[done..done + n];
-            match self.root.get(idx) {
-                Some(page) => dst.copy_from_slice(&page.data[within..within + n]),
+        };
+        let len = buf.len().min(usize::try_from(in_file).unwrap_or(usize::MAX));
+        let mut rest = &mut buf[..len];
+        let mut at = ByteOffset(offset);
+        while !rest.is_empty() {
+            let within = at.within();
+            // `within` is below PAGE_SIZE, so nothing saturates here.
+            let n = PAGE_SIZE.saturating_sub(within).min(rest.len());
+            let (dst, after) = rest.split_at_mut(n);
+            match self.root.get(at.granule()) {
+                Some(page) => dst.copy_from_slice(&page.data[within..][..n]),
                 None => dst.fill(0),
             }
-            pos += n as u64;
-            done += n;
+            rest = after;
+            // Still inside the file, whose size is a u64.
+            at = at.advanced(n);
         }
-        done
+        len
     }
 
     /// Writes `data` at `offset`, growing the file if needed.
@@ -388,22 +460,23 @@ impl PageTable {
         if data.is_empty() {
             return Ok(());
         }
-        let end = offset + data.len() as u64;
-        let pages_needed = end.div_ceil(PAGE_SIZE as u64);
+        // An end that no u64 holds is past any file this table can be.
+        let end = ByteOffset(offset).checked_add(data.len()).ok_or(TableFull)?;
+        let pages_needed = end.granules();
         if pages_needed > MAX_PAGES {
             return Err(TableFull);
         }
         while pages_needed > self.root.capacity() {
             self.root.grow();
         }
-        let mut pos = offset;
-        let mut done = 0usize;
-        while pos < end {
-            let idx = pos / PAGE_SIZE as u64;
-            let within = (pos % PAGE_SIZE as u64) as usize;
-            let n = (PAGE_SIZE - within).min((end - pos) as usize);
-            let src = &data[done..done + n];
-            let slot = self.root.slot_mut(idx);
+        let mut rest = data;
+        let mut at = ByteOffset(offset);
+        while !rest.is_empty() {
+            let within = at.within();
+            // `within` is below PAGE_SIZE, so nothing saturates here.
+            let n = PAGE_SIZE.saturating_sub(within).min(rest.len());
+            let (src, after) = rest.split_at(n);
+            let slot = self.root.slot_mut(at.granule());
             if n == PAGE_SIZE {
                 // Whole-granule write: never copy the old contents.
                 match slot.as_mut().and_then(Arc::get_mut) {
@@ -412,19 +485,21 @@ impl PageTable {
                 }
             } else {
                 let page = slot.get_or_insert_with(|| Arc::new(Page::zeroed()));
-                Arc::make_mut(page).data[within..within + n].copy_from_slice(src);
+                Arc::make_mut(page).data[within..][..n].copy_from_slice(src);
             }
-            pos += n as u64;
-            done += n;
+            rest = after;
+            // Never past `end`, which the checked addition above found.
+            at = at.advanced(n);
         }
-        self.size = self.size.max(end);
+        self.size = self.size.max(end.0);
         Ok(())
     }
 
     /// Sets the file size. Shrinking frees the granules past the new end.
     /// Growing leaves a hole that reads as zeros.
     pub fn truncate(&mut self, new_size: u64) -> Result<(), TableFull> {
-        let pages_needed = new_size.div_ceil(PAGE_SIZE as u64);
+        let end = ByteOffset(new_size);
+        let pages_needed = end.granules();
         if pages_needed > MAX_PAGES {
             return Err(TableFull);
         }
@@ -433,17 +508,15 @@ impl PageTable {
             self.root.grow();
         }
         if new_size < self.size {
-            let keep = new_size.div_ceil(PAGE_SIZE as u64);
-            let capacity = self.root.capacity();
-            if keep < capacity {
-                self.root.truncate(keep);
+            if pages_needed < self.root.capacity() {
+                self.root.truncate(Granule(pages_needed));
             }
-            let tail = (new_size % PAGE_SIZE as u64) as usize;
+            let tail = end.within();
             if tail != 0 {
                 // Keep the invariant that bytes past the end are zero.
-                let idx = new_size / PAGE_SIZE as u64;
-                if self.root.get(idx).is_some()
-                    && let Some(page) = self.root.slot_mut(idx)
+                let last = end.granule();
+                if self.root.get(last).is_some()
+                    && let Some(page) = self.root.slot_mut(last)
                 {
                     Arc::make_mut(page).data[tail..].fill(0);
                 }
@@ -455,16 +528,19 @@ impl PageTable {
 
     /// Counts what this table owns exclusively. Walks only unshared nodes.
     pub fn stats(&self) -> TableStats {
-        let mut stats = TableStats {
-            total_pages: self.size.div_ceil(PAGE_SIZE as u64),
-            ..TableStats::default()
-        };
+        let mut stats =
+            TableStats { total_pages: ByteOffset(self.size).granules(), ..TableStats::default() };
         self.root.collect(&mut stats);
         stats
     }
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::arithmetic_side_effects,
+    clippy::cast_possible_truncation,
+    reason = "the model of the property test computes with offsets of a few megabytes"
+)]
 mod tests {
     use super::*;
     use proptest::prelude::*;
@@ -551,6 +627,54 @@ mod tests {
         let past = MAX_PAGES * P;
         assert_eq!(table.write_at(past, b"x"), Err(TableFull));
         assert_eq!(table.truncate(past + 1), Err(TableFull));
+    }
+
+    #[test]
+    fn a_write_whose_end_overflows_is_refused_and_changes_nothing() {
+        // `offset + len` does not fit in a u64. Before the end was computed
+        // with a checked addition this panicked in a debug build and, in a
+        // release build, wrapped to a small number: the call returned `Ok`
+        // and wrote nothing.
+        let mut table = PageTable::new();
+        table.write_at(0, b"kept").unwrap();
+        for (offset, len) in [(u64::MAX, 1), (u64::MAX - 1, 2), (u64::MAX - 3, 8), (u64::MAX, 4096)]
+        {
+            assert_eq!(table.write_at(offset, &vec![9u8; len]), Err(TableFull), "{offset}+{len}");
+        }
+        // The last byte a u64 can address is still far past the maximum.
+        assert_eq!(table.write_at(u64::MAX - 1, &[9u8]), Err(TableFull));
+        assert_eq!(table.size(), 4);
+        assert_eq!(read_all(&table), b"kept");
+    }
+
+    #[test]
+    fn reads_and_truncates_at_the_far_end_of_the_range() {
+        let mut table = PageTable::new();
+        table.write_at(0, b"kept").unwrap();
+        let mut buf = [7u8; 8];
+        assert_eq!(table.read_at(u64::MAX, &mut buf), 0);
+        assert_eq!(table.read_at(u64::MAX - 3, &mut buf), 0);
+        assert_eq!(buf, [7u8; 8]);
+        assert_eq!(table.truncate(u64::MAX), Err(TableFull));
+        // A read that starts inside the file and asks for more than is left.
+        assert_eq!(table.read_at(2, &mut buf), 2);
+        assert_eq!(&buf[..2], b"pt");
+        assert_eq!(table.size(), 4);
+    }
+
+    #[test]
+    fn the_largest_file_is_accepted_and_one_byte_more_is_not() {
+        let mut table = PageTable::new();
+        let last = MAX_PAGES * P - 1;
+        table.write_at(last, b"z").unwrap();
+        assert_eq!(table.size(), MAX_PAGES * P);
+        let mut buf = [0u8; 2];
+        assert_eq!(table.read_at(last, &mut buf), 1);
+        assert_eq!(buf[0], b'z');
+        assert_eq!(table.write_at(last, b"zz"), Err(TableFull));
+        assert_eq!(table.stats().unique_pages, 1);
+        table.truncate(MAX_PAGES * P).unwrap();
+        assert_eq!(table.truncate(MAX_PAGES * P + 1), Err(TableFull));
     }
 
     #[test]
