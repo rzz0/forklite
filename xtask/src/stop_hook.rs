@@ -14,6 +14,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+/// Set in the environment of the verification the hook starts, so that it
+/// writes its logs apart from those of a run by hand.
+pub const RUN_BY_HOOK: &str = "XTASK_RUN_BY_STOP_HOOK";
+
 /// How many lines of the verification's output the agent is shown.
 const SHOWN_LINES: usize = 60;
 
@@ -135,7 +139,13 @@ pub fn run_verify(root: &Path) -> Run {
         Ok(program) => program,
         Err(e) => return failed(format!("the stop hook cannot find its own program: {e}")),
     };
-    match Command::new(program).arg("verify").current_dir(root).stdin(Stdio::null()).output() {
+    let run = Command::new(program)
+        .arg("verify")
+        .env(RUN_BY_HOOK, "1")
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .output();
+    match run {
         Ok(output) => Run {
             passed: output.status.success(),
             output: format!(
