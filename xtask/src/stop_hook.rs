@@ -151,7 +151,7 @@ pub fn run_verify(root: &Path) -> Run {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use crate::scratch::dir as scratch;
 
     fn must_not_run() -> Run {
         panic!("the verification must not run here")
@@ -192,14 +192,6 @@ mod tests {
         for allowed in [Decision::AlreadyTold, Decision::Unchanged, Decision::Green] {
             assert_eq!(allowed.blocks(), None);
         }
-    }
-
-    /// A directory of its own under the system's temporary one.
-    fn scratch(name: &str) -> PathBuf {
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-        let dir = std::env::temp_dir().join(format!("xtask-{name}-{}-{nanos}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        dir
     }
 
     #[test]

@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
   pull_request:
+    # The label events are here because the `guard` job reads the labels.
+    types: [opened, synchronize, reopened, labeled, unlabeled]
 
 # Nothing here publishes or writes to the repository.
 permissions:
@@ -75,13 +77,36 @@ jobs:
       - run: sudo sysctl vm.mmap_rnd_bits=28
       - run: cargo xtask tsan
 
+  guard:
+    # `cargo xtask guard-pr`: every commit of a pull request is the owner's
+    # alone, and a pull request that touches a path of
+    # .github/protected-paths.txt waits for the owner's `owner-approved`
+    # label. On a push to main there is nothing to compare, and the job passes
+    # without running the step.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          # The commits of the pull request and the branch it targets, not
+          # the merge of the two that a pull request checks out by default.
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+      - run: rustup toolchain install
+      - if: github.event_name == 'pull_request'
+        env:
+          GUARD_BASE: origin/${{ github.base_ref }}
+          GUARD_HEAD: ${{ github.event.pull_request.head.sha }}
+          GUARD_OWNER: ${{ github.repository_owner }}
+          GUARD_APPROVED: ${{ contains(github.event.pull_request.labels.*.name, 'owner-approved') }}
+        run: cargo xtask guard-pr
+
   gate:
     # The one check for branch protection to require. It passes only when
     # every other job succeeded, so jobs can be added or renamed without the
     # required check changing its name. A test in xtask/ holds `needs` equal
     # to the list of the other jobs.
     if: always()
-    needs: [verify, msrv, miri, asan, tsan]
+    needs: [verify, msrv, miri, asan, tsan, guard]
     runs-on: ubuntu-latest
     steps:
       - name: Every other job succeeded

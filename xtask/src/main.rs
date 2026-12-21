@@ -6,8 +6,11 @@
 
 mod evidence;
 mod guard;
+mod guard_pr;
 mod json;
 mod run;
+#[cfg(test)]
+mod scratch;
 mod steps;
 mod stop_hook;
 
@@ -30,6 +33,7 @@ usage: cargo xtask <command>
   tsan            the threaded tests under ThreadSanitizer (Linux x86-64 only)
   guard-bash      the hook that reads a shell command before an agent runs it
   stop-hook       the hook that verifies a changed tree when an agent ends its turn
+  guard-pr        the protected paths a branch touches, and whether it is one step
 
 `verify` and `evidence` write target/verify/evidence.md and one log per step
 under target/verify/logs/; the others do the same under target/verify/<name>/.
@@ -58,6 +62,9 @@ fn main() -> ExitCode {
     }
     if args.as_slice() == ["stop-hook"] {
         return stop_hook();
+    }
+    if args.as_slice() == ["guard-pr"] {
+        return guard_pr();
     }
     let Some((mode, print_evidence)) = parse(&args) else {
         eprintln!("{USAGE}");
@@ -142,6 +149,28 @@ fn stop_hook() -> ExitCode {
             ExitCode::from(2)
         }
         None => ExitCode::SUCCESS,
+    }
+}
+
+/// The guard on a pull request (`xtask/src/guard_pr.rs`). CI says what to
+/// compare and who the owner is through the environment; run by hand it
+/// compares the checked-out commit with `origin/main` and does not check the
+/// author.
+fn guard_pr() -> ExitCode {
+    let setting = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
+    let base = setting("GUARD_BASE").unwrap_or_else(|| "origin/main".to_string());
+    let head = setting("GUARD_HEAD").unwrap_or_else(|| "HEAD".to_string());
+    let owner = setting("GUARD_OWNER");
+    let approved = setting("GUARD_APPROVED").as_deref() == Some("true");
+    match guard_pr::check(&repo_root(), &base, &head, owner.as_deref(), approved) {
+        Ok(note) => {
+            println!("{note}");
+            ExitCode::SUCCESS
+        }
+        Err(why) => {
+            eprintln!("{why}");
+            ExitCode::FAILURE
+        }
     }
 }
 
