@@ -36,7 +36,8 @@ const PROBED: bool = cfg!(feature = "probe");
 // Variants, sampling, output
 // ---------------------------------------------------------------------------
 
-/// Library configurations under study. `reuse` is the library default.
+/// Library configurations under study. `fcntl` is the library default;
+/// `reuse`, the forged read, was the default up to 0.1.1.
 fn options(variant: &str, pool_size: usize, statement_cache: usize) -> Options {
     use CacheReset::{Counter, FileControl};
     let (pool_size, cache_reset, schema_identity) = match variant {

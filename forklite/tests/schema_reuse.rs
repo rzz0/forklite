@@ -714,9 +714,10 @@ fn x19_settings_leak(opts: &Options) -> Check {
 
 /// `PRAGMA locking_mode = EXCLUSIVE` inside a closure, which the API forbids
 /// like any other setting. In exclusive mode the pager keeps its file lock
-/// between transactions and does not read the change counter again; the
-/// change counter is the signal the default cache reset forges. No schema
-/// change is involved: this is about rows.
+/// between transactions and skips the checks it makes when it takes a lock
+/// again; the forged cache reset depends on one of them, the read of the
+/// change counter. The library does not reuse a connection that still holds
+/// a lock. No schema change is involved: this is about rows.
 fn x20_exclusive_locking(opts: &Options) -> Check {
     let (_db, mut lab) = Lab::new(opts);
     let a = lab.apply(0, &["UPDATE t SET a = 111 WHERE id = 1"])?;
@@ -783,52 +784,167 @@ fn default_mode_passes_every_scenario() {
     }
 }
 
-/// Every variant, the unsafe ones included. Prints one line per cell.
-#[test]
-#[ignore = "prints the variant matrix; run with --ignored --nocapture"]
-fn variant_matrix() {
+/// One row of the variant matrix: a way to reuse connections, and what the
+/// scenarios find when the library is run that way.
+struct Variant {
+    label: &'static str,
+    pool_size: usize,
+    cache_reset: CacheReset,
+    schema_identity: SchemaIdentity,
+    /// One character per entry of `SCENARIOS` and then of `EDGE_PROBES`:
+    /// `.` equal to the independent copies, `F` at least one difference.
+    recorded: &'static str,
+}
+
+/// Every variant, the unsafe ones included, with the outcome recorded in
+/// docs/correctness.md and bench/results/tables/correctness_matrix.md.
+const VARIANTS: &[Variant] = {
     use CacheReset::{Counter, FileControl, None as NoReset};
     use SchemaIdentity::{
         AlwaysReload, ContentHash, CookieOnly, Lineage, LineageReload, UniqueCookie,
         UniqueCookieChecked,
     };
-    let variants: &[(&str, usize, CacheReset, SchemaIdentity)] = &[
-        ("A  new connection per use", 0, Counter, Lineage),
-        ("B  pool, no cache reset, schema id", 1, NoReset, Lineage),
-        ("B' pool, no cache reset, no schema id", 1, NoReset, CookieOnly),
-        ("C  pool, RESET_CACHE, no schema id", 1, FileControl, CookieOnly),
-        ("D  pool, forged counter, no schema id", 1, Counter, CookieOnly),
-        ("E  pool, RESET_CACHE, schema id", 1, FileControl, Lineage),
-        ("F  pool, forged counter, schema id (default)", 1, Counter, Lineage),
-        ("G  pool, RESET_CACHE, schema reload", 1, FileControl, AlwaysReload),
-        ("J  pool, RESET_CACHE, unique cookie", 1, FileControl, UniqueCookie),
-        ("J' pool, forged counter, unique cookie", 1, Counter, UniqueCookie),
-        (
+    const fn variant(
+        label: &'static str,
+        pool_size: usize,
+        cache_reset: CacheReset,
+        schema_identity: SchemaIdentity,
+        recorded: &'static str,
+    ) -> Variant {
+        Variant { label, pool_size, cache_reset, schema_identity, recorded }
+    }
+    // The three known gaps of the contract, X17 to X19, in a correct variant.
+    const SAFE: &str = "................FFF.";
+    // No schema identity: every scenario in which branches change the schema.
+    const NO_IDENTITY: &str = ".FFFFFFFF.FFFFF.FFF.";
+    // A unique cookie that SQLite alone is trusted to check.
+    const COOKIE_ONLY: &str = "..FF.F......F.F.FFF.";
+    // The schema is parsed again on every reuse, which closes X17 and X18.
+    const RELOAD: &str = "..................F.";
+    &[
+        variant("A  new connection per use", 0, Counter, Lineage, "...................."),
+        variant("B  pool, no cache reset, schema id", 1, NoReset, Lineage, "F...............FFFF"),
+        variant(
+            "B' pool, no cache reset, no schema id",
+            1,
+            NoReset,
+            CookieOnly,
+            "FFFFFFFFFFFFFFF.FFFF",
+        ),
+        variant("C  pool, RESET_CACHE, no schema id", 1, FileControl, CookieOnly, NO_IDENTITY),
+        variant("D  pool, forged counter, no schema id", 1, Counter, CookieOnly, NO_IDENTITY),
+        variant("E  pool, RESET_CACHE, schema id (default)", 1, FileControl, Lineage, SAFE),
+        variant("F  pool, forged counter, schema id", 1, Counter, Lineage, SAFE),
+        variant("G  pool, RESET_CACHE, schema reload", 1, FileControl, AlwaysReload, RELOAD),
+        variant("J  pool, RESET_CACHE, unique cookie", 1, FileControl, UniqueCookie, COOKIE_ONLY),
+        variant("J' pool, forged counter, unique cookie", 1, Counter, UniqueCookie, COOKIE_ONLY),
+        variant(
             "K  pool, RESET_CACHE, unique cookie + reload on mismatch",
             1,
             FileControl,
             UniqueCookieChecked,
+            SAFE,
         ),
-        ("H  pool, RESET_CACHE, schema content hash", 1, FileControl, ContentHash),
-        ("L  pool, RESET_CACHE, schema id + reload on mismatch", 1, FileControl, LineageReload),
-        ("L16 as L with a pool of 16", 16, FileControl, LineageReload),
-        ("G16 as G with a pool of 16", 16, FileControl, AlwaysReload),
-        ("K16 as K with a pool of 16", 16, FileControl, UniqueCookieChecked),
-        ("H16 as H with a pool of 16", 16, FileControl, ContentHash),
-        ("E16 as E with a pool of 16", 16, FileControl, Lineage),
-        ("F16 as F with a pool of 16", 16, Counter, Lineage),
-        ("J16 as J with a pool of 16", 16, FileControl, UniqueCookie),
-        ("C16 as C with a pool of 16", 16, FileControl, CookieOnly),
-    ];
+        variant("H  pool, RESET_CACHE, schema content hash", 1, FileControl, ContentHash, SAFE),
+        variant(
+            "L  pool, RESET_CACHE, schema id + reload on mismatch",
+            1,
+            FileControl,
+            LineageReload,
+            SAFE,
+        ),
+        variant("L16 as L with a pool of 16", 16, FileControl, LineageReload, SAFE),
+        variant("G16 as G with a pool of 16", 16, FileControl, AlwaysReload, RELOAD),
+        variant("K16 as K with a pool of 16", 16, FileControl, UniqueCookieChecked, SAFE),
+        variant("H16 as H with a pool of 16", 16, FileControl, ContentHash, SAFE),
+        variant("E16 as E with a pool of 16", 16, FileControl, Lineage, SAFE),
+        variant("F16 as F with a pool of 16", 16, Counter, Lineage, SAFE),
+        variant("J16 as J with a pool of 16", 16, FileControl, UniqueCookie, COOKIE_ONLY),
+        variant("C16 as C with a pool of 16", 16, FileControl, CookieOnly, NO_IDENTITY),
+    ]
+};
+
+impl Variant {
+    fn options(&self) -> Options {
+        Options {
+            pool_size: self.pool_size,
+            experiment: Experiment {
+                cache_reset: self.cache_reset,
+                schema_identity: self.schema_identity,
+            },
+            ..Options::default()
+        }
+    }
+}
+
+/// The library default is the variant the documents call E.
+#[test]
+fn the_default_is_the_documented_file_control() {
+    // The feature `experimental` lets the environment change the default.
+    if std::env::var_os("FORKLITE_CACHE_RESET").is_some()
+        || std::env::var_os("FORKLITE_SCHEMA_IDENTITY").is_some()
+    {
+        return;
+    }
+    let default = Experiment::default();
+    assert_eq!(default.cache_reset, CacheReset::FileControl);
+    assert_eq!(default.schema_identity, SchemaIdentity::Lineage);
+    assert_eq!(VARIANTS.iter().filter(|v| v.label.ends_with("(default)")).count(), 1);
+    let named = VARIANTS.iter().find(|v| v.label.ends_with("(default)")).unwrap();
+    assert_eq!(
+        (named.cache_reset, named.schema_identity),
+        (default.cache_reset, default.schema_identity)
+    );
+}
+
+/// Every cell of the matrix against the record, in both directions. A
+/// correct variant that starts to fail is a bug in the library or a change
+/// in SQLite. An incorrect variant that starts to pass means a scenario no
+/// longer detects what it was written to detect, or SQLite changed; either
+/// way the documents are then wrong and somebody has to look.
+#[test]
+fn variant_matrix_matches_the_record() {
+    let mut differences = Vec::new();
+    for variant in VARIANTS {
+        assert_eq!(
+            variant.recorded.len(),
+            SCENARIOS.len() + EDGE_PROBES.len(),
+            "{}",
+            variant.label
+        );
+        let opts = variant.options();
+        for ((name, scenario), recorded) in
+            SCENARIOS.iter().chain(EDGE_PROBES).zip(variant.recorded.chars())
+        {
+            let outcome = run(*scenario, &opts);
+            let got = if outcome.is_ok() { '.' } else { 'F' };
+            if got != recorded {
+                differences.push(format!(
+                    "{} / {name}: recorded {recorded}, got {got} {}",
+                    variant.label,
+                    outcome.err().unwrap_or_default()
+                ));
+            }
+        }
+    }
+    assert!(
+        differences.is_empty(),
+        "{} cells differ from the record:\n{}",
+        differences.len(),
+        differences.join("\n")
+    );
+}
+
+/// Prints one line per cell, for bench/study/run_correctness.sh.
+#[test]
+#[ignore = "prints the variant matrix; run with --ignored --nocapture"]
+fn variant_matrix() {
     // Unsafe variants are expected to panic inside SQLite's callers at
     // times; keep the output readable.
     std::panic::set_hook(Box::new(|_| {}));
-    for (label, pool_size, cache_reset, schema_identity) in variants {
-        let opts = Options {
-            pool_size: *pool_size,
-            experiment: Experiment { cache_reset: *cache_reset, schema_identity: *schema_identity },
-            ..Options::default()
-        };
+    for variant in VARIANTS {
+        let opts = variant.options();
+        let label = variant.label;
         let mut failed = 0;
         for (name, scenario) in SCENARIOS.iter().chain(EDGE_PROBES) {
             let outcome = run(*scenario, &opts);

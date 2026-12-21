@@ -4,6 +4,24 @@ Versions follow [semantic versioning](https://semver.org). Before 1.0, a
 minor version may break the API. `rusqlite` types appear in the API, so
 moving to a new major version of `rusqlite` counts as a breaking change.
 
+## Unreleased
+
+- The page cache of a reused connection is purged with
+  `SQLITE_FCNTL_RESET_CACHE`, which SQLite documents, in place of a forged
+  read of the file's change counter, which relied on how the pager is
+  written. Both pass the same tests at the same speed. A failure of the call
+  is returned as an error and the connection is closed.
+- **Breaking:** `Error` has a new variant, `UnsupportedSqlite`. Creating a
+  database fails with it when the SQLite linked into the process is not a
+  version this release was tested with (every patch release of 3.55). The
+  bundled SQLite is always one of them; a system SQLite or a later
+  `libsqlite3-sys` may not be.
+- Tests: every cell of the variant matrix is compared with its record on each
+  run, and the long differential run takes its seeds from
+  `FORKLITE_FIRST_SEED`.
+- CI: a nightly long differential run with new seeds, and weekly runs
+  against the newest `libsqlite3-sys` and SQLite trunk.
+
 ## 0.1.1
 
 The library is the same as in 0.1.0. This version brings the new examples

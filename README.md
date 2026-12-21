@@ -321,8 +321,11 @@ snapshots used before and will use after. Three things follow:
   a closure can make two different schemas look alike to the pool, and after
   a repeated `ANALYZE` a reused connection may keep older statistics (query
   plans differ, results do not).
-- Cache invalidation relies on how SQLite's pager detects outside changes.
-  Rerun the tests after any SQLite upgrade.
+- Connection reuse was tested with the SQLite that `rusqlite` bundles
+  (3.55), and part of what it relies on is how SQLite behaves, not what it
+  documents. On any other SQLite version, such as a system library linked in
+  place of the bundled one, creating a database fails with
+  `Error::UnsupportedSqlite`.
 
 ## Related work
 

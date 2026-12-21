@@ -59,9 +59,11 @@ fn fresh_unique_cookie() -> u32 {
 #[cfg_attr(not(feature = "experimental"), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CacheReset {
-    /// Answer SQLite's next version read with an impossible value (default).
+    /// Answer SQLite's next version read with an impossible value. Relies
+    /// on how the pager validates its cache, which SQLite does not document.
+    /// The default up to 0.1.1; kept for comparison.
     Counter,
-    /// Call `SQLITE_FCNTL_RESET_CACHE`.
+    /// Call `SQLITE_FCNTL_RESET_CACHE`, the documented way (default).
     FileControl,
     /// Do nothing. Incorrect; exists to show what goes wrong.
     None,
@@ -145,10 +147,11 @@ fn schema_hash(conn: &Connection) -> rusqlite::Result<SchemaId> {
 /// the benchmarks turn on. Without the feature the library always uses the
 /// defaults and reads no environment variable.
 ///
-/// With the feature, `FORKLITE_CACHE_RESET` (`counter`, `fcntl`, `none`) and
+/// With the feature, `FORKLITE_CACHE_RESET` (`fcntl`, `counter`, `none`) and
 /// `FORKLITE_SCHEMA_IDENTITY` (`lineage`, `cookie`, `reload`, `unique`,
 /// `unique-checked`, `hash`, `lineage-reload`) change the defaults for a
-/// whole process.
+/// whole process, and `FORKLITE_ANY_SQLITE=1` turns off the check of the
+/// SQLite version, for test runs against other versions.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Experiment {
@@ -159,7 +162,10 @@ pub struct Experiment {
 impl Default for Experiment {
     #[cfg(not(feature = "experimental"))]
     fn default() -> Self {
-        Experiment { cache_reset: CacheReset::Counter, schema_identity: SchemaIdentity::Lineage }
+        Experiment {
+            cache_reset: CacheReset::FileControl,
+            schema_identity: SchemaIdentity::Lineage,
+        }
     }
 
     #[cfg(feature = "experimental")]
@@ -167,9 +173,9 @@ impl Default for Experiment {
         let var = |name: &str| std::env::var(name).unwrap_or_default();
         Experiment {
             cache_reset: match var("FORKLITE_CACHE_RESET").as_str() {
-                "fcntl" => CacheReset::FileControl,
+                "counter" => CacheReset::Counter,
                 "none" => CacheReset::None,
-                _ => CacheReset::Counter,
+                _ => CacheReset::FileControl,
             },
             schema_identity: match var("FORKLITE_SCHEMA_IDENTITY").as_str() {
                 "cookie" => SchemaIdentity::CookieOnly,
@@ -182,6 +188,38 @@ impl Default for Experiment {
             },
         }
     }
+}
+
+/// SQLite versions this release was tested with, as
+/// `sqlite3_libversion_number` reports them: every patch release of 3.55.
+///
+/// Reusing a connection for another snapshot rests on how SQLite validates
+/// what it cached, and part of that is behaviour and not documented contract
+/// (docs/correctness.md, assumptions A1 to A3). The tests establish it for
+/// the versions they ran on and for no other, so the library refuses to run
+/// on a version outside this range. Widen the range only together with a run
+/// of the variant matrix and the differential test on the new version.
+const TESTED_SQLITE: std::ops::RangeInclusive<i32> = 3_055_000..=3_055_999;
+
+/// `3055000` as `3.55.0`.
+fn sqlite_version_text(number: i32) -> String {
+    format!("{}.{}.{}", number / 1_000_000, number / 1_000 % 1_000, number % 1_000)
+}
+
+/// Fails unless `linked` is a version the release was tested with.
+fn check_sqlite_version(linked: i32) -> Result<(), Error> {
+    if TESTED_SQLITE.contains(&linked) { Ok(()) } else { Err(Error::UnsupportedSqlite { linked }) }
+}
+
+/// Checks the SQLite linked into this process. Runs for every database
+/// created; it costs one call that returns a constant.
+fn check_linked_sqlite() -> Result<(), Error> {
+    #[cfg(feature = "experimental")]
+    if std::env::var_os("FORKLITE_ANY_SQLITE").is_some_and(|value| value != "0") {
+        return Ok(());
+    }
+    // SAFETY: takes no argument and returns a constant of the library.
+    check_sqlite_version(unsafe { ffi::sqlite3_libversion_number() })
 }
 
 fn schema_cookie(table: &PageTable) -> u32 {
@@ -302,6 +340,18 @@ pub enum Error {
     TooLarge,
     /// Reading or writing a database file failed.
     Io(std::io::Error),
+    /// The SQLite linked into this process is not a version this release of
+    /// the crate was tested with, so no database is created.
+    ///
+    /// This cannot happen with the SQLite that `rusqlite`'s `bundled`
+    /// feature compiles in at the version this crate was released against.
+    /// It happens when the build links another SQLite: a system library
+    /// (`LIBSQLITE3_SYS_USE_PKG_CONFIG`), or a later `libsqlite3-sys` that
+    /// bundles a newer one.
+    UnsupportedSqlite {
+        /// What `sqlite3_libversion_number` returned, for example `3056000`.
+        linked: i32,
+    },
 }
 
 impl fmt::Display for Error {
@@ -314,6 +364,15 @@ impl fmt::Display for Error {
             Error::InvalidImage(why) => write!(f, "invalid database image: {why}"),
             Error::TooLarge => write!(f, "database exceeds the maximum size of 512 GiB"),
             Error::Io(e) => write!(f, "io: {e}"),
+            Error::UnsupportedSqlite { linked } => write!(
+                f,
+                "this release of forklite was tested with SQLite {} to {} and refuses to run \
+                 on the linked SQLite {}; use the SQLite that rusqlite bundles, or a forklite \
+                 release tested with that version",
+                sqlite_version_text(*TESTED_SQLITE.start()),
+                sqlite_version_text(*TESTED_SQLITE.end()),
+                sqlite_version_text(*linked),
+            ),
         }
     }
 }
@@ -528,7 +587,16 @@ impl Shared {
                         std::ptr::null_mut(),
                     )
                 };
-                debug_assert_eq!(rc, ffi::SQLITE_OK);
+                if rc != ffi::SQLITE_OK {
+                    // A SQLite that does not know the opcode passes it to the
+                    // VFS, which answers SQLITE_NOTFOUND. The connection may
+                    // still hold pages of the snapshot it served before, so
+                    // it must not run anything: dropping the lease closes it.
+                    return Err(Error::Sqlite(rusqlite::Error::SqliteFailure(
+                        ffi::Error::new(rc),
+                        Some("could not purge the page cache of a reused connection".to_owned()),
+                    )));
+                }
             }
             let reload = match experiment.schema_identity {
                 SchemaIdentity::AlwaysReload => true,
@@ -568,8 +636,9 @@ impl Shared {
         if schema_cookie(&lease.file.table.lock()) != lease.cookie {
             return;
         }
-        // An idle connection must not keep any snapshot's pages alive.
-        lease.file.rebind(PageTable::new(), true);
+        // An idle connection must not keep any snapshot's pages alive. The
+        // cache is purged at checkout, whichever way is configured.
+        lease.file.rebind(PageTable::new(), false);
         let evicted = {
             let mut idle = self.pool.idle.lock();
             let evicted = (idle.len() >= self.pool.capacity).then(|| idle.remove(0));
@@ -634,6 +703,7 @@ impl Db {
     }
 
     fn with_table(mut table: PageTable, opts: Options) -> Result<Db, Error> {
+        check_linked_sqlite()?;
         vfs::register().map_err(|rc| {
             Error::Sqlite(rusqlite::Error::SqliteFailure(
                 ffi::Error::new(rc),
@@ -912,5 +982,43 @@ impl Fork {
 impl Drop for Fork {
     fn drop(&mut self) {
         LIVE_FORKS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_sqlite_compiled_in_is_a_tested_version() {
+        // SAFETY: takes no argument and returns a constant of the library.
+        let linked = unsafe { ffi::sqlite3_libversion_number() };
+        // Neither holds in a run against another SQLite, which sets
+        // FORKLITE_ANY_SQLITE to get past the check.
+        if std::env::var_os("FORKLITE_ANY_SQLITE").is_none() {
+            assert!(check_sqlite_version(linked).is_ok(), "linked SQLite is {linked}");
+            // The header the bindings were made from and the library agree.
+            assert_eq!(linked, ffi::SQLITE_VERSION_NUMBER);
+        }
+    }
+
+    #[test]
+    fn versions_outside_the_tested_range_are_refused() {
+        for linked in [3_054_999, 3_056_000, 3_050_004, 4_000_000, 0] {
+            match check_sqlite_version(linked) {
+                Err(Error::UnsupportedSqlite { linked: reported }) => assert_eq!(reported, linked),
+                other => panic!("{linked} gave {other:?}"),
+            }
+        }
+        for linked in [3_055_000, 3_055_001, 3_055_999] {
+            assert!(check_sqlite_version(linked).is_ok(), "{linked}");
+        }
+    }
+
+    #[test]
+    fn the_error_names_both_versions() {
+        let message = Error::UnsupportedSqlite { linked: 3_056_001 }.to_string();
+        assert!(message.contains("3.55.0"), "{message}");
+        assert!(message.contains("3.56.1"), "{message}");
     }
 }

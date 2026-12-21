@@ -89,11 +89,26 @@ flowchart TD
 file holds no lock, it is in autocommit mode, no statement is running, and it
 has no attached database and no temporary objects. Otherwise it is closed.
 
-**Page cache.** SQLite revalidates its page cache when a connection goes from
-no lock to a shared lock, by reading 16 bytes at offset 24 of the file. After
-a connection is re-pointed, the VFS answers the next such read with a value
-that cannot match, and SQLite drops its cache. The official
-`SQLITE_FCNTL_RESET_CACHE` does the same at the same speed.
+**Page cache.** After a connection is re-pointed, the library purges its
+page cache with `SQLITE_FCNTL_RESET_CACHE`, the file control SQLite documents
+for that. If the call fails the connection is closed and the caller gets the
+error. Up to 0.1.1 the library used another way, which passes the same tests
+at the same speed: SQLite revalidates its page cache when a connection goes
+from no lock to a shared lock, by reading 16 bytes at offset 24 of the file,
+and the VFS answered the next such read with a value that cannot match. That
+way rests on how the pager is written and not on anything SQLite documents,
+so it is now only one of the variants the test matrix compares.
+
+**Tested SQLite versions only.** The file control removes the dependence on
+the pager. What remains is in the next paragraph and in
+[correctness.md](correctness.md): when SQLite keeps a parsed schema and when
+it reads the file again are observed behaviour, established by tests on the
+versions they ran on. So a database is created only if the SQLite linked into
+the process is one of those versions (every patch release of 3.55 in this
+release); otherwise creation fails with `Error::UnsupportedSqlite`. The
+SQLite that `rusqlite` bundles at the released version is always in range.
+The check matters for a build that links a system SQLite or a later
+`libsqlite3-sys`.
 
 **Schema.** Dropping the page cache does not make SQLite parse the schema
 again; it keeps the schema it parsed until it sees another schema cookie, and

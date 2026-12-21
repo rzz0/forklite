@@ -23,6 +23,8 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       # The library as an application gets it: no feature turned on.
       - run: cargo clippy -p forklite --lib -- -D warnings
+      # Includes the variant matrix of docs/correctness.md, cell by cell
+      # against its record (tests/schema_reuse.rs).
       - run: cargo test --workspace
 
   fmt:

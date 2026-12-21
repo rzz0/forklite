@@ -18,12 +18,22 @@ there. The matrix in `tests/schema_reuse.rs` needs the `experimental`
 feature, which only the repository turns on, so the published crate skips
 that file.
 
+`cargo test` compares every cell of the variant matrix with its record
+(`variant_matrix_matches_the_record`), the cells that are meant to fail
+included. If a change moves a cell, either the change is wrong or the record
+in `tests/schema_reuse.rs` and [docs/correctness.md](docs/correctness.md)
+has to change with it, with the reason.
+
 Longer runs:
 
 ```sh
 cargo test -p forklite --test differential -- --ignored
 cargo test -p forklite --release --test schema_reuse variant_matrix -- --ignored --nocapture
 ```
+
+The first one takes its seeds from `FORKLITE_FIRST_SEED` (64 seeds from that
+number; 1000 if unset). A failure prints its seed. A nightly job runs it with
+new seeds (`.github/workflows/scheduled.yml`).
 
 ## Changes to connection reuse
 
@@ -39,8 +49,21 @@ compares, some of them incorrect on purpose, are behind the cargo feature
 
 ## Upgrading SQLite
 
-Cache invalidation depends on how SQLite's pager revalidates its cache. After
-changing the `rusqlite` or `libsqlite3-sys` version, run every suite above.
+Connection reuse depends in part on behaviour SQLite does not document
+([docs/correctness.md](docs/correctness.md), assumptions A1 to A3). The
+library therefore accepts only the SQLite versions in `TESTED_SQLITE`
+(`forklite/src/db.rs`) and fails with `Error::UnsupportedSqlite` on any
+other. To accept a new version:
+
+1. Run every suite above against it, the two longer runs included. With the
+   cargo feature `experimental`, which the tests turn on, `FORKLITE_ANY_SQLITE=1`
+   gets past the version check.
+2. If every cell of the matrix is as recorded, widen `TESTED_SQLITE` and say
+   so in the changelog. If a cell moved, that is a finding: write it up in
+   `docs/correctness.md` before deciding anything.
+
+Two weekly jobs in `.github/workflows/scheduled.yml` do step 1 for the newest
+`libsqlite3-sys` that `cargo update` reaches and for SQLite trunk.
 
 ## Benchmarks
 

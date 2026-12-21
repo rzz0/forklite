@@ -1,0 +1,85 @@
+name: scheduled
+
+# Checks that do not belong on every push: a long random run, and SQLite
+# versions newer than the one the crate is released against.
+#
+# Reusing a connection for another snapshot rests partly on how SQLite
+# behaves and not on what it documents (docs/correctness.md, assumptions A1
+# to A3), so the library refuses to run on a version it was not tested with.
+# The weekly jobs are where a new version is tested first. When they pass on
+# a version outside the range, widen TESTED_SQLITE in forklite/src/db.rs and
+# release; when they fail, the failure is the finding.
+
+on:
+  schedule:
+    # Nightly.
+    - cron: "17 3 * * *"
+    # Weekly, on Mondays.
+    - cron: "23 4 * * 1"
+  # By hand: runs every job.
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  long-differential:
+    # 64 random histories against independent copies in stock SQLite, with
+    # seeds that change every night. A failure prints "seed N step M";
+    # FORKLITE_FIRST_SEED=N runs it again.
+    if: github.event.schedule != '23 4 * * 1'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Pick the seeds from the run number
+        run: echo "FORKLITE_FIRST_SEED=$((1000000 + GITHUB_RUN_NUMBER * 64))" >> "$GITHUB_ENV"
+      - run: >
+          cargo test -p forklite --release --test differential
+          ten_thousand_random_steps -- --ignored --nocapture
+
+  newest-bundled-sqlite:
+    # The newest libsqlite3-sys that the manifest accepts, and so the newest
+    # SQLite a user gets from `cargo update`. A rusqlite release with a new
+    # minor version is outside what `cargo update` reaches and needs a change
+    # to the manifest.
+    if: github.event.schedule != '17 3 * * *'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo update
+      - run: cargo tree -p forklite -i libsqlite3-sys --depth 0
+      # Every suite, the variant matrix included, whatever the version.
+      - run: cargo test -p forklite
+        env:
+          FORKLITE_ANY_SQLITE: 1
+      # Fails when that version is outside the range the library accepts,
+      # which means users who update are refused until a release widens it.
+      - run: cargo test -p forklite --lib the_sqlite_compiled_in_is_a_tested_version
+
+  sqlite-trunk:
+    # SQLite as it will be released next, built from the official mirror and
+    # linked in place of the bundled copy.
+    if: github.event.schedule != '17 3 * * *'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build SQLite trunk
+        run: |
+          git clone --depth 1 https://github.com/sqlite/sqlite "$RUNNER_TEMP/sqlite-src"
+          cd "$RUNNER_TEMP/sqlite-src"
+          git log -1 --format='SQLite trunk at %H, %cI'
+          ./configure --prefix="$RUNNER_TEMP/sqlite"
+          make -j"$(nproc)"
+          make install
+          echo "PKG_CONFIG_PATH=$RUNNER_TEMP/sqlite/lib/pkgconfig" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$RUNNER_TEMP/sqlite/lib" >> "$GITHUB_ENV"
+      - run: pkg-config --modversion sqlite3
+      - run: cargo test -p forklite
+        env:
+          # Makes libsqlite3-sys link the library pkg-config finds, although
+          # the manifest asks for the bundled one.
+          LIBSQLITE3_SYS_USE_PKG_CONFIG: 1
+          FORKLITE_ANY_SQLITE: 1

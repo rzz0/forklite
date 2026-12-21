@@ -25,6 +25,15 @@ Contents:
 - AMD Ryzen 5 5600X (6 cores, 12 threads), 32 GB RAM, Windows 11 build
   26300. rustc 1.100.1, MSVC target, release profile with thin LTO.
   `rusqlite` 0.44.0 with bundled SQLite 3.55.0.
+- Every number on this page was recorded with the library as of 0.1.1, whose
+  default purged the page cache with a forged change-counter read. The
+  default is now SQLite's `SQLITE_FCNTL_RESET_CACHE`. Where this page says
+  "forklite" or "library default" it means the former; the rows "forklite,
+  fcntl" in the [peer comparison](#comparison-with-vfsmvcc-of-ncrucesgo-sqlite3)
+  measure the latter on four datasets: throughput differs by at most 5.3%
+  and the p50 of an expansion by at most 7.3%, in both directions, which is
+  inside the 15% this page treats as noise. Nothing was measured again after
+  the change.
 - `bench/run_matrix.sh` ran the whole matrix three times. Every number
   below is the median of the three passes, with `[min .. max]` where the
   spread matters. Raw output is in `bench/results/run1.txt` to `run3.txt`,
@@ -352,7 +361,7 @@ timers.
 Frontier of 1,000 live nodes, 5 point reads and 2 single-row updates per
 transaction, 10 rounds of 8,000 steps. `new` opens a connection per step,
 `reload` reuses the connection and discards its parsed schema, `reuse` is the
-library default. Mean nanoseconds per step, 100 MB with 20 tables:
+library default of 0.1.1. Mean nanoseconds per step, 100 MB with 20 tables:
 
 | Phase | new | reload | reuse |
 |---|---|---|---|
@@ -652,9 +661,9 @@ cost of opening connections and is not a proposal for that package.
 
 | Engine | What it is |
 |---|---|
-| forklite | This crate, pooled connections (the default) |
+| forklite | This crate, pooled connections, cache purged by the forged change-counter read (the default of 0.1.1) |
 | forklite, pool 0 | A new connection for every expansion |
-| forklite, fcntl | Pooled; the page cache is purged with SQLite's own `SQLITE_FCNTL_RESET_CACHE` instead of the forged change-counter read |
+| forklite, fcntl | Pooled; the page cache is purged with SQLite's own `SQLITE_FCNTL_RESET_CACHE` instead of the forged change-counter read (the default since) |
 | ncruces | `go-sqlite3` v0.39.0 `vfs/mvcc` as shipped. One expansion: create a database from the parent snapshot, open a connection, run the transaction, take a snapshot, close |
 | ncruces + reuse | A copy of that file system with one added function, `Reset`, that swaps the contents of an open database. One connection serves every expansion and purges its cache with `SQLITE_FCNTL_RESET_CACHE`. **Not the peer as shipped** |
 
@@ -763,7 +772,7 @@ run alternately:
   the more it is worth, because what is saved is the schema load.
 - **The forged change-counter read buys nothing over
   `SQLITE_FCNTL_RESET_CACHE`.** Both give the same speed and pass the same
-  tests.
+  tests. The library has used the file control by default since.
 - **The remaining gap on writes belongs to the two builds of SQLite**
   (native C against SQLite translated to Go), not to the storage layers:
   stock in-memory SQLite shows the same gap with neither layer (table
