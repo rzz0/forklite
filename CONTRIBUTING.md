@@ -101,6 +101,11 @@ could find that still fails and writes the seed to
 `forklite/proptest-regressions/model.txt`. Commit that file with the fix: every
 later run replays it first.
 
+`tests/model_concurrent.rs` is the same idea under threads: each thread keeps
+its own copy of the model, so what it must see does not depend on the
+interleaving. It runs in every `cargo test`, and under ThreadSanitizer in CI
+(`cargo xtask tsan`, Linux only).
+
 `tests/cost.rs` checks what operations cost on counters, not on a clock:
 pages and tree nodes alive, connections opened, pages read through the VFS.
 The last two are counted only with the cargo feature `probe`, so a plain
@@ -113,7 +118,8 @@ pull request.
 
 `forklite/src/db.rs` and `forklite/src/ffi/vfs.rs` decide when a pooled
 connection may serve a snapshot. A change there must keep
-`tests/schema_reuse.rs`, `tests/differential.rs` and `tests/model.rs` passing,
+`tests/schema_reuse.rs`, `tests/differential.rs`, `tests/model.rs` and
+`tests/model_concurrent.rs` passing,
 and a new way to
 make a reused connection differ from an independent copy should come with a
 scenario in `tests/schema_reuse.rs`. A new mechanism comes with a variant of
