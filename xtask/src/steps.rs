@@ -21,6 +21,14 @@ macro_rules! msrv {
     };
 }
 
+/// The version of cargo-deny that reads `deny.toml`, named here and nowhere
+/// else. The `deny` command installs it when it is not there.
+macro_rules! cargo_deny {
+    () => {
+        "0.22.3"
+    };
+}
+
 #[cfg(test)]
 pub const MSRV: &str = msrv!();
 const SANITIZER_TARGET: &str = "x86_64-unknown-linux-gnu";
@@ -44,12 +52,16 @@ pub enum Mode {
     /// ThreadSanitizer over the tests that use several threads. SQLite is C
     /// and is not instrumented, so this checks the Rust side.
     Tsan,
+    /// The dependencies against `deny.toml`: known advisories, licences,
+    /// where a crate comes from, and two versions of one crate. It reads the
+    /// advisory database from the network.
+    Deny,
 }
 
 impl Mode {
     #[cfg(test)]
-    pub const ALL: [Mode; 6] =
-        [Mode::Fast, Mode::Full, Mode::Msrv, Mode::Miri, Mode::Asan, Mode::Tsan];
+    pub const ALL: [Mode; 7] =
+        [Mode::Fast, Mode::Full, Mode::Msrv, Mode::Miri, Mode::Asan, Mode::Tsan, Mode::Deny];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -59,6 +71,7 @@ impl Mode {
             Mode::Miri => "miri",
             Mode::Asan => "asan",
             Mode::Tsan => "tsan",
+            Mode::Deny => "deny",
         }
     }
 
@@ -314,6 +327,34 @@ pub fn all() -> Vec<Step> {
             },
             modes: &[Mode::Tsan],
         },
+        Step {
+            // Does nothing when this version is already installed. A first
+            // install compiles the tool, which takes minutes.
+            name: "deny-tool",
+            action: command(&[
+                "cargo",
+                "install",
+                "cargo-deny",
+                "--locked",
+                "--version",
+                cargo_deny!(),
+            ]),
+            modes: &[Mode::Deny],
+        },
+        Step {
+            name: "deny",
+            action: command(&[
+                "cargo",
+                "deny",
+                "--locked",
+                "check",
+                "advisories",
+                "bans",
+                "licenses",
+                "sources",
+            ]),
+            modes: &[Mode::Deny],
+        },
     ]
 }
 
@@ -404,7 +445,7 @@ mod tests {
                 assert!(why.contains(mode.name()) && why.contains(os), "{why}");
             }
         }
-        for mode in [Mode::Fast, Mode::Full, Mode::Msrv, Mode::Miri] {
+        for mode in [Mode::Fast, Mode::Full, Mode::Msrv, Mode::Miri, Mode::Deny] {
             assert!(mode.unsupported("windows", "x86_64").is_none(), "{}", mode.name());
         }
     }

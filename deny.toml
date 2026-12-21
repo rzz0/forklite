@@ -1,0 +1,53 @@
+# What a dependency of this workspace must be. `cargo xtask deny` (`just deny`)
+# checks every crate in Cargo.lock against this file, with the version of
+# cargo-deny that xtask/src/steps.rs names.
+#
+# A new dependency needs the owner's yes before this file is touched
+# (CLAUDE.md). An entry added to an `allow`, `skip` or `ignore` list says why
+# in a comment.
+
+[graph]
+# Every feature of every member, on every target, so that a crate used only
+# on one system or behind one feature is checked too.
+all-features = true
+
+[advisories]
+version = 2
+# A crate with an advisory in the RustSec database fails the check, and so
+# does one whose version was yanked from crates.io.
+yanked = "deny"
+ignore = []
+
+[licenses]
+version = 2
+# The licences the dependencies carry today. The library itself is
+# `MIT OR Apache-2.0`; anything that would add a condition to that is not here.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    # foldhash, the hasher under rusqlite's statement cache. Permissive: it
+    # asks that altered source be marked as altered.
+    "Zlib",
+    # unicode-ident, under the derive macros of the build. Its tables come
+    # from the Unicode data files, which carry this licence.
+    "Unicode-3.0",
+]
+confidence-threshold = 0.93
+
+[bans]
+# One version of each crate. Two versions of one crate are two copies of its
+# code and, for a crate that links C, possibly two copies of the C library.
+multiple-versions = "deny"
+# A dependency says which versions it accepts. The members of the workspace
+# name each other by path, which is not a wildcard.
+wildcards = "deny"
+allow-wildcard-paths = true
+highlight = "all"
+skip = []
+
+[sources]
+# crates.io and nothing else: no git dependency, no other registry.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

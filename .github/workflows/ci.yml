@@ -79,6 +79,17 @@ jobs:
       - run: sudo sysctl vm.mmap_rnd_bits=28
       - run: cargo xtask tsan
 
+  deny:
+    # `just deny`: every dependency in Cargo.lock against deny.toml. No known
+    # advisory, a licence on the list, crates.io as the only source, one
+    # version of each crate. The command installs the version of cargo-deny
+    # that xtask/src/steps.rs names, which compiles it: minutes.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - run: rustup toolchain install
+      - run: cargo xtask deny
+
   guard:
     # `cargo xtask guard-pr`: every commit of a pull request is the owner's
     # alone, and a pull request that touches a path of
@@ -110,7 +121,7 @@ jobs:
     # abandoned, or any result it adds later, fails. A test in xtask/ holds
     # `needs` equal to the list of the other jobs.
     if: always()
-    needs: [verify, msrv, miri, asan, tsan, guard]
+    needs: [verify, msrv, miri, asan, tsan, deny, guard]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
