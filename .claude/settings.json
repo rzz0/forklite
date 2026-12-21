@@ -36,7 +36,7 @@
             "type": "command",
             "shell": "bash",
             "timeout": 120,
-            "command": "cargo run --quiet --manifest-path \"${CLAUDE_PROJECT_DIR}/xtask/Cargo.toml\" -- guard-bash || exit 2"
+            "command": "cargo run --quiet --manifest-path \"${CLAUDE_PROJECT_DIR}/xtask/Cargo.toml\" --target-dir \"${CLAUDE_PROJECT_DIR}/target/hooks\" -- guard-bash || exit 2"
           }
         ]
       }
@@ -48,7 +48,7 @@
             "type": "command",
             "shell": "bash",
             "timeout": 600,
-            "command": "cargo run --quiet --manifest-path \"${CLAUDE_PROJECT_DIR}/xtask/Cargo.toml\" -- stop-hook"
+            "command": "cargo run --quiet --manifest-path \"${CLAUDE_PROJECT_DIR}/xtask/Cargo.toml\" --target-dir \"${CLAUDE_PROJECT_DIR}/target/hooks\" -- stop-hook"
           }
         ]
       }
