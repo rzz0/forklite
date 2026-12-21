@@ -160,29 +160,36 @@ pub fn all() -> Vec<Step> {
         },
         Step {
             // Unit tests and the integration files that finish in seconds.
-            // The full run replaces this step with every test.
+            // The full run replaces this step with every test. The model
+            // oracle runs 16 of its random cases here and 256 there; no
+            // other test reads `PROPTEST_CASES`.
             name: "test-quick",
-            action: command(&[
-                "cargo",
-                "test",
-                "--locked",
-                "-p",
-                "forklite",
-                "-p",
-                "xtask",
-                "--lib",
-                "--bins",
-                "--test",
-                "smoke",
-                "--test",
-                "pool",
-                "--test",
-                "promotion",
-                "--test",
-                "leak",
-                "--test",
-                "policy",
-            ]),
+            action: Action::Command {
+                argv: &[
+                    "cargo",
+                    "test",
+                    "--locked",
+                    "-p",
+                    "forklite",
+                    "-p",
+                    "xtask",
+                    "--lib",
+                    "--bins",
+                    "--test",
+                    "smoke",
+                    "--test",
+                    "pool",
+                    "--test",
+                    "promotion",
+                    "--test",
+                    "leak",
+                    "--test",
+                    "policy",
+                    "--test",
+                    "model",
+                ],
+                env: &[("PROPTEST_CASES", "16")],
+            },
             modes: &[Mode::Fast],
         },
         Step {

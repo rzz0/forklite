@@ -116,6 +116,7 @@ cannot detect it.
 | Suite | What it checks |
 |---|---|
 | `tests/differential.rs` | random SQL against each fork and against a twin made by a real copy; 10,240 random steps in the long run. Removing either the cache invalidation or the clean-connection check makes it fail |
+| `tests/model.rs` | random lists of the public operations against the same twins: `apply` that succeeds and that fails, `read` that writes and leaves its connection dirty, forks kept open with transactions left open on them, snapshots and forks of forks, `promote`, `compare_and_promote`, export and import. A failure shrinks to the operations that cause it and its seed is recorded in `proptest-regressions/model.txt`. 256 cases, 16 in the quick verification |
 | `tests/schema_reuse.rs` | trees of branches whose schemas diverge, compared node by node with independent copies: statement results, schema rows, table contents, `PRAGMA integrity_check`; pools of 0, 1 and 16 |
 | `tests/pool.rs`, `promotion.rs`, `stress.rs`, `leak.rs`, `smoke.rs` | pool rules, head promotion, 12-thread stress, live-object counters back to zero, API basics |
 | unit tests in `page_table.rs` | the tree against a plain vector model; also run under Miri |
