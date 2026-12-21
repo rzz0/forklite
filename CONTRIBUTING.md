@@ -62,6 +62,25 @@ library: the crate denies `unsafe_code`, that module lifts it, and
 `tests/policy.rs` reads every source file of the repository and fails when
 the keyword is in a file it does not list.
 
+A new check is worth something only if it fails without the change it is
+for. `cargo xtask prove` shows that: it runs a check on a copy of the working
+tree in which the named paths are as they were at a commit, where the check
+must fail, and on the working tree, where it must pass.
+
+```sh
+cargo xtask prove --base <commit> --without forklite/src/page_table.rs -- \
+    cargo clippy -p forklite --lib --locked -- -D warnings
+```
+
+It says `PROVED` only for red then green. Read the first output too: it must
+be red because of the fault, and a test that left the copy together with the
+fix matches nothing and passes.
+
+For Claude Code, `.claude/skills/` holds three procedures: `verify` runs the
+verification and reports its evidence file, `harden` turns a mistake into a
+check and proves it, and `pr`, which only a person starts, opens a pull
+request with the evidence in its description. None of them merges.
+
 The full run also packs the crate as crates.io receives it, unpacks it outside
 the workspace and runs its tests there. The matrix in `tests/schema_reuse.rs`
 needs the `experimental` feature, which only the repository turns on, so the
