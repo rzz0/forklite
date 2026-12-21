@@ -24,6 +24,12 @@ its exit code and time, and the end of the output of any that failed.
 `just evidence` prints that file. The steps are listed in
 `xtask/src/steps.rs`, and the full run needs `tar`.
 
+CI runs `just evidence` on Linux, macOS and Windows, and four slower checks
+that have recipes of their own: `just msrv`, `just miri`, `just asan` and
+`just tsan`. rustup installs the toolchain each of them needs. The two
+sanitizers run on Linux x86-64 only, and say so elsewhere instead of passing.
+A job named `gate` succeeds only when every other job did.
+
 The full run also packs the crate as crates.io receives it, unpacks it outside
 the workspace and runs its tests there. The matrix in `tests/schema_reuse.rs`
 needs the `experimental` feature, which only the repository turns on, so the

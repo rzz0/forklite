@@ -5,98 +5,86 @@ on:
     branches: [main]
   pull_request:
 
-env:
-  CARGO_TERM_COLOR: always
-  # The nightly that Miri and the sanitizers run on. Stable comes from
-  # rust-toolchain.toml; `cargo +name` takes precedence over that file.
-  NIGHTLY: nightly-2026-12-20
+# Nothing here publishes or writes to the repository.
+permissions:
+  contents: read
 
+# A new push to a pull request replaces the run of the push before it.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# Every job runs a command of xtask/, the same one a contributor runs through
+# the justfile. What each command does is in xtask/src/steps.rs.
 jobs:
-  test:
+  verify:
+    # `just evidence`: the format check, the lints, every test, the long
+    # random run, the docs, and the crate as crates.io receives it, on the
+    # toolchain that rust-toolchain.toml pins.
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - name: Install the toolchain that rust-toolchain.toml pins
-        run: |
-          rustup toolchain install
-          cargo --version
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      # The library as an application gets it: no feature turned on.
-      - run: cargo clippy -p forklite --lib -- -D warnings
-      - run: cargo test --workspace
-
-  fmt:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install the toolchain that rust-toolchain.toml pins
-        run: |
-          rustup toolchain install
-          cargo --version
-      - run: cargo fmt --all -- --check
-
-  package:
-    # The crate as crates.io receives it: unpacked outside the workspace, it
-    # builds, and the tests and README examples it ships with pass.
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install the toolchain that rust-toolchain.toml pins
-        run: |
-          rustup toolchain install
-          cargo --version
-      - run: cargo package -p forklite --locked
-      - run: tar -xzf target/package/forklite-*.crate -C "$RUNNER_TEMP"
-      - run: cargo test --manifest-path "$(echo "$RUNNER_TEMP"/forklite-*/Cargo.toml)"
-      - run: RUSTDOCFLAGS="-D warnings" cargo doc -p forklite --no-deps
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - run: rustup toolchain install
+      - run: cargo xtask evidence
+      - name: Show the evidence file on the run's page
+        if: always()
+        shell: bash
+        run: cat target/verify/evidence.md >> "$GITHUB_STEP_SUMMARY"
 
   msrv:
-    # The library builds with the oldest toolchain the manifest declares.
+    # `just msrv`: the library builds with the oldest toolchain the manifest
+    # declares.
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - run: rustup toolchain install 1.95 --profile minimal
-      - run: cargo +1.95 --version
-      - run: cargo +1.95 check -p forklite --lib --locked
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - run: rustup toolchain install
+      - run: cargo xtask msrv
 
   miri:
-    # The page table is pure safe Rust; Miri checks it for undefined
-    # behaviour. The property test is skipped because it is too slow there.
+    # `just miri`: the page table is pure safe Rust; Miri checks it for
+    # undefined behaviour.
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - run: rustup toolchain install "$NIGHTLY" --profile minimal --component miri
-      - run: cargo "+$NIGHTLY" miri test -p forklite --lib page_table -- --skip matches_a_plain_vector_model
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - run: rustup toolchain install
+      - run: cargo xtask miri
 
   asan:
-    # AddressSanitizer over the Rust side of the VFS shim and the tests that
-    # drive SQLite through it.
+    # `just asan`: AddressSanitizer over the Rust side of the VFS shim and the
+    # tests that drive SQLite through it.
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - run: rustup toolchain install "$NIGHTLY" --profile minimal --component rust-src
-      - run: cargo "+$NIGHTLY" test -p forklite -Zbuild-std --target x86_64-unknown-linux-gnu
-        env:
-          RUSTFLAGS: -Zsanitizer=address
-          RUSTDOCFLAGS: -Zsanitizer=address
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - run: rustup toolchain install
+      - run: cargo xtask asan
 
   tsan:
-    # ThreadSanitizer over the tests that use several threads. SQLite itself
-    # is C and is not instrumented, so this checks the Rust side: the page
-    # table, the file registry, the pool and promotion.
+    # `just tsan`: ThreadSanitizer over the tests that use several threads.
+    # SQLite itself is C and is not instrumented, so this checks the Rust
+    # side: the page table, the file registry, the pool and promotion.
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - run: rustup toolchain install "$NIGHTLY" --profile minimal --component rust-src
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - run: rustup toolchain install
       # ThreadSanitizer cannot map its shadow memory with the runner's
       # default address-space randomisation.
       - run: sudo sysctl vm.mmap_rnd_bits=28
-      - run: >
-          cargo "+$NIGHTLY" test -p forklite -Zbuild-std --target x86_64-unknown-linux-gnu
-          --test stress --test promotion --test pool --test smoke
-        env:
-          RUSTFLAGS: -Zsanitizer=thread
+      - run: cargo xtask tsan
+
+  gate:
+    # The one check for branch protection to require. It passes only when
+    # every other job succeeded, so jobs can be added or renamed without the
+    # required check changing its name. A test in xtask/ holds `needs` equal
+    # to the list of the other jobs.
+    if: always()
+    needs: [verify, msrv, miri, asan, tsan]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Every other job succeeded
+        run: |
+          echo '${{ toJSON(needs) }}'
+          ${{ !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') && !contains(needs.*.result, 'skipped') }}
