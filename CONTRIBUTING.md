@@ -30,6 +30,15 @@ that have recipes of their own: `just msrv`, `just miri`, `just asan` and
 sanitizers run on Linux x86-64 only, and say so elsewhere instead of passing.
 A job named `gate` succeeds only when every other job did.
 
+A step is one commit, and a pull request carries one step or the steps of one
+block of work. The `guard` job fails on a commit not written by the
+repository's owner and on a `Co-authored-by` line. It also fails when the
+pull request touches a path listed in `.github/protected-paths.txt` (the
+workflows, `xtask`, the toolchain and lint configuration, the manifests, the
+unsafe code and the oracle tests) until the owner puts the label
+`owner-approved` on it. `cargo xtask guard-pr` shows what a branch touches
+before it is pushed.
+
 The full run also packs the crate as crates.io receives it, unpacks it outside
 the workspace and runs its tests there. The matrix in `tests/schema_reuse.rs`
 needs the `experimental` feature, which only the repository turns on, so the

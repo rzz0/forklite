@@ -27,10 +27,15 @@ That reuse is the delicate part: a wrong change still passes
 
 ## How a change lands
 
-- One step, one branch from `main`, one commit, one pull request.
+- One step, one commit. A pull request is a branch from `main` with one
+  step, or the steps of one block of the plan, each verified before the
+  next is started.
 - `main` changes only through a pull request, merged by rebase.
 - The owner is the only author. No co-author line in a commit and no
   "generated with" line in a pull request.
+- A pull request that touches a path of `.github/protected-paths.txt` waits
+  for the owner's `owner-approved` label. `cargo xtask guard-pr` lists what a
+  branch touches; say so in the pull request, and do not set the label.
 - Releases, tags, publishing a package, repository settings and cloud
   resources are the owner's acts. Ask; do not do them.
 - `.claude/settings.json` runs `cargo xtask guard-bash` before every shell

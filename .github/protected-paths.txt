@@ -1,0 +1,50 @@
+# Paths a pull request does not change without the owner.
+#
+# A pull request that touches one of these fails the `guard` job until the
+# owner puts the label `owner-approved` on it. `cargo xtask guard-pr` reads
+# this file; xtask/src/guard_pr.rs says how a pattern matches: from the root
+# of the repository, `**` for any number of directories, `*` inside one name.
+#
+# The reasoning: these are the checks themselves, the manifests where a
+# dependency or a feature enters, and the oracle tests where a red run can be
+# made green without fixing anything. The rest of the library and new test
+# files are free.
+
+# The gate: workflows, templates, this list.
+.github/**
+
+# What an agent is told and what it is stopped from doing.
+.claude/**
+CLAUDE.md
+
+# The commands that check a change.
+justfile
+xtask/**
+selftest/**
+
+# The toolchain and the lint configuration.
+rust-toolchain.toml
+rustfmt.toml
+clippy.toml
+deny.toml
+.cargo/**
+
+# Where a dependency or a feature enters.
+**/Cargo.toml
+**/Cargo.lock
+python/pyproject.toml
+
+# The unsafe code. `vfs.rs` holds it until it moves under `ffi/`.
+forklite/src/vfs.rs
+forklite/src/ffi/**
+
+# The oracles and what they recorded.
+forklite/tests/differential.rs
+forklite/tests/schema_reuse.rs
+forklite/tests/model.rs
+forklite/tests/faults.rs
+forklite/tests/cost.rs
+forklite/tests/policy.rs
+forklite/tests/common/**
+forklite/proptest-regressions/**
+fuzz/**
