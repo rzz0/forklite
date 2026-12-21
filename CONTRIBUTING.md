@@ -49,6 +49,11 @@ connection outside `open_connection`, reading the environment, touching a
 file outside import and export. A site that must make one of those calls
 says so with `#[expect(clippy::disallowed_methods, reason = "...")]`.
 
+`unsafe` is written under `forklite/src/ffi/` and nowhere else in the
+library: the crate denies `unsafe_code`, that module lifts it, and
+`tests/policy.rs` reads every source file of the repository and fails when
+the keyword is in a file it does not list.
+
 The full run also packs the crate as crates.io receives it, unpacks it outside
 the workspace and runs its tests there. The matrix in `tests/schema_reuse.rs`
 needs the `experimental` feature, which only the repository turns on, so the
@@ -63,7 +68,7 @@ cargo test -p forklite --release --test schema_reuse variant_matrix -- --ignored
 
 ## Changes to connection reuse
 
-`forklite/src/db.rs` and `forklite/src/vfs.rs` decide when a pooled
+`forklite/src/db.rs` and `forklite/src/ffi/vfs.rs` decide when a pooled
 connection may serve a snapshot. A change there must keep
 `tests/schema_reuse.rs` and `tests/differential.rs` passing, and a new way to
 make a reused connection differ from an independent copy should come with a

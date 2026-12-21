@@ -29,6 +29,9 @@
 //! ```
 
 #![warn(missing_docs)]
+// `unsafe` is written in the `ffi` module and nowhere else: that module
+// lifts this lint, and `tests/policy.rs` holds every other file to it.
+#![deny(unsafe_code)]
 // What the library must not do, as errors under clippy. The levels are set
 // here, and not in a `[lints]` table of the manifest, because a table also
 // covers the tests and the examples, which unwrap and print on purpose.
@@ -53,10 +56,10 @@
 )]
 
 mod db;
+mod ffi;
 pub mod page_table;
 #[doc(hidden)]
 pub mod probe;
-mod vfs;
 
 #[cfg(feature = "experimental")]
 #[doc(hidden)]

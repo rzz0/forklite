@@ -37,8 +37,7 @@ python/pyproject.toml
 # The lint levels of the library and its public surface.
 forklite/src/lib.rs
 
-# The unsafe code. `vfs.rs` holds it until it moves under `ffi/`.
-forklite/src/vfs.rs
+# The unsafe code.
 forklite/src/ffi/**
 
 # The oracles and what they recorded.

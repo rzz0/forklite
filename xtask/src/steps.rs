@@ -167,6 +167,8 @@ pub fn all() -> Vec<Step> {
                 "promotion",
                 "--test",
                 "leak",
+                "--test",
+                "policy",
             ]),
             modes: &[Mode::Fast],
         },

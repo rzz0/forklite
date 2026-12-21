@@ -4,6 +4,8 @@
 //! here and not in a shell script, so that it behaves the same on Windows and
 //! on Linux. The crate uses only `std`.
 
+#![forbid(unsafe_code)]
+
 mod evidence;
 mod guard;
 mod guard_pr;
