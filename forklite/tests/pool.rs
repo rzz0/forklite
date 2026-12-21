@@ -232,3 +232,67 @@ fn a_failing_connect_hook_fails_the_fork() -> Result<(), Error> {
     assert_eq!(db.stats().live_forks, 0);
     Ok(())
 }
+
+/// `Snapshot::begin` hands the transaction out instead of taking a closure.
+/// It must commit to a new snapshot, keep nothing when dropped, and give the
+/// connection back either way.
+#[test]
+fn a_handed_out_transaction_commits_or_keeps_nothing() -> Result<(), Error> {
+    let (db, base) = db_with_pool(4)?;
+    assert_eq!(db.stats().pooled_connections, 1);
+
+    let tx = base.begin()?;
+    assert_eq!(db.stats().pooled_connections, 0, "the transaction holds the connection");
+    tx.conn().execute("UPDATE t SET v = v + 1", [])?;
+    let child = tx.commit()?;
+    assert_eq!(sum(&child)?, 63);
+    assert_eq!(sum(&base)?, 60);
+    assert_eq!(db.stats().pooled_connections, 1);
+
+    let tx = base.begin()?;
+    tx.conn().execute("DELETE FROM t", [])?;
+    drop(tx);
+    assert_eq!(sum(&base)?, 60);
+    assert_eq!(db.stats().pooled_connections, 1);
+
+    // A statement that fails leaves the transaction usable, as in SQLite.
+    let tx = base.begin()?;
+    assert!(tx.conn().execute("INSERT INTO t VALUES (1, 0)", []).is_err());
+    tx.conn().execute("INSERT INTO t VALUES (4, 40)", [])?;
+    assert_eq!(sum(&tx.commit()?)?, 100);
+
+    // The caller ended the transaction behind the library's back: there is
+    // nothing to commit, so nothing is kept.
+    let tx = base.begin()?;
+    tx.conn().execute_batch("DELETE FROM t; COMMIT")?;
+    assert!(tx.commit().is_err());
+    assert_eq!(sum(&base)?, 60);
+    Ok(())
+}
+
+/// The counters say whether the pool is doing anything.
+#[test]
+fn stats_count_opened_reused_and_discarded_connections() -> Result<(), Error> {
+    let (db, base) = db_with_pool(4)?;
+    let before = db.stats();
+    assert_eq!((before.pool_opened, before.pool_reused, before.pool_discarded), (1, 0, 0));
+    for _ in 0..5 {
+        sum(&base)?;
+    }
+    let after = db.stats();
+    assert_eq!((after.pool_opened, after.pool_reused, after.pool_discarded), (1, 5, 0));
+
+    // A temporary table makes the connection unfit for the next caller.
+    base.read(|c| c.execute_batch("CREATE TEMP TABLE scratch(x)"))?;
+    let after = db.stats();
+    assert_eq!((after.pool_opened, after.pool_reused, after.pool_discarded), (1, 6, 1));
+    sum(&base)?;
+    assert_eq!(db.stats().pool_opened, 2);
+
+    // Without a pool nothing is reused, and nothing counts as discarded.
+    let (db, base) = db_with_pool(0)?;
+    sum(&base)?;
+    let stats = db.stats();
+    assert_eq!((stats.pool_opened, stats.pool_reused, stats.pool_discarded), (2, 0, 0));
+    Ok(())
+}

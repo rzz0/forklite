@@ -36,6 +36,8 @@ pub mod page_table;
 pub mod probe;
 mod vfs;
 
+#[doc(hidden)]
+pub use db::OpenTransaction;
 #[cfg(feature = "experimental")]
 #[doc(hidden)]
 pub use db::{CacheReset, Experiment, SchemaIdentity};

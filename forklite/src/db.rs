@@ -314,6 +314,17 @@ pub struct Stats {
     pub promotions: u64,
     /// Idle connections waiting in this database's pool.
     pub pooled_connections: usize,
+    /// Times a pooled call on this database ([`Snapshot::apply`],
+    /// [`Snapshot::read`]) had to open a new connection.
+    pub pool_opened: u64,
+    /// Times a pooled call on this database was served by an idle
+    /// connection. Next to `pool_opened` this shows whether the pool helps.
+    pub pool_reused: u64,
+    /// Times a connection of this database was closed after a pooled call
+    /// because the call left it unfit for reuse: with temporary objects, an
+    /// attached database, an open transaction or a held lock, or after a
+    /// `read` that changed the schema.
+    pub pool_discarded: u64,
 }
 
 /// Memory a fork owns exclusively, which dropping it would free.
@@ -541,6 +552,9 @@ impl Lease {
 struct Pool {
     idle: Mutex<Vec<Lease>>,
     capacity: usize,
+    opened: AtomicU64,
+    reused: AtomicU64,
+    discarded: AtomicU64,
 }
 
 struct Shared {
@@ -567,6 +581,7 @@ impl Shared {
             at.map(|at| idle.swap_remove(at))
         };
         if let Some(mut lease) = pooled {
+            self.pool.reused.fetch_add(1, Ordering::Relaxed);
             {
                 let _probe = probe::span(Phase::Rebind);
                 lease
@@ -616,6 +631,7 @@ impl Shared {
             return Ok(lease);
         }
         let (conn, file, _) = open_connection(snapshot.table.clone(), &self.opts)?;
+        self.pool.opened.fetch_add(1, Ordering::Relaxed);
         Ok(Lease {
             conn,
             file,
@@ -627,13 +643,14 @@ impl Shared {
     /// Returns a connection for reuse, or closes it if it is not clean.
     fn checkin(&self, lease: Lease) {
         let _probe = probe::span(Phase::Checkin);
-        if self.pool.capacity == 0 || !lease.is_reusable() {
+        if self.pool.capacity == 0 {
             return;
         }
         // A `read` closure may have changed the schema; `apply` records such
         // a change in `freeze`. The connection then no longer matches the
         // schema id it is filed under.
-        if schema_cookie(&lease.file.table.lock()) != lease.cookie {
+        if !lease.is_reusable() || schema_cookie(&lease.file.table.lock()) != lease.cookie {
+            self.pool.discarded.fetch_add(1, Ordering::Relaxed);
             return;
         }
         // An idle connection must not keep any snapshot's pages alive. The
@@ -710,7 +727,13 @@ impl Db {
                 Some("could not register the forklite VFS".to_owned()),
             ))
         })?;
-        let pool = Pool { idle: Mutex::new(Vec::new()), capacity: opts.pool_size };
+        let pool = Pool {
+            idle: Mutex::new(Vec::new()),
+            capacity: opts.pool_size,
+            opened: AtomicU64::new(0),
+            reused: AtomicU64::new(0),
+            discarded: AtomicU64::new(0),
+        };
         let schema_id = match opts.experiment().schema_identity {
             SchemaIdentity::ContentHash => {
                 let (conn, _file, _id) = open_connection(table.clone(), &opts)?;
@@ -787,6 +810,9 @@ impl Db {
             live_forks: LIVE_FORKS.load(Ordering::Relaxed),
             promotions: self.inner.promotions.load(Ordering::Relaxed),
             pooled_connections: self.inner.shared.pool.idle.lock().len(),
+            pool_opened: self.inner.shared.pool.opened.load(Ordering::Relaxed),
+            pool_reused: self.inner.shared.pool.reused.load(Ordering::Relaxed),
+            pool_discarded: self.inner.shared.pool.discarded.load(Ordering::Relaxed),
         }
     }
 }
@@ -869,6 +895,24 @@ impl Snapshot {
         Ok(result?)
     }
 
+    /// Opens a transaction on a branch of this snapshot and hands it out,
+    /// for callers that cannot put their work in a closure. The connection
+    /// may be a reused one, as in [`Snapshot::apply`], and the same rule
+    /// holds: no change to connection settings.
+    ///
+    /// Not part of the stable API. The Python bindings are built on it.
+    /// Prefer [`Snapshot::apply`]: an [`OpenTransaction`] keeps a connection
+    /// out of the pool for as long as it lives.
+    #[doc(hidden)]
+    pub fn begin(&self) -> Result<OpenTransaction, Error> {
+        let lease = self.shared.checkout(self)?;
+        if let Err(e) = lease.conn.execute_batch("BEGIN") {
+            self.shared.checkin(lease);
+            return Err(Error::Sqlite(e));
+        }
+        Ok(OpenTransaction { lease: Some(lease), shared: self.shared.clone() })
+    }
+
     /// True when both snapshots are the same version.
     pub fn ptr_eq(&self, other: &Snapshot) -> bool {
         self.table.ptr_eq(&other.table)
@@ -893,6 +937,59 @@ impl Snapshot {
     pub fn export_file(&self, path: impl AsRef<Path>) -> Result<(), Error> {
         std::fs::write(path, self.export_bytes())?;
         Ok(())
+    }
+}
+
+/// A transaction in progress on a branch of a snapshot, from
+/// [`Snapshot::begin`]. Dropping it rolls back and keeps nothing.
+///
+/// Not part of the stable API.
+#[doc(hidden)]
+pub struct OpenTransaction {
+    // `None` only once `commit` or `drop` has taken it.
+    lease: Option<Lease>,
+    shared: Arc<Shared>,
+}
+
+impl OpenTransaction {
+    /// The connection the transaction runs on.
+    pub fn conn(&self) -> &Connection {
+        &self.lease.as_ref().expect("the lease is present until commit or drop").conn
+    }
+
+    /// Commits and returns the result as a snapshot. On failure nothing is
+    /// kept.
+    pub fn commit(mut self) -> Result<Snapshot, Error> {
+        let mut lease = self.lease.take().expect("the lease is present until commit or drop");
+        let outcome = lease
+            .conn
+            .execute_batch("COMMIT")
+            .map_err(Error::Sqlite)
+            .and_then(|()| lease.freeze(&self.shared));
+        if outcome.is_err() && !lease.conn.is_autocommit() {
+            // A failed COMMIT can leave the transaction open.
+            let _ = lease.conn.execute_batch("ROLLBACK");
+        }
+        // `checkin` keeps the connection only if all that left it clean.
+        self.shared.checkin(lease);
+        outcome
+    }
+}
+
+impl Drop for OpenTransaction {
+    fn drop(&mut self) {
+        if let Some(lease) = self.lease.take() {
+            if !lease.conn.is_autocommit() {
+                let _ = lease.conn.execute_batch("ROLLBACK");
+            }
+            self.shared.checkin(lease);
+        }
+    }
+}
+
+impl fmt::Debug for OpenTransaction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OpenTransaction").finish_non_exhaustive()
     }
 }
 

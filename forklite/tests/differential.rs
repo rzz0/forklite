@@ -213,8 +213,16 @@ impl Harness {
         twin.execute_batch("BEGIN").unwrap();
         let expected = run(&twin, &work);
         twin.execute_batch("COMMIT").unwrap();
-        let (outcome, snapshot) =
-            self.nodes[parent].snapshot.apply(|tx| Ok(run(tx, &work))).unwrap();
+        // Every third step goes through the transaction that is handed out
+        // instead of the closure. The choice does not use the generator, so
+        // the histories of the seeds are what they were.
+        let (outcome, snapshot) = if self.step.is_multiple_of(3) {
+            let tx = self.nodes[parent].snapshot.begin().unwrap();
+            let outcome = run(tx.conn(), &work);
+            (outcome, tx.commit().unwrap())
+        } else {
+            self.nodes[parent].snapshot.apply(|tx| Ok(run(tx, &work))).unwrap()
+        };
         self.same_outcome("apply", &outcome, &expected, &work);
         self.nodes.push(Node { snapshot, twin });
         self.verify(self.nodes.len() - 1);
@@ -224,7 +232,13 @@ impl Harness {
     fn discarded_work(&mut self, parent: usize, rng: &mut Rng) {
         let work = script(rng);
         let snapshot = &self.nodes[parent].snapshot;
-        if rng.chance(50) {
+        if self.step.is_multiple_of(4) {
+            // An open transaction that is dropped keeps nothing either.
+            rng.chance(50);
+            let tx = snapshot.begin().unwrap();
+            run(tx.conn(), &work);
+            drop(tx);
+        } else if rng.chance(50) {
             let failed = snapshot.apply(|tx| {
                 run(tx, &work);
                 tx.execute_batch("SELECT * FROM no_such_table")
