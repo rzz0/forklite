@@ -190,12 +190,22 @@ fn repo_root() -> PathBuf {
         .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
 }
 
+/// Where a run writes its logs and its evidence file. The run the stop hook
+/// starts has a directory of its own: it can start while a run by hand is
+/// still going, and each run clears its logs first.
+fn output_dir(root: &Path, mode: Mode, for_stop_hook: bool) -> PathBuf {
+    let verify = root.join("target").join("verify");
+    match mode {
+        Mode::Fast | Mode::Full if for_stop_hook => verify.join("stop-hook"),
+        Mode::Fast | Mode::Full => verify,
+        other => verify.join(other.name()),
+    }
+}
+
 fn verify(mode: Mode, print_evidence: bool) -> ExitCode {
     let root = repo_root();
-    let dir = match mode {
-        Mode::Fast | Mode::Full => root.join("target").join("verify"),
-        other => root.join("target").join("verify").join(other.name()),
-    };
+    let for_stop_hook = std::env::var_os(stop_hook::RUN_BY_HOOK).is_some();
+    let dir = output_dir(&root, mode, for_stop_hook);
     let logs = dir.join("logs");
     // Logs of an earlier run must not be mistaken for this one's.
     if logs.exists()
@@ -295,6 +305,24 @@ mod tests {
         }
         for bad in [&[][..], &["verify", "--fast"], &["verify", "--full", "x"], &["test"]] {
             assert!(parse(bad).is_none(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn no_two_kinds_of_run_share_an_output_directory() {
+        let root = Path::new("repo");
+        let mut seen = vec![output_dir(root, Mode::Fast, true)];
+        assert_eq!(seen[0], output_dir(root, Mode::Full, true));
+        // Both sizes of `verify` by hand share one, as before.
+        seen.push(output_dir(root, Mode::Fast, false));
+        assert_eq!(seen[1], output_dir(root, Mode::Full, false));
+        for mode in Mode::ALL {
+            if !matches!(mode, Mode::Fast | Mode::Full) {
+                seen.push(output_dir(root, mode, false));
+            }
+        }
+        for (index, dir) in seen.iter().enumerate() {
+            assert!(!seen[..index].contains(dir), "{} is used twice", dir.display());
         }
     }
 
