@@ -74,16 +74,18 @@ mod on {
 
     impl Drop for Span {
         fn drop(&mut self) {
-            let nanos = self.1.elapsed().as_nanos() as u64;
+            // Five centuries of nanoseconds fit; past that the sum stays
+            // at the largest value.
+            let nanos = u64::try_from(self.1.elapsed().as_nanos()).unwrap_or(u64::MAX);
             let at = self.0 as usize;
             NANOS.with(|cell| {
                 let mut all = cell.get();
-                all[at] += nanos;
+                all[at] = all[at].saturating_add(nanos);
                 cell.set(all);
             });
             CALLS.with(|cell| {
                 let mut all = cell.get();
-                all[at] += 1;
+                all[at] = all[at].saturating_add(1);
                 cell.set(all);
             });
         }

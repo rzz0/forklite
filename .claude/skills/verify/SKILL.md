@@ -26,7 +26,7 @@ a finding to report.
 
 Report from the evidence file, not from memory of the run.
 
-- The verdict line, verbatim (`PASSED: 7 of 7 steps` or `FAILED: ...`).
+- The verdict line, verbatim (`PASSED: 9 of 9 steps` or `FAILED: ...`).
 - The commit and the tree it ran on, and the line that says the working tree
   differs from the commit when it does.
 - On failure: the name of each failing step, its command as the file gives

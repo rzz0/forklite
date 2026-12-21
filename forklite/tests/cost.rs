@@ -1,0 +1,316 @@
+//! What an operation costs, counted and not timed.
+//!
+//! The library's promises about cost are about structure: a fork copies
+//! nothing, a step pays for what it changes, a read does not pay for the
+//! history behind its snapshot, and a pooled connection is opened once.
+//! A clock cannot check those on a shared machine. Counters can, and they
+//! give the same numbers on every machine: pages and tree nodes alive
+//! (`forklite::page_table`), connections opened and pages read through the
+//! VFS (`forklite::probe`, which counts only with the cargo feature `probe`).
+//!
+//! Every check runs on a small database and on one twenty times larger, with
+//! the same bounds: that is what "does not depend on the size" means here.
+//!
+//! One test, because the counters are process-wide or per thread.
+
+use forklite::page_table::{live_nodes, live_pages};
+use forklite::probe::{self, Phase};
+use forklite::{Db, Error, Fault, Options, Snapshot};
+
+/// `Err` says which promise about cost was broken, and by how much.
+type Check = Result<(), String>;
+
+macro_rules! ensure {
+    ($condition:expr, $($message:tt)+) => {
+        if !$condition {
+            return Err(format!($($message)+));
+        }
+    };
+}
+
+fn ok<T>(result: Result<T, Error>, what: &str) -> Result<T, String> {
+    result.map_err(|e| format!("{what} failed: {e}"))
+}
+
+/// Pages and tree nodes alive in the process, the idle connections of `db`
+/// left out: each waits bound to an empty file, which is one node and no
+/// page.
+fn alive(db: &Db) -> (usize, usize) {
+    (live_pages(), live_nodes() - db.stats().pooled_connections)
+}
+
+/// How many times `phase` ran on this thread since the last call of
+/// `forget` or of this function.
+fn count(phase: Phase) -> u64 {
+    probe::take().1[phase as usize]
+}
+
+fn forget() {
+    probe::take();
+}
+
+/// The levels of the page tree a write copies on its way down, at most:
+/// 512 GiB in 4 KiB pages, 512 to a node, is three levels.
+const LEVELS: usize = 3;
+
+/// A database with one table of `rows` rows of about 120 bytes, and its
+/// head.
+fn database(opts: &Options, rows: i64) -> Result<(Db, Snapshot), String> {
+    let db = ok(Db::new(opts.clone()), "Db::new")?;
+    let loaded = db.head().apply(|tx| {
+        tx.execute_batch("CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER, pad TEXT)")?;
+        let mut insert = tx.prepare("INSERT INTO t VALUES (?1, 0, ?2)")?;
+        for id in 1..=rows {
+            insert.execute((id, "z".repeat(100)))?;
+        }
+        Ok(())
+    });
+    let ((), base) = ok(loaded, "loading the table")?;
+    db.promote(&base);
+    Ok((db, base))
+}
+
+fn bump(snapshot: &Snapshot, id: i64) -> Result<Snapshot, String> {
+    let applied = snapshot.apply(|tx| tx.execute("UPDATE t SET v = v + 1 WHERE id = ?1", [id]));
+    let (changed, next) = ok(applied, "a one-row step")?;
+    ensure!(changed == 1, "a one-row step changed {changed} rows");
+    Ok(next)
+}
+
+fn value(snapshot: &Snapshot, id: i64) -> Result<i64, String> {
+    ok(
+        snapshot.read(|c| c.query_row("SELECT v FROM t WHERE id = ?1", [id], |row| row.get(0))),
+        "a one-row read",
+    )
+}
+
+/// What the checks measured on one database, for the report and for the
+/// comparison between sizes.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Measured {
+    /// Pages read by a new fork up to the answer of its first query.
+    fork_reads: u64,
+    /// Pages and nodes one more snapshot costs after a one-row step.
+    step: (usize, usize),
+    /// The same after a step that changes ten rows far apart.
+    ten_rows: (usize, usize),
+    /// Pages read by a one-row read through a pooled connection, on a
+    /// snapshot one step from the base and on one many steps from it.
+    read_near: u64,
+    read_far: u64,
+    /// Connections opened by a thousand steps and a thousand reads, once
+    /// one was open.
+    opened_by_steps: u64,
+    /// Connections opened by the schema change sequence.
+    opened_by_schema_change: u64,
+    /// Pages and nodes a thousand live one-row snapshots cost in all.
+    thousand: (usize, usize),
+}
+
+/// Every check, on a database of `rows` rows.
+fn measure(opts: &Options, rows: i64) -> Result<Measured, String> {
+    let mut m = Measured::default();
+    let (db, base) = database(opts, rows)?;
+    let loaded = alive(&db);
+
+    // A handle on a version is a pointer: no page and no node.
+    let head = db.head();
+    let copy = base.clone();
+    forget();
+    let fork = ok(base.fork(), "fork")?;
+    let first: i64 = fork
+        .conn()
+        .query_row("SELECT v FROM t WHERE id = ?1", [rows / 2], |row| row.get(0))
+        .map_err(|e| format!("the first query of a fork failed: {e}"))?;
+    m.fork_reads = count(Phase::VfsRead);
+    ensure!(first == 0, "the first query of a fork answered {first}");
+    ensure!(
+        alive(&db) == loaded,
+        "head, clone and fork allocated: {:?}, {loaded:?} before",
+        alive(&db)
+    );
+    drop((head, copy, fork));
+
+    // A read allocates nothing that outlives it, whatever it writes.
+    value(&base, 1)?;
+    ok(base.read(|c| c.execute("UPDATE t SET v = v + 1", [])), "a read that writes")?;
+    ensure!(
+        alive(&db) == loaded,
+        "a read left pages or nodes: {:?}, {loaded:?} before",
+        alive(&db)
+    );
+
+    // A step pays for what it changes.
+    let one = bump(&base, rows / 2)?;
+    m.step = (alive(&db).0 - loaded.0, alive(&db).1 - loaded.1);
+    let near = alive(&db);
+    let spread = base.apply(|tx| {
+        for n in 0..10 {
+            tx.execute("UPDATE t SET v = v + 1 WHERE id = ?1", [1 + n * (rows / 10)])?;
+        }
+        Ok(())
+    });
+    let ((), ten) = ok(spread, "a ten-row step")?;
+    m.ten_rows = (alive(&db).0 - near.0, alive(&db).1 - near.1);
+    drop(ten);
+
+    // A read does not pay for the history behind its snapshot.
+    let mut far = one.clone();
+    for _ in 0..300 {
+        far = bump(&far, rows / 2)?;
+    }
+    value(&one, 3)?;
+    forget();
+    value(&one, 2)?;
+    m.read_near = count(Phase::VfsRead);
+    value(&far, 3)?;
+    forget();
+    value(&far, 2)?;
+    m.read_far = count(Phase::VfsRead);
+    drop((one, far));
+    ensure!(alive(&db) == loaded, "dropped snapshots left pages or nodes: {:?}", alive(&db));
+
+    // Steps and reads on one schema reuse one connection.
+    let mut tip = bump(&base, 1)?;
+    forget();
+    for n in 0..1_000 {
+        tip = bump(&tip, 1 + n % rows)?;
+        value(&tip, 1 + n % rows)?;
+    }
+    m.opened_by_steps = count(Phase::Open);
+    drop(tip);
+
+    // A schema change moves the connection that made it to the new schema.
+    // The old schema then needs one more connection, once.
+    forget();
+    let altered = base.apply(|tx| tx.execute_batch("CREATE INDEX t_v ON t(v)"));
+    let ((), altered) = ok(altered, "a schema change")?;
+    for n in 0..50 {
+        value(&altered, 1 + n)?;
+        value(&base, 1 + n)?;
+        drop(bump(&altered, 1 + n)?);
+        drop(bump(&base, 1 + n)?);
+    }
+    m.opened_by_schema_change = count(Phase::Open);
+    drop(altered);
+    ensure!(alive(&db) == loaded, "a dropped schema change left pages or nodes: {:?}", alive(&db));
+
+    // Many live versions cost what they changed, and nothing once dropped.
+    let mut versions = Vec::new();
+    for n in 0..1_000 {
+        versions.push(bump(&base, 1 + n % rows)?);
+    }
+    m.thousand = (alive(&db).0 - loaded.0, alive(&db).1 - loaded.1);
+    drop(versions);
+    ensure!(
+        alive(&db) == loaded,
+        "a thousand dropped snapshots left pages or nodes, with connections idle in the pool: \
+         {:?}, {loaded:?} before",
+        alive(&db)
+    );
+
+    drop((db, base));
+    Ok(m)
+}
+
+/// The promises, on what was measured at two sizes.
+fn check(small: &Measured, large: &Measured) -> Check {
+    for (size, m) in [("small", small), ("large", large)] {
+        // The header page and the leaf of the row; one path of the page
+        // tree for each.
+        ensure!(m.step.0 <= 2, "{size}: a one-row step cost {} pages", m.step.0);
+        ensure!(m.step.1 <= 2 * LEVELS, "{size}: a one-row step cost {} nodes", m.step.1);
+        ensure!(m.ten_rows.0 <= 11, "{size}: a ten-row step cost {} pages", m.ten_rows.0);
+        ensure!(m.ten_rows.1 <= 11 * LEVELS, "{size}: a ten-row step cost {} nodes", m.ten_rows.1);
+        ensure!(
+            m.read_far == m.read_near,
+            "{size}: a read 300 steps from the base read {} pages, and {} one step from it",
+            m.read_far,
+            m.read_near
+        );
+        ensure!(
+            m.opened_by_steps == 0,
+            "{size}: a thousand steps and reads opened {} connections",
+            m.opened_by_steps
+        );
+        ensure!(
+            m.opened_by_schema_change == 1,
+            "{size}: a schema change opened {} connections, and lineage implies one",
+            m.opened_by_schema_change
+        );
+        ensure!(
+            m.thousand.0 <= 2 * 1_000 && m.thousand.1 <= 2 * LEVELS * 1_000,
+            "{size}: a thousand one-row snapshots cost {:?} pages and nodes",
+            m.thousand
+        );
+    }
+    // The table of the large database is one level deeper at most.
+    ensure!(
+        large.fork_reads <= small.fork_reads + 1,
+        "a fork read {} pages before its first answer on the large database and {} on the small",
+        large.fork_reads,
+        small.fork_reads
+    );
+    ensure!(
+        large.read_near <= small.read_near + 1,
+        "a one-row read read {} pages on the large database and {} on the small",
+        large.read_near,
+        small.read_near
+    );
+    Ok(())
+}
+
+const SMALL: i64 = 2_000;
+const LARGE: i64 = 40_000;
+
+fn costs(opts: &Options) -> Check {
+    check(&measure(opts, SMALL)?, &measure(opts, LARGE)?)
+}
+
+/// Whether this file has to fail when `fault` is selected. The match is
+/// exhaustive: a new fault is given its answer here before it compiles.
+/// The others change answers, which is the model oracle's to see
+/// (`tests/faults.rs`), and may or may not change a cost.
+fn changes_cost(fault: Fault) -> bool {
+    match fault {
+        Fault::OpenEveryTime | Fault::BoundWhileIdle => true,
+        Fault::None
+        | Fault::DirtyConnection
+        | Fault::StaleRowid
+        | Fault::IgnoreExpected
+        | Fault::ApplyKeepsSchemaId
+        | Fault::ForkKeepsSchemaId
+        | Fault::FreezeInTransaction => false,
+    }
+}
+
+#[test]
+fn costs_are_structural() {
+    assert_eq!((live_pages(), live_nodes()), (0, 0));
+    let sound = Options::default();
+    if let Err(why) = costs(&sound) {
+        panic!("{why}");
+    }
+    for fault in Fault::ALL {
+        if changes_cost(fault) {
+            let broken = Options { fault, ..Options::default() };
+            assert!(costs(&broken).is_err(), "{fault:?} breaks no promise about cost");
+        }
+    }
+    assert_eq!((live_pages(), live_nodes()), (0, 0));
+}
+
+/// Prints what the checks measure, for setting the bounds.
+#[test]
+#[ignore = "a table for setting the bounds; run alone with --ignored --nocapture"]
+fn what_things_cost() {
+    for rows in [SMALL, LARGE] {
+        println!("{rows} rows: {:#?}", measure(&Options::default(), rows));
+    }
+    for fault in Fault::ALL {
+        if changes_cost(fault) {
+            let broken = Options { fault, ..Options::default() };
+            println!("{fault:?}: {:?}", costs(&broken));
+        }
+    }
+}
