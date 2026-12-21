@@ -29,6 +29,28 @@
 //! ```
 
 #![warn(missing_docs)]
+// What the library must not do, as errors under clippy. The levels are set
+// here, and not in a `[lints]` table of the manifest, because a table also
+// covers the tests and the examples, which unwrap and print on purpose.
+#![deny(
+    // It returns `Error`; it does not stop the process.
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::todo,
+    clippy::unimplemented,
+    // It writes to no stream.
+    clippy::dbg_macro,
+    clippy::print_stdout,
+    clippy::print_stderr,
+    // A value that must be used is not dropped with `let _`.
+    clippy::let_underscore_must_use,
+    // One unsafe operation to a block, each with its `SAFETY` comment.
+    clippy::undocumented_unsafe_blocks,
+    clippy::multiple_unsafe_ops_per_block,
+    // The calls listed in `clippy.toml`, each with the promise it protects.
+    clippy::disallowed_methods
+)]
 
 mod db;
 pub mod page_table;

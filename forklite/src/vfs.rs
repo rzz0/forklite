@@ -105,38 +105,50 @@ pub(crate) fn register() -> Result<(), c_int> {
     static ONCE: Once = Once::new();
     static RESULT: OnceLock<c_int> = OnceLock::new();
     ONCE.call_once(|| {
-        // SAFETY: an all-zero sqlite3_vfs is valid (null pointers, no
-        // callbacks). The struct is leaked because SQLite keeps the pointer
-        // for the life of the process.
-        let rc = unsafe {
-            let default_vfs = ffi::sqlite3_vfs_find(ptr::null());
-            if default_vfs.is_null() {
-                ffi::SQLITE_ERROR
-            } else {
-                let mut vfs: ffi::sqlite3_vfs = std::mem::zeroed();
-                vfs.iVersion = 2;
-                vfs.szOsFile = size_of::<CowFile>() as c_int;
-                vfs.mxPathname = MAX_PATHNAME;
-                vfs.zName = VFS_NAME_C.as_ptr();
-                vfs.pAppData = default_vfs.cast();
-                vfs.xOpen = Some(x_open);
-                vfs.xDelete = Some(x_delete);
-                vfs.xAccess = Some(x_access);
-                vfs.xFullPathname = Some(x_full_pathname);
-                vfs.xRandomness = Some(x_randomness);
-                vfs.xSleep = Some(x_sleep);
-                vfs.xCurrentTime = Some(x_current_time);
-                vfs.xGetLastError = Some(x_get_last_error);
-                vfs.xCurrentTimeInt64 = Some(x_current_time_int64);
-                // Extension loading goes straight to the platform VFS.
-                vfs.xDlOpen = (*default_vfs).xDlOpen;
-                vfs.xDlError = (*default_vfs).xDlError;
-                vfs.xDlSym = (*default_vfs).xDlSym;
-                vfs.xDlClose = (*default_vfs).xDlClose;
-                ffi::sqlite3_vfs_register(Box::leak(Box::new(vfs)), 0)
-            }
+        // SAFETY: a null name asks for the default VFS. SQLite returns null
+        // or a pointer to a VFS it keeps for the life of the process.
+        let default_vfs = unsafe { ffi::sqlite3_vfs_find(ptr::null()) };
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the registered struct is leaked on purpose: SQLite keeps the pointer"
+        )]
+        let rc = if default_vfs.is_null() {
+            ffi::SQLITE_ERROR
+        } else {
+            // SAFETY: an all-zero sqlite3_vfs is valid (null pointers, no
+            // callbacks).
+            let mut vfs: ffi::sqlite3_vfs = unsafe { std::mem::zeroed() };
+            vfs.iVersion = 2;
+            vfs.szOsFile = size_of::<CowFile>() as c_int;
+            vfs.mxPathname = MAX_PATHNAME;
+            vfs.zName = VFS_NAME_C.as_ptr();
+            vfs.pAppData = default_vfs.cast();
+            vfs.xOpen = Some(x_open);
+            vfs.xDelete = Some(x_delete);
+            vfs.xAccess = Some(x_access);
+            vfs.xFullPathname = Some(x_full_pathname);
+            vfs.xRandomness = Some(x_randomness);
+            vfs.xSleep = Some(x_sleep);
+            vfs.xCurrentTime = Some(x_current_time);
+            vfs.xGetLastError = Some(x_get_last_error);
+            vfs.xCurrentTimeInt64 = Some(x_current_time_int64);
+            // Extension loading goes straight to the platform VFS.
+            // SAFETY: `default_vfs` is not null and points to a VFS that is
+            // never freed. One field is read through the raw pointer.
+            vfs.xDlOpen = unsafe { (*default_vfs).xDlOpen };
+            // SAFETY: as for xDlOpen.
+            vfs.xDlError = unsafe { (*default_vfs).xDlError };
+            // SAFETY: as for xDlOpen.
+            vfs.xDlSym = unsafe { (*default_vfs).xDlSym };
+            // SAFETY: as for xDlOpen.
+            vfs.xDlClose = unsafe { (*default_vfs).xDlClose };
+            // SAFETY: the struct is fully initialised and is leaked, because
+            // SQLite keeps the pointer for the life of the process. `zName`
+            // points to a static string.
+            unsafe { ffi::sqlite3_vfs_register(Box::leak(Box::new(vfs)), 0) }
         };
-        let _ = RESULT.set(rc);
+        // `call_once` runs this closure once, so the cell is still empty.
+        RESULT.get_or_init(|| rc);
     });
     match RESULT.get().copied() {
         Some(ffi::SQLITE_OK) => Ok(()),
@@ -178,9 +190,12 @@ static IO_METHODS: ffi::sqlite3_io_methods = ffi::sqlite3_io_methods {
 /// `file` must be a `CowFile` that `x_open` initialised and `x_close` has not
 /// yet released.
 unsafe fn fork_file<'a>(file: *mut ffi::sqlite3_file) -> &'a ForkFile {
-    // SAFETY: guaranteed by the caller; the Arc reference taken in x_open
-    // keeps the ForkFile alive until x_close.
-    unsafe { &*(*file.cast::<CowFile>()).file }
+    // SAFETY: guaranteed by the caller: `file` is a CowFile that x_open
+    // initialised.
+    let raw = unsafe { (*file.cast::<CowFile>()).file };
+    // SAFETY: x_open stored a pointer from Arc::into_raw, and the reference
+    // it stands for keeps the ForkFile alive until x_close.
+    unsafe { &*raw }
 }
 
 /// # Safety
@@ -204,10 +219,9 @@ unsafe extern "C" fn x_open(
     let cow = file.cast::<CowFile>();
     // SAFETY: SQLite passes szOsFile writable bytes. pMethods must be null
     // on failure so SQLite does not call xClose.
-    unsafe {
-        (*cow).base.pMethods = ptr::null();
-        (*cow).file = ptr::null();
-    }
+    unsafe { (*cow).base.pMethods = ptr::null() };
+    // SAFETY: the same allocation.
+    unsafe { (*cow).file = ptr::null() };
     let target = if flags & ffi::SQLITE_OPEN_MAIN_DB != 0 {
         if name.is_null() {
             return ffi::SQLITE_CANTOPEN;
@@ -226,27 +240,32 @@ unsafe extern "C" fn x_open(
         // must stay in journal_mode=MEMORY.
         return ffi::SQLITE_CANTOPEN;
     };
-    // SAFETY: same allocation as above.
+    // SAFETY: same allocation as above. The reference `into_raw` hands over
+    // is given back in x_close.
+    #[expect(clippy::disallowed_methods, reason = "SQLite's file handle owns one reference")]
     unsafe {
-        (*cow).file = Arc::into_raw(target);
-        (*cow).base.pMethods = &IO_METHODS;
-        if !out_flags.is_null() {
-            *out_flags = flags;
-        }
+        (*cow).file = Arc::into_raw(target)
+    };
+    // SAFETY: same allocation. From here on SQLite calls xClose.
+    unsafe { (*cow).base.pMethods = &IO_METHODS };
+    if !out_flags.is_null() {
+        // SAFETY: a non-null `out_flags` is a valid out pointer.
+        unsafe { *out_flags = flags };
     }
     ffi::SQLITE_OK
 }
 
 unsafe extern "C" fn x_close(file: *mut ffi::sqlite3_file) -> c_int {
     let cow = file.cast::<CowFile>();
-    // SAFETY: x_open stored a pointer from Arc::into_raw; it is released
-    // exactly once here and nulled.
-    unsafe {
-        let raw = (*cow).file;
-        if !raw.is_null() {
-            drop(Arc::from_raw(raw));
-            (*cow).file = ptr::null();
-        }
+    // SAFETY: `file` is the CowFile x_open initialised.
+    let raw = unsafe { (*cow).file };
+    if !raw.is_null() {
+        // SAFETY: x_open stored a pointer from Arc::into_raw; it is released
+        // exactly once, here, and nulled below.
+        #[expect(clippy::disallowed_methods, reason = "the reference x_open handed to SQLite")]
+        drop(unsafe { Arc::from_raw(raw) });
+        // SAFETY: the same allocation as the read above.
+        unsafe { (*cow).file = ptr::null() };
     }
     ffi::SQLITE_OK
 }
@@ -322,10 +341,10 @@ unsafe extern "C" fn x_file_size(
     file: *mut ffi::sqlite3_file,
     size: *mut ffi::sqlite3_int64,
 ) -> c_int {
-    // SAFETY: `file` is an open CowFile and `size` is a valid out pointer.
-    unsafe {
-        *size = fork_file(file).table.lock().size() as ffi::sqlite3_int64;
-    }
+    // SAFETY: `file` is an open CowFile.
+    let bytes = unsafe { fork_file(file) }.table.lock().size() as ffi::sqlite3_int64;
+    // SAFETY: `size` is a valid out pointer.
+    unsafe { *size = bytes };
     ffi::SQLITE_OK
 }
 
@@ -398,14 +417,15 @@ unsafe extern "C" fn x_full_pathname(
     out_len: c_int,
     out: *mut c_char,
 ) -> c_int {
-    // SAFETY: `name` is NUL-terminated and `out` has `out_len` bytes.
-    unsafe {
-        let bytes = CStr::from_ptr(name).to_bytes_with_nul();
-        if out_len < 0 || bytes.len() > out_len as usize {
-            return ffi::SQLITE_CANTOPEN;
-        }
-        ptr::copy_nonoverlapping(bytes.as_ptr().cast::<c_char>(), out, bytes.len());
+    // SAFETY: `name` is a NUL-terminated string owned by SQLite.
+    let bytes = unsafe { CStr::from_ptr(name) }.to_bytes_with_nul();
+    if out_len < 0 || bytes.len() > out_len as usize {
+        return ffi::SQLITE_CANTOPEN;
     }
+    // SAFETY: `out` has `out_len` writable bytes, which the check above
+    // found to be at least `bytes.len()`, and it is a buffer SQLite
+    // allocated for the result, apart from `name`.
+    unsafe { ptr::copy_nonoverlapping(bytes.as_ptr().cast::<c_char>(), out, bytes.len()) };
     ffi::SQLITE_OK
 }
 
@@ -414,35 +434,41 @@ unsafe extern "C" fn x_randomness(
     len: c_int,
     out: *mut c_char,
 ) -> c_int {
-    // SAFETY: forwarding the call unchanged to the default VFS.
-    unsafe {
-        let base = default_vfs(vfs);
-        match (*base).xRandomness {
-            Some(f) => f(base, len, out),
-            None => 0,
-        }
+    // SAFETY: `vfs` is the struct `register` registered.
+    let base = unsafe { default_vfs(vfs) };
+    // SAFETY: `base` is the platform's VFS, which is never freed. One field
+    // is read through the raw pointer.
+    match unsafe { (*base).xRandomness } {
+        // SAFETY: the platform's own callback, called with the platform's
+        // VFS and the arguments SQLite passed, unchanged.
+        Some(f) => unsafe { f(base, len, out) },
+        None => 0,
     }
 }
 
 unsafe extern "C" fn x_sleep(vfs: *mut ffi::sqlite3_vfs, micros: c_int) -> c_int {
-    // SAFETY: forwarding the call unchanged to the default VFS.
-    unsafe {
-        let base = default_vfs(vfs);
-        match (*base).xSleep {
-            Some(f) => f(base, micros),
-            None => 0,
-        }
+    // SAFETY: `vfs` is the struct `register` registered.
+    let base = unsafe { default_vfs(vfs) };
+    // SAFETY: `base` is the platform's VFS, which is never freed. One field
+    // is read through the raw pointer.
+    match unsafe { (*base).xSleep } {
+        // SAFETY: the platform's own callback, called with the platform's
+        // VFS and the argument SQLite passed, unchanged.
+        Some(f) => unsafe { f(base, micros) },
+        None => 0,
     }
 }
 
 unsafe extern "C" fn x_current_time(vfs: *mut ffi::sqlite3_vfs, out: *mut f64) -> c_int {
-    // SAFETY: forwarding the call unchanged to the default VFS.
-    unsafe {
-        let base = default_vfs(vfs);
-        match (*base).xCurrentTime {
-            Some(f) => f(base, out),
-            None => ffi::SQLITE_ERROR,
-        }
+    // SAFETY: `vfs` is the struct `register` registered.
+    let base = unsafe { default_vfs(vfs) };
+    // SAFETY: `base` is the platform's VFS, which is never freed. One field
+    // is read through the raw pointer.
+    match unsafe { (*base).xCurrentTime } {
+        // SAFETY: the platform's own callback, called with the platform's
+        // VFS and the argument SQLite passed, unchanged.
+        Some(f) => unsafe { f(base, out) },
+        None => ffi::SQLITE_ERROR,
     }
 }
 
@@ -450,13 +476,15 @@ unsafe extern "C" fn x_current_time_int64(
     vfs: *mut ffi::sqlite3_vfs,
     out: *mut ffi::sqlite3_int64,
 ) -> c_int {
-    // SAFETY: forwarding the call unchanged to the default VFS.
-    unsafe {
-        let base = default_vfs(vfs);
-        match (*base).xCurrentTimeInt64 {
-            Some(f) => f(base, out),
-            None => ffi::SQLITE_ERROR,
-        }
+    // SAFETY: `vfs` is the struct `register` registered.
+    let base = unsafe { default_vfs(vfs) };
+    // SAFETY: `base` is the platform's VFS, which is never freed. One field
+    // is read through the raw pointer.
+    match unsafe { (*base).xCurrentTimeInt64 } {
+        // SAFETY: the platform's own callback, called with the platform's
+        // VFS and the argument SQLite passed, unchanged.
+        Some(f) => unsafe { f(base, out) },
+        None => ffi::SQLITE_ERROR,
     }
 }
 
@@ -465,12 +493,14 @@ unsafe extern "C" fn x_get_last_error(
     len: c_int,
     out: *mut c_char,
 ) -> c_int {
-    // SAFETY: forwarding the call unchanged to the default VFS.
-    unsafe {
-        let base = default_vfs(vfs);
-        match (*base).xGetLastError {
-            Some(f) => f(base, len, out),
-            None => 0,
-        }
+    // SAFETY: `vfs` is the struct `register` registered.
+    let base = unsafe { default_vfs(vfs) };
+    // SAFETY: `base` is the platform's VFS, which is never freed. One field
+    // is read through the raw pointer.
+    match unsafe { (*base).xGetLastError } {
+        // SAFETY: the platform's own callback, called with the platform's
+        // VFS and the arguments SQLite passed, unchanged.
+        Some(f) => unsafe { f(base, len, out) },
+        None => 0,
     }
 }
