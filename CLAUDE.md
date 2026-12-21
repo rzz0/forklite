@@ -18,6 +18,10 @@ That reuse is the delicate part: a wrong change still passes
   pull request and put `target/verify/evidence.md` in the description.
 - Say that something passes only with the output that shows it. CI decides
   what merges, not a statement that it passed.
+- When a turn ends on a tree that changed since the last green run, a hook
+  runs `cargo xtask verify` and, if it fails, says so once
+  (`xtask/src/stop_hook.rs`). Fix it, or end the turn saying the tree is red
+  and why.
 - The steps are data in `xtask/src/steps.rs`. A new check goes there, and it
   then runs locally and in CI alike.
 
