@@ -76,6 +76,16 @@ It says `PROVED` only for red then green. Read the first output too: it must
 be red because of the fault, and a test that left the copy together with the
 fix matches nothing and passes.
 
+The rules themselves are checked the same way, and for good. `just selftest`
+(`cargo xtask selftest`) commits one fault per rule in a copy of the tree: a
+call of each method `forklite/clippy.toml` forbids, an `unsafe` block outside
+`ffi`, an `unwrap`, an addition that can overflow, a dependency taken from
+git, an edit to each kind of protected path, a commit that is not the
+owner's. Each names the check that has to fail and what it has to say. A lint
+taken out of the configuration, or a guard that stopped looking, fails the
+`selftest` job of CI. The cases are a table in `xtask/src/selftest.rs`; a new
+rule gets a new line there.
+
 For Claude Code, `.claude/skills/` holds three procedures: `verify` runs the
 verification and reports its evidence file, `harden` turns a mistake into a
 check and proves it, and `pr`, which only a person starts, opens a pull
