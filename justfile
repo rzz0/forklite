@@ -25,7 +25,8 @@ evidence:
 msrv:
     cargo xtask msrv
 
-# Miri over the page table. Minutes, on a nightly that rustup installs.
+# Miri over the page table and the VFS callbacks. Minutes, on a nightly that
+# rustup installs.
 miri:
     cargo xtask miri
 

@@ -32,7 +32,7 @@ usage: cargo xtask <command>
   verify --full   everything one machine can check on the pinned toolchain
   evidence        verify --full, then print the evidence file
   msrv            the library builds with the oldest supported toolchain
-  miri            Miri over the page table
+  miri            Miri over the library's unit tests
   asan            the tests under AddressSanitizer (Linux x86-64 only)
   tsan            the threaded tests under ThreadSanitizer (Linux x86-64 only)
   deny            the dependencies against deny.toml (needs the network)
