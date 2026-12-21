@@ -107,7 +107,9 @@ connection may serve a snapshot. A change there must keep
 `tests/schema_reuse.rs`, `tests/differential.rs` and `tests/model.rs` passing,
 and a new way to
 make a reused connection differ from an independent copy should come with a
-scenario in `tests/schema_reuse.rs`. The other mechanisms the matrix
+scenario in `tests/schema_reuse.rs`. A new mechanism comes with a variant of
+`Fault` that takes it away and a line in `tests/faults.rs`, which then shows
+that the model oracle fails without it. The other mechanisms the matrix
 compares, some of them incorrect on purpose, are behind the cargo feature
 `experimental`; none of them may become reachable without it. Read
 [docs/architecture.md](docs/architecture.md) and

@@ -23,6 +23,8 @@ and harder to forget.
 | `unsafe`, or the lint that forbids it, in a new place | The lists of the policy test | `forklite/tests/policy.rs` |
 | Wrong behaviour of the page table alone | A unit test; it then also runs under Miri | `forklite/src/page_table.rs` |
 | A reused connection that differs from a fresh one | A scenario in the matrix | `forklite/tests/schema_reuse.rs` |
+| Wrong behaviour of a sequence of public operations | An operation, or a check after one, in the model | `forklite/tests/common/model.rs` |
+| A mechanism of `db.rs` that no test would miss | A variant of `Fault` that takes it away, and its line | `forklite/src/db.rs`, `forklite/tests/faults.rs` |
 | Wrong contents after a sequence of operations | An operation or an assertion in the differential test | `forklite/tests/differential.rs` |
 | A shell command an agent must not run | A row in both tables of the guard's tests, then the rule | `xtask/src/guard.rs` |
 | A step someone skipped, or a workflow that drifted from what runs locally | A step, or a test that reads the workflow | `xtask/src/steps.rs`, `xtask/src/main.rs` |

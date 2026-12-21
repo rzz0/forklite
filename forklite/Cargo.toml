@@ -46,6 +46,11 @@ rusqlite = { workspace = true, features = ["serialize", "backup"] }
 name = "schema_reuse"
 required-features = ["experimental"]
 
+# Selects `Fault`, which exists only with the feature.
+[[test]]
+name = "faults"
+required-features = ["experimental"]
+
 # These two examples carry their own tests, which `cargo test` runs.
 [[example]]
 name = "candidates"
