@@ -24,9 +24,11 @@ its exit code and time, and the end of the output of any that failed.
 `just evidence` prints that file. The steps are listed in
 `xtask/src/steps.rs`, and the full run needs `tar`.
 
-CI runs `just evidence` on Linux, macOS and Windows, and four slower checks
-that have recipes of their own: `just msrv`, `just miri`, `just asan` and
-`just tsan`. rustup installs the toolchain each of them needs. The two
+CI runs `just evidence` on Linux and Windows for every pull request, and on
+macOS after a change reaches `main`: a pull request does not wait for a macOS
+runner, so a failure there is found after the merge. Four slower checks have
+recipes of their own and run for every pull request too: `just msrv`,
+`just miri`, `just asan` and `just tsan`. rustup installs the toolchain each of them needs. The two
 sanitizers run on Linux x86-64 only, and say so elsewhere instead of passing.
 A job named `gate` succeeds only when every other job did.
 
