@@ -26,11 +26,15 @@ its exit code and time, and the end of the output of any that failed.
 
 CI runs `just evidence` on Linux and Windows for every pull request, and on
 macOS after a change reaches `main`: a pull request does not wait for a macOS
-runner, so a failure there is found after the merge. Four slower checks have
+runner, so a failure there is found after the merge. Five more checks have
 recipes of their own and run for every pull request too: `just msrv`,
-`just miri`, `just asan` and `just tsan`. rustup installs the toolchain each of them needs. The two
-sanitizers run on Linux x86-64 only, and say so elsewhere instead of passing.
-A job named `gate` succeeds only when every other job did.
+`just miri`, `just asan`, `just tsan` and `just deny`. rustup installs the
+toolchain each of the first four needs. The two sanitizers run on Linux
+x86-64 only, and say so elsewhere instead of passing. `just deny` holds every
+crate in `Cargo.lock` to `deny.toml`: no known advisory, a licence on the
+list, crates.io as the only source, one version of each crate. It needs the
+network, and its first run compiles cargo-deny. A job named `gate` succeeds
+only when every other job did.
 
 A step is one commit, and a pull request carries one step or the steps of one
 block of work. The `guard` job fails on a commit not written by the

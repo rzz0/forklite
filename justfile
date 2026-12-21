@@ -36,3 +36,8 @@ asan:
 # The threaded tests under ThreadSanitizer. Linux x86-64 only: CI, or WSL.
 tsan:
     cargo xtask tsan
+
+# The dependencies against deny.toml: advisories, licences, sources, duplicate
+# versions. Needs the network; the first run compiles cargo-deny.
+deny:
+    cargo xtask deny
