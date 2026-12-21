@@ -91,13 +91,21 @@ Longer runs:
 ```sh
 cargo test -p forklite --test differential -- --ignored
 cargo test -p forklite --release --test schema_reuse variant_matrix -- --ignored --nocapture
+PROPTEST_CASES=4000 cargo test -p forklite --test model
 ```
+
+`tests/model.rs` runs random lists of the public operations against a naive
+model, 256 lists by default. When it fails it prints the shortest list it
+could find that still fails and writes the seed to
+`forklite/proptest-regressions/model.txt`. Commit that file with the fix: every
+later run replays it first.
 
 ## Changes to connection reuse
 
 `forklite/src/db.rs` and `forklite/src/ffi/vfs.rs` decide when a pooled
 connection may serve a snapshot. A change there must keep
-`tests/schema_reuse.rs` and `tests/differential.rs` passing, and a new way to
+`tests/schema_reuse.rs`, `tests/differential.rs` and `tests/model.rs` passing,
+and a new way to
 make a reused connection differ from an independent copy should come with a
 scenario in `tests/schema_reuse.rs`. The other mechanisms the matrix
 compares, some of them incorrect on purpose, are behind the cargo feature
