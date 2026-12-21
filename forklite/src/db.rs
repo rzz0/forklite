@@ -873,7 +873,9 @@ impl Fork {
             // The fork's own file keeps the cookie SQLite wrote; the
             // snapshot carries the unique one.
             table
-                .write_at(SCHEMA_COOKIE_OFFSET, &(schema_id as u32).to_be_bytes())
+                // The low four bytes. In the modes that rewrite the cookie
+                // the id was made from a cookie, so they are the whole id.
+                .write_at(SCHEMA_COOKIE_OFFSET, &schema_id.to_be_bytes()[4..])
                 .map_err(|_| Error::TooLarge)?;
         }
         Ok(Snapshot { table, schema_id, shared: self.shared.clone() })

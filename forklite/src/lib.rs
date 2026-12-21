@@ -52,7 +52,14 @@
     clippy::undocumented_unsafe_blocks,
     clippy::multiple_unsafe_ops_per_block,
     // The calls listed in `clippy.toml`, each with the promise it protects.
-    clippy::disallowed_methods
+    clippy::disallowed_methods,
+    // No overflow and no silent truncation. An operation that cannot
+    // overflow says why and uses a checked or saturating form; a conversion
+    // that cannot fail goes through `try_from`.
+    clippy::arithmetic_side_effects,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss
 )]
 
 mod db;

@@ -49,6 +49,10 @@ connection outside `open_connection`, reading the environment, touching a
 file outside import and export. A site that must make one of those calls
 says so with `#[expect(clippy::disallowed_methods, reason = "...")]`.
 
+It also denies arithmetic that can overflow and a cast that can truncate or
+change the sign. An operation that cannot overflow uses a checked or
+saturating form and says why; a conversion goes through `try_from`.
+
 `unsafe` is written under `forklite/src/ffi/` and nowhere else in the
 library: the crate denies `unsafe_code`, that module lifts it, and
 `tests/policy.rs` reads every source file of the repository and fails when

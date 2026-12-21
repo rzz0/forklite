@@ -23,6 +23,9 @@ pub(crate) const VFS_NAME: &str = "forklite";
 const VFS_NAME_C: &CStr = c"forklite";
 const FILE_PREFIX: &str = "forklite-";
 const MAX_PATHNAME: c_int = 512;
+/// The page size, as the sector size SQLite asks for.
+const SECTOR_SIZE: c_int = 4096;
+const _: () = assert!(PAGE_SIZE == 4096);
 
 /// One database file. Shared between the SQLite file handle and the `Fork`
 /// that owns the connection, which reads it to take snapshots.
@@ -114,12 +117,12 @@ pub(crate) fn register() -> Result<(), c_int> {
         )]
         let rc = if default_vfs.is_null() {
             ffi::SQLITE_ERROR
-        } else {
+        } else if let Ok(os_file_size) = c_int::try_from(size_of::<CowFile>()) {
             // SAFETY: an all-zero sqlite3_vfs is valid (null pointers, no
             // callbacks).
             let mut vfs: ffi::sqlite3_vfs = unsafe { std::mem::zeroed() };
             vfs.iVersion = 2;
-            vfs.szOsFile = size_of::<CowFile>() as c_int;
+            vfs.szOsFile = os_file_size;
             vfs.mxPathname = MAX_PATHNAME;
             vfs.zName = VFS_NAME_C.as_ptr();
             vfs.pAppData = default_vfs.cast();
@@ -146,6 +149,8 @@ pub(crate) fn register() -> Result<(), c_int> {
             // SQLite keeps the pointer for the life of the process. `zName`
             // points to a static string.
             unsafe { ffi::sqlite3_vfs_register(Box::leak(Box::new(vfs)), 0) }
+        } else {
+            ffi::SQLITE_ERROR
         };
         // `call_once` runs this closure once, so the cell is still empty.
         RESULT.get_or_init(|| rc);
@@ -276,11 +281,12 @@ unsafe extern "C" fn x_read(
     amount: c_int,
     offset: ffi::sqlite3_int64,
 ) -> c_int {
-    if amount < 0 || offset < 0 {
+    // A negative amount or offset is refused.
+    let (Ok(len), Ok(at)) = (usize::try_from(amount), u64::try_from(offset)) else {
         return ffi::SQLITE_IOERR_READ;
-    }
+    };
     // SAFETY: SQLite guarantees `buf` points to `amount` writable bytes.
-    let buf = unsafe { std::slice::from_raw_parts_mut(buf.cast::<u8>(), amount as usize) };
+    let buf = unsafe { std::slice::from_raw_parts_mut(buf.cast::<u8>(), len) };
     // SAFETY: `file` is an open CowFile.
     let target = unsafe { fork_file(file) };
     let _probe = crate::probe::span(crate::probe::Phase::VfsRead);
@@ -292,7 +298,7 @@ unsafe extern "C" fn x_read(
         return ffi::SQLITE_OK;
     }
     let table = target.table.lock();
-    let got = table.read_at(offset as u64, buf);
+    let got = table.read_at(at, buf);
     if got < buf.len() {
         // SQLite requires the unread tail to be zero-filled.
         buf[got..].fill(0);
@@ -307,27 +313,29 @@ unsafe extern "C" fn x_write(
     amount: c_int,
     offset: ffi::sqlite3_int64,
 ) -> c_int {
-    if amount < 0 || offset < 0 {
+    // A negative amount or offset is refused.
+    let (Ok(len), Ok(at)) = (usize::try_from(amount), u64::try_from(offset)) else {
         return ffi::SQLITE_IOERR_WRITE;
-    }
+    };
     // SAFETY: SQLite guarantees `buf` points to `amount` readable bytes.
-    let data = unsafe { std::slice::from_raw_parts(buf.cast::<u8>(), amount as usize) };
+    let data = unsafe { std::slice::from_raw_parts(buf.cast::<u8>(), len) };
     let _probe = crate::probe::span(crate::probe::Phase::VfsWrite);
     // SAFETY: `file` is an open CowFile.
     let mut table = unsafe { fork_file(file) }.table.lock();
-    match table.write_at(offset as u64, data) {
+    match table.write_at(at, data) {
         Ok(()) => ffi::SQLITE_OK,
         Err(_) => ffi::SQLITE_FULL,
     }
 }
 
 unsafe extern "C" fn x_truncate(file: *mut ffi::sqlite3_file, size: ffi::sqlite3_int64) -> c_int {
-    if size < 0 {
+    // A negative size is refused.
+    let Ok(size) = u64::try_from(size) else {
         return ffi::SQLITE_IOERR_TRUNCATE;
-    }
+    };
     // SAFETY: `file` is an open CowFile.
     let mut table = unsafe { fork_file(file) }.table.lock();
-    match table.truncate(size as u64) {
+    match table.truncate(size) {
         Ok(()) => ffi::SQLITE_OK,
         Err(_) => ffi::SQLITE_FULL,
     }
@@ -342,7 +350,12 @@ unsafe extern "C" fn x_file_size(
     size: *mut ffi::sqlite3_int64,
 ) -> c_int {
     // SAFETY: `file` is an open CowFile.
-    let bytes = unsafe { fork_file(file) }.table.lock().size() as ffi::sqlite3_int64;
+    let bytes = unsafe { fork_file(file) }.table.lock().size();
+    // The page table holds at most 512 GiB, far below what SQLite's signed
+    // size can say.
+    let Ok(bytes) = ffi::sqlite3_int64::try_from(bytes) else {
+        return ffi::SQLITE_IOERR_FSTAT;
+    };
     // SAFETY: `size` is a valid out pointer.
     unsafe { *size = bytes };
     ffi::SQLITE_OK
@@ -380,7 +393,7 @@ unsafe extern "C" fn x_file_control(
 }
 
 unsafe extern "C" fn x_sector_size(_file: *mut ffi::sqlite3_file) -> c_int {
-    PAGE_SIZE as c_int
+    SECTOR_SIZE
 }
 
 unsafe extern "C" fn x_device_characteristics(_file: *mut ffi::sqlite3_file) -> c_int {
@@ -419,7 +432,11 @@ unsafe extern "C" fn x_full_pathname(
 ) -> c_int {
     // SAFETY: `name` is a NUL-terminated string owned by SQLite.
     let bytes = unsafe { CStr::from_ptr(name) }.to_bytes_with_nul();
-    if out_len < 0 || bytes.len() > out_len as usize {
+    // A negative length is refused, like one that is too short.
+    let Ok(room) = usize::try_from(out_len) else {
+        return ffi::SQLITE_CANTOPEN;
+    };
+    if bytes.len() > room {
         return ffi::SQLITE_CANTOPEN;
     }
     // SAFETY: `out` has `out_len` writable bytes, which the check above
