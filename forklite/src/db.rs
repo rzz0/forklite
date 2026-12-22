@@ -606,8 +606,10 @@ pub struct Stats {
     #[doc(hidden)]
     pub quota_peak_pages: u64,
     /// Pages the pooled calls on this database wrote to their files, a page
-    /// counted each time it was written. Counted only with a page quota.
-    /// It says how much a workload writes; the quota does not look at it.
+    /// counted each time it was written, by a rollback too. A write that
+    /// was refused counts the pages it wrote before the one there was no
+    /// room for, and no other. Counted only with a page quota. It says how
+    /// much a workload writes; the quota does not look at it.
     #[doc(hidden)]
     pub quota_written_pages: u64,
     /// Pooled calls on this database in which a write was refused because

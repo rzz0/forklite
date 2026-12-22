@@ -557,7 +557,8 @@ impl PageTable {
     }
 
     /// Writes as [`PageTable::write_at`] does, for a caller that bounds the
-    /// granules this table holds alone.
+    /// granules this table holds alone, and says with its answer how many
+    /// granules the bytes that were written are in.
     ///
     /// `room` is how many granules the write may still allocate, and comes
     /// back less by those it did. A write allocates a granule where there
@@ -570,27 +571,42 @@ impl PageTable {
     /// puts back a page that never changed in the file, and a rollback has
     /// to succeed with no room left.
     ///
-    /// `Ok(false)` says the write stopped at a granule there was no room
-    /// for. The granules before that one were written and the file ends no
-    /// earlier than they do; nothing after them changed.
+    /// `false` says the write stopped at a granule there was no room for.
+    /// The granules before that one were written and the file ends no
+    /// earlier than they do; nothing after them changed. The count is of
+    /// the granules that were written to: all those the write covers when
+    /// it was whole, and those before the one it stopped at when it was
+    /// not.
+    pub(crate) fn write_counting(
+        &mut self,
+        offset: u64,
+        data: &[u8],
+        room: &mut u64,
+    ) -> Result<(bool, u64), TableFull> {
+        self.write(offset, data, Some(room))
+    }
+
+    /// [`PageTable::write_counting`] without its count.
+    #[cfg(test)]
     pub(crate) fn write_within(
         &mut self,
         offset: u64,
         data: &[u8],
         room: &mut u64,
     ) -> Result<bool, TableFull> {
-        self.write(offset, data, Some(room))
+        self.write_counting(offset, data, room).map(|(whole, _)| whole)
     }
 
-    /// The two writes above. `Ok(false)` only with a `room`.
+    /// The writes above: whether all of `data` was written, and the
+    /// granules what was written is in. `false` only with a `room`.
     fn write(
         &mut self,
         offset: u64,
         data: &[u8],
         mut room: Option<&mut u64>,
-    ) -> Result<bool, TableFull> {
+    ) -> Result<(bool, u64), TableFull> {
         if data.is_empty() {
-            return Ok(true);
+            return Ok((true, 0));
         }
         // An end that no u64 holds is past any file this table can be.
         let end = ByteOffset(offset).checked_add(data.len()).ok_or(TableFull)?;
@@ -603,6 +619,7 @@ impl PageTable {
         // As in `read_at`: the first granule is entered at `within`, each
         // one after it at its start, and the loop ends whatever `within` was.
         let (mut granule, mut within) = (at.granule(), at.within());
+        let mut written = 0_u64;
         while !rest.is_empty() {
             // `within` is below PAGE_SIZE, so nothing saturates here.
             let n = PAGE_SIZE.saturating_sub(within).min(rest.len());
@@ -622,7 +639,7 @@ impl PageTable {
                     {
                         self.size = self.size.max(so_far.0);
                     }
-                    return Ok(false);
+                    return Ok((false, written));
                 } else {
                     *room = room.saturating_sub(1);
                 }
@@ -640,13 +657,14 @@ impl PageTable {
                 Arc::make_mut(page).data[within..][..n].copy_from_slice(src);
             }
             rest = after;
+            written = written.saturating_add(1);
             // When something is left it goes to the next granule, one of
             // those the tree was made to cover above.
             granule = granule.next();
             within = 0;
         }
         self.size = self.size.max(end.0);
-        Ok(true)
+        Ok((true, written))
     }
 
     /// Sets the file size. Shrinking frees the granules past the new end.
@@ -937,6 +955,32 @@ mod tests {
         let mut empty = PageTable::new();
         assert_eq!(empty.write_within(5 * P, b"x", &mut 0), Ok(false));
         assert_eq!(empty.size(), 0);
+    }
+
+    #[test]
+    fn a_counted_write_says_how_many_granules_it_wrote_to() {
+        let mut table = PageTable::new();
+        let mut room = 3;
+        // Whole granules, a write that crosses from one into the next, a
+        // part of one, and nothing.
+        assert_eq!(table.write_counting(0, &[1u8; PAGE_SIZE * 2], &mut room), Ok((true, 2)));
+        assert_eq!(table.write_counting(P - 8, &[2u8; 16], &mut room), Ok((true, 2)));
+        assert_eq!(table.write_counting(P + 9, b"part", &mut room), Ok((true, 1)));
+        assert_eq!(table.write_counting(0, &[], &mut room), Ok((true, 0)));
+        assert_eq!(room, 1);
+        // Room for one granule more: a write of three stops after it.
+        assert_eq!(table.write_counting(2 * P, &[3u8; PAGE_SIZE * 3], &mut room), Ok((false, 1)));
+        assert_eq!((room, table.size()), (0, 3 * P));
+        // With no room the granules the table holds alone are written to,
+        // up to the first one it does not hold.
+        assert_eq!(table.write_counting(P, &[4u8; PAGE_SIZE * 4], &mut room), Ok((false, 2)));
+        assert_eq!(table.write_counting(7 * P, b"x", &mut room), Ok((false, 0)));
+        // The bytes a shared granule holds are a write too: the granule
+        // stays shared, and the count is of writes.
+        let snapshot = table.clone();
+        assert_eq!(table.write_counting(P, &[4u8; PAGE_SIZE * 2], &mut room), Ok((true, 2)));
+        assert_eq!((room, table.stats().unique_pages), (0, 0));
+        drop(snapshot);
     }
 
     #[test]

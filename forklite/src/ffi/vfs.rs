@@ -82,7 +82,9 @@ impl Counts {
 pub(crate) struct Spent {
     /// The most granules the files held at one time.
     pub(crate) peak: u64,
-    /// Granules the writes covered, counted each time one was written.
+    /// Granules the writes wrote to, counted each time one was written. A
+    /// write that was refused counts those it wrote before the one there
+    /// was no room for.
     pub(crate) written: u64,
     /// Whether a write was refused for want of room.
     pub(crate) refused: bool,
@@ -222,17 +224,21 @@ impl ForkFile {
         let mut counts = budget.counts.lock();
         let room = counts.room();
         let mut left = room;
-        let done = table.write_within(at, data, &mut left);
+        let done = table.write_counting(at, data, &mut left);
         let took = room.saturating_sub(left);
         self.charged.fetch_add(took, Ordering::Relaxed);
         counts.take(took);
-        let covered = u64::try_from(data.len().div_ceil(PAGE_SIZE)).unwrap_or(u64::MAX);
-        counts.written = counts.written.saturating_add(covered);
         match done {
-            Ok(true) => ffi::SQLITE_OK,
-            Ok(false) => {
-                counts.refused = true;
-                ffi::SQLITE_FULL
+            Ok((whole, written)) => {
+                // Only what was written: the pages of a write that was
+                // refused, from the one there was no room for, are not.
+                counts.written = counts.written.saturating_add(written);
+                if whole {
+                    ffi::SQLITE_OK
+                } else {
+                    counts.refused = true;
+                    ffi::SQLITE_FULL
+                }
             }
             Err(_) => ffi::SQLITE_FULL,
         }
@@ -1299,9 +1305,10 @@ mod tests {
         assert_eq!(file.write(page_at(2) + 9, b"part"), ffi::SQLITE_OK);
         assert_eq!((budget.held(), budget.spent()), (3, spent(3, 5, false)));
         // Two pages more with room for one: the first is written, and the
-        // file ends after it.
+        // file ends after it. The second is not, and is not counted as
+        // written.
         assert_eq!(file.write(page_at(3), &vec![0x11; 2 * PAGE_SIZE]), ffi::SQLITE_FULL);
-        assert_eq!((budget.held(), budget.spent()), (4, spent(4, 7, true)));
+        assert_eq!((budget.held(), budget.spent()), (4, spent(4, 6, true)));
         assert_eq!(file.size(), page_at(4));
         assert_eq!(file.read(page_at(3), 4), (ffi::SQLITE_OK, vec![0x11; 4]));
         // With no room a page the file has is still written, and no other.
@@ -1320,7 +1327,9 @@ mod tests {
         assert_eq!(other.close(), ffi::SQLITE_OK);
         assert_eq!(budget.held(), 1);
         assert_eq!(file.close(), ffi::SQLITE_OK);
-        assert_eq!((budget.held(), budget.spent()), (0, spent(4, 13, true)));
+        // Ten pages were written to: the two writes that were refused
+        // whole wrote none.
+        assert_eq!((budget.held(), budget.spent()), (0, spent(4, 10, true)));
         // The next call starts its own count, with the room it is given.
         budget.begin(2);
         assert_eq!((budget.held(), budget.spent()), (0, spent(0, 0, false)));
@@ -1363,7 +1372,7 @@ mod tests {
         assert_eq!(handle.write(page_at(2), &bytes[2 * PAGE_SIZE..3 * PAGE_SIZE]), ffi::SQLITE_OK);
         assert_eq!(handle.write(page_at(1), &bytes[PAGE_SIZE..2 * PAGE_SIZE]), ffi::SQLITE_OK);
         assert_eq!(snapshot.to_bytes(), bytes);
-        assert_eq!((budget.held(), budget.spent()), (2, spent(2, 7, true)));
+        assert_eq!((budget.held(), budget.spent()), (2, spent(2, 6, true)));
         // A cut in the middle of a page of the snapshot copies the page to
         // clear its end: it is charged, with room or without.
         assert_eq!(handle.truncate(page_at(3) + 100), ffi::SQLITE_OK);
