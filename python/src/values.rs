@@ -110,6 +110,28 @@ fn to_python(py: Python<'_>, cell: Cell) -> PyResult<Bound<'_, PyAny>> {
     })
 }
 
+/// A value the library answered with, which it copied out of SQLite itself.
+impl From<Value> for Cell {
+    fn from(value: Value) -> Self {
+        match value {
+            Value::Null => Cell::Null,
+            Value::Integer(n) => Cell::Integer(n),
+            Value::Real(x) => Cell::Real(x),
+            Value::Text(s) => Cell::Text(s),
+            Value::Blob(b) => Cell::Blob(b),
+        }
+    }
+}
+
+/// Values as a tuple, each as a row of a query gives it.
+pub(crate) fn into_tuple(py: Python<'_>, values: Vec<Value>) -> PyResult<Bound<'_, PyTuple>> {
+    let cells = values
+        .into_iter()
+        .map(|value| to_python(py, value.into()))
+        .collect::<PyResult<Vec<_>>>()?;
+    PyTuple::new(py, cells)
+}
+
 impl Table {
     /// Each row as a tuple.
     pub(crate) fn into_tuples(self, py: Python<'_>) -> PyResult<Bound<'_, PyList>> {

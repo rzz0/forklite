@@ -22,18 +22,21 @@ with base.begin() as tx:              # several statements, one transaction
 other = tx.snapshot                   # what the block committed
 
 db.promote(child)                     # make a snapshot the head
+changes = base.diff(child)            # what differs between two versions
 ```
 
 `base`, `child` and `other` are three versions of the database. They share
 every page that the statements did not write, and each can be queried, branched
 again or dropped independently. Dropping a snapshot frees what only it held.
+`changes` says that one row of `users` was updated, and gives it as `child`
+has it.
 
 ## The objects
 
 | Object | What it is | Its SQL methods return |
 |---|---|---|
 | `Database` | A pointer to the head snapshot: `head`, `fork`, `promote`, `compare_and_promote`, `stats` | |
-| `Snapshot` | A version that never changes: `query`, `query_dicts`, `execute`, `executemany`, `executescript`, `begin`, `fork`, `to_bytes`, `save`, `page_count`, `same_as` | rows, or a **new snapshot** |
+| `Snapshot` | A version that never changes: `query`, `query_dicts`, `execute`, `executemany`, `executescript`, `begin`, `fork`, `diff`, `to_bytes`, `save`, `page_count`, `same_as` | rows, or a **new snapshot** |
 | `Transaction` | A transaction in progress on a branch, from `snapshot.begin()`. It commits at the end of its `with` block and rolls back on an exception; `snapshot` is what it committed | rows, or the number of rows changed |
 | `Fork` | A branch with a connection of its own, from `snapshot.fork()`. Statements commit one by one, `snapshot()` gives what is committed, `close()` discards the rest | rows, or the number of rows changed |
 
@@ -53,6 +56,33 @@ load, `ClosedError` for a transaction that has ended or a fork that is closed,
 `TransactionOpenError` for a snapshot asked of a fork whose SQL has a
 transaction open. Parameters that do not fit the statement raise `ValueError`
 or `TypeError`, and a file that cannot be read or written raises `OSError`.
+
+## What differs between two snapshots
+
+`first.diff(second)` compares two snapshots, of one database or of two, and
+answers with a `Diff`:
+
+| Object | What it holds |
+|---|---|
+| `Diff` | `schema_removed` and `schema_added`, the rows of `sqlite_schema` that only the first and only the second has; `tables`, one `TableDiff` for each table with a row that differs; `is_empty`, true when nothing differs |
+| `SchemaRow` | A table, an index, a view or a trigger: `kind`, `name`, `table`, and `sql`, the statement that made it |
+| `TableDiff` | The `name` of a table, its `key` and its `columns`, the keys that were `deleted`, and the rows that were `inserted` and `updated` |
+| `DiffRow` | A row as the second snapshot has it: `key`, the values of the key of its table, and `values`, those of its columns |
+
+Rows are told apart by rowid, or by primary key for a table `WITHOUT ROWID`,
+and `TableDiff.key` names what was used. Two values are one when they have
+one type and one content: `1` is not `1.0`. A table that is new, or whose
+`CREATE TABLE` statement changed, is given whole in `inserted`; a table that
+is gone is in `schema_removed` alone. The objects never change, and every
+list in them is a tuple.
+
+Two snapshots that share every page are found equal without reading a row.
+Any other two are read in full, on a connection opened for the call, so the
+cost follows the size of the tables and not what changed in them, and the
+whole answer is held in memory. A table whose columns took all three names
+of its rowid (`rowid`, `_rowid_`, `oid`) and two snapshots that store text
+in two encodings are not compared: the call raises `SqliteError`. The Rust
+crate does not count `diff` as part of its stable API yet.
 
 ## Three things to know
 
@@ -111,6 +141,8 @@ python -m venv .venv
 
 The tests compare this package with the standard `sqlite3` module: every
 snapshot against an independent copy made with the backup API
-(`tests/test_differential.py`), and every value against what `sqlite3` stores
-and returns for it (`tests/test_values.py`). `FORKLITE_FIRST_SEED` moves the
-seeds of the first.
+(`tests/test_differential.py`), every value against what `sqlite3` stores
+and returns for it (`tests/test_values.py`), and every diff by applying it to
+such a copy of the first snapshot, which must then hold what the copy of the
+second holds (`tests/test_diff.py`). `FORKLITE_FIRST_SEED` moves the seeds of
+the first.
