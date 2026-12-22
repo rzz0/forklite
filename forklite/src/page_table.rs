@@ -59,11 +59,13 @@ impl ByteOffset {
     fn checked_add(self, len: usize) -> Option<ByteOffset> {
         self.0.checked_add(u64::try_from(len).ok()?).map(ByteOffset)
     }
+}
 
-    /// The offset `len` bytes further on, for a caller that has already
-    /// found it to exist. It stops at the last offset and does not wrap.
-    fn advanced(self, len: usize) -> ByteOffset {
-        ByteOffset(self.0.saturating_add(u64::try_from(len).unwrap_or(u64::MAX)))
+impl Granule {
+    /// The granule after this one. It stops at the last index and does not
+    /// wrap.
+    fn next(self) -> Granule {
+        Granule(self.0.saturating_add(1))
     }
 }
 
@@ -526,19 +528,25 @@ impl PageTable {
         };
         let len = buf.len().min(usize::try_from(in_file).unwrap_or(usize::MAX));
         let mut rest = &mut buf[..len];
-        let mut at = ByteOffset(offset);
+        let at = ByteOffset(offset);
+        // The first granule is entered at `within`, and each one after it at
+        // its start.
+        let (mut granule, mut within) = (at.granule(), at.within());
         while !rest.is_empty() {
-            let within = at.within();
             // `within` is below PAGE_SIZE, so nothing saturates here.
             let n = PAGE_SIZE.saturating_sub(within).min(rest.len());
             let (dst, after) = rest.split_at_mut(n);
-            match self.root.get(at.granule()) {
+            match self.root.get(granule) {
                 Some(page) => dst.copy_from_slice(&page.data[within..][..n]),
                 None => dst.fill(0),
             }
             rest = after;
-            // Still inside the file, whose size is a u64.
-            at = at.advanced(n);
+            // What is left, if anything, starts the next granule: a pass
+            // that stops short of the end of its granule has used up `rest`.
+            // No pass after the first depends on `within`, so the loop ends
+            // whatever that was.
+            granule = granule.next();
+            within = 0;
         }
         len
     }
@@ -555,13 +563,15 @@ impl PageTable {
             return Err(TableFull);
         }
         let mut rest = data;
-        let mut at = ByteOffset(offset);
+        let at = ByteOffset(offset);
+        // As in `read_at`: the first granule is entered at `within`, each
+        // one after it at its start, and the loop ends whatever `within` was.
+        let (mut granule, mut within) = (at.granule(), at.within());
         while !rest.is_empty() {
-            let within = at.within();
             // `within` is below PAGE_SIZE, so nothing saturates here.
             let n = PAGE_SIZE.saturating_sub(within).min(rest.len());
             let (src, after) = rest.split_at(n);
-            let slot = self.root.slot_mut(at.granule());
+            let slot = self.root.slot_mut(granule);
             if n == PAGE_SIZE {
                 // Whole-granule write: never copy the old contents.
                 match slot.as_mut().and_then(Arc::get_mut) {
@@ -573,8 +583,10 @@ impl PageTable {
                 Arc::make_mut(page).data[within..][..n].copy_from_slice(src);
             }
             rest = after;
-            // Never past `end`, which the checked addition above found.
-            at = at.advanced(n);
+            // When something is left it goes to the next granule, one of
+            // those the tree was made to cover above.
+            granule = granule.next();
+            within = 0;
         }
         self.size = self.size.max(end.0);
         Ok(())
