@@ -7,6 +7,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyList};
 
 use crate::fail::Fail;
+use crate::sql::Limits;
 use crate::values::{to_many, to_params};
 use crate::{Snapshot, lock, sql};
 
@@ -20,14 +21,20 @@ const CLOSED: &str = "the fork is closed";
 /// The connection is this fork's alone, so SQL may change its settings. It
 /// has a lock of its own, as a transaction has: a second thread that uses
 /// the fork waits for the first.
+///
+/// It is also the way out of what a database holds its other calls to: the
+/// SQL of a fork is under no policy, and what it returns has no limit.
 #[pyclass(module = "forklite", frozen)]
 pub(crate) struct Fork {
     fork: Mutex<Option<forklite::Fork>>,
+    /// The limits of the database, for the snapshots taken of the fork.
+    /// They do not hold the fork itself.
+    limits: Limits,
 }
 
 impl Fork {
-    pub(crate) fn opened(fork: forklite::Fork) -> Self {
-        Fork { fork: Mutex::new(Some(fork)) }
+    pub(crate) fn opened(fork: forklite::Fork, limits: Limits) -> Self {
+        Fork { fork: Mutex::new(Some(fork)), limits }
     }
 
     /// Runs `work` on the fork, with the interpreter lock released.
@@ -64,7 +71,7 @@ impl Fork {
         params: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyList>> {
         let params = to_params(params)?;
-        self.run(py, |conn| sql::query(conn, sql, &params))?.into_tuples(py)
+        self.run(py, |conn| sql::query(conn, sql, &params, Limits::NONE))?.into_tuples(py)
     }
 
     /// As `query`, with each row as a dict keyed by column name.
@@ -76,7 +83,7 @@ impl Fork {
         params: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyList>> {
         let params = to_params(params)?;
-        self.run(py, |conn| sql::query(conn, sql, &params))?.into_dicts(py)
+        self.run(py, |conn| sql::query(conn, sql, &params, Limits::NONE))?.into_dicts(py)
     }
 
     /// Runs one statement and returns how many rows it changed.
@@ -113,14 +120,14 @@ impl Fork {
     /// `TransactionOpenError` while the SQL has a transaction open.
     fn snapshot(&self, py: Python<'_>) -> PyResult<Snapshot> {
         let snapshot = self.with(py, |fork| Ok(fork.snapshot()?))?;
-        Ok(Snapshot { snapshot })
+        Ok(Snapshot { snapshot, limits: self.limits })
     }
 
     /// Another fork that starts from what this one has committed, with a
     /// connection of its own. The same as `snapshot().fork()`.
     fn fork(&self, py: Python<'_>) -> PyResult<Fork> {
         let fork = self.with(py, |fork| Ok(fork.fork()?))?;
-        Ok(Fork::opened(fork))
+        Ok(Fork::opened(fork, self.limits))
     }
 
     /// Closes the connection and discards whatever no snapshot was taken

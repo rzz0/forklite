@@ -21,6 +21,13 @@ every page the statement did not write.
 A :class:`Fork` is a branch with a connection of its own, for work that holds
 one or changes its settings. ``diff`` says what differs between two
 snapshots, as a :class:`Diff`.
+
+The SQL of those calls is held to a policy, ``"dml_ddl"`` unless the database
+is opened with another: it reads and writes the tables of the database and
+changes its schema, and reaches nothing else. What one statement returns is
+bounded too, by ``max_rows`` and ``max_bytes``, and one that returns more
+raises :class:`LimitError`. A :class:`Fork` is under no policy and has no
+limit: it is for SQL the program wrote itself.
 """
 
 from ._forklite import (
@@ -31,6 +38,7 @@ from ._forklite import (
     Error,
     Fork,
     InvalidImageError,
+    LimitError,
     SchemaRow,
     Snapshot,
     SqliteError,
@@ -51,6 +59,7 @@ __all__ = [
     "Error",
     "Fork",
     "InvalidImageError",
+    "LimitError",
     "SchemaRow",
     "Snapshot",
     "SqliteError",

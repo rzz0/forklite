@@ -9,7 +9,7 @@ import forklite
 # Dunder methods the stub has to describe. The rest are Python's own.
 DESCRIBED = {"__enter__", "__exit__"}
 # What a stub may define that the module does not: names for annotations.
-ONLY_IN_THE_STUB = {"Value", "Bindable", "Params", "Stats"}
+ONLY_IN_THE_STUB = {"Value", "Bindable", "Params", "Policy", "Stats"}
 
 
 def stub():

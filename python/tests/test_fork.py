@@ -89,7 +89,9 @@ def test_a_fork_has_settings_of_its_own(db):
         # A fork can run what a pooled call cannot keep: VACUUM is not
         # allowed inside a transaction.
         fork.execute("VACUUM")
-        assert fork.snapshot().query("PRAGMA integrity_check") == [("ok",)]
+        # The check is not for the SQL of a pooled call either.
+        with fork.snapshot().fork() as check:
+            assert check.query("PRAGMA integrity_check") == [("ok",)]
         assert fork.snapshot().query("SELECT count(*) FROM notes") == [(1,)]
     with pytest.raises(forklite.SqliteError, match="within a transaction"):
         base.execute("VACUUM")

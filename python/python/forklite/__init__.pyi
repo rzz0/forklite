@@ -8,6 +8,7 @@ __version__: str
 Value = None | int | float | str | bytes
 Bindable = None | bool | int | float | str | bytes | bytearray | memoryview
 Params = Iterable[Bindable] | Mapping[str, Bindable] | None
+Policy = Literal["trusted", "read_only", "dml", "dml_ddl"]
 
 class Stats(TypedDict):
     live_pages: int
@@ -24,10 +25,18 @@ class SqliteError(Error): ...
 class ClosedError(Error): ...
 class TransactionOpenError(Error): ...
 class InvalidImageError(Error): ...
+class LimitError(Error): ...
 
 class Database:
     def __new__(
-        cls, *, pool_size: int = 16, cache_pages: int = 256, lookaside: bool = True
+        cls,
+        *,
+        pool_size: int = 16,
+        cache_pages: int = 256,
+        lookaside: bool = True,
+        policy: Policy = "dml_ddl",
+        max_rows: int | None = 1_000_000,
+        max_bytes: int | None = 67_108_864,
     ) -> Database: ...
     @property
     def head(self) -> Snapshot: ...
@@ -136,8 +145,18 @@ def load(
     pool_size: int = 16,
     cache_pages: int = 256,
     lookaside: bool = True,
+    policy: Policy = "dml_ddl",
+    max_rows: int | None = 1_000_000,
+    max_bytes: int | None = 67_108_864,
 ) -> Database: ...
 def loads(
-    data: bytes, *, pool_size: int = 16, cache_pages: int = 256, lookaside: bool = True
+    data: bytes,
+    *,
+    pool_size: int = 16,
+    cache_pages: int = 256,
+    lookaside: bool = True,
+    policy: Policy = "dml_ddl",
+    max_rows: int | None = 1_000_000,
+    max_bytes: int | None = 67_108_864,
 ) -> Database: ...
 def sqlite_version() -> str: ...

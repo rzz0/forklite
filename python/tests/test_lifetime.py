@@ -115,7 +115,9 @@ def test_threads_share_snapshots_without_corrupting_them():
             found = snapshot.query("SELECT sum(v), count(*) FROM t")
             assert found == [(total, rows)], "a snapshot changed"
             if full:
-                assert snapshot.query("PRAGMA integrity_check") == [("ok",)]
+                # The policy keeps the check from a pooled call.
+                with snapshot.fork() as fork:
+                    assert fork.query("PRAGMA integrity_check") == [("ok",)]
 
         def expand(parent, rng):
             snapshot, total, rows = parent

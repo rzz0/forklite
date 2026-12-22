@@ -1,6 +1,6 @@
 //! Python bindings for forklite.
 //!
-//! The module keeps three rules, each for a reason the library documents:
+//! The module keeps four rules, each for a reason the library documents:
 //!
 //! - **No connection reaches Python on the pooled path.** A pooled
 //!   connection serves one snapshot after another, so nothing may be left
@@ -9,6 +9,12 @@
 //! - **One thread at a time on a connection.** Connections are opened
 //!   without SQLite's own mutex, so an object that holds one between calls
 //!   keeps it behind a lock, taken for the length of one call.
+//! - **SQL is held to a policy unless the caller says otherwise.** The
+//!   methods that run SQL on a pooled connection are what a program hands
+//!   SQL it did not write to. A database is therefore opened under
+//!   `Policy::DmlDdl`, and what one statement returns is bounded in rows
+//!   and in bytes. A fork is the way out: its connection is the caller's
+//!   own, under no policy and with no bound.
 //! - **The interpreter lock is released around SQLite.** Arguments are
 //!   copied out of Python first and results are copied back afterwards, so
 //!   no Python object is touched while it is released. The lock of a
@@ -50,12 +56,14 @@ use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use forklite::rusqlite::{self, Connection};
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyBytes, PyDict, PyList};
 
 use crate::diff::{Diff, DiffRow, SchemaRow, TableDiff};
 use crate::fail::{Fail, back, through};
 use crate::fork::Fork;
+use crate::sql::Limits;
 use crate::transaction::Transaction;
 use crate::values::{Table, to_many, to_params};
 
@@ -66,34 +74,113 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn options(pool_size: usize, cache_pages: u32, lookaside: bool) -> forklite::Options {
-    forklite::Options { pool_size, cache_pages, lookaside, ..forklite::Options::default() }
+/// The most rows one statement returns to Python unless the caller says
+/// otherwise. Measured on rows of three small values, a million of them
+/// take a second to return and hold some 240 MiB as Python objects.
+const MAX_ROWS: u64 = 1_000_000;
+
+/// The most bytes one statement returns to Python unless the caller says
+/// otherwise: 64 MiB, which is the most one row can have under a policy, so
+/// that any row a statement may read can be returned.
+const MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+/// What the keyword arguments of `Database`, `load` and `loads` say.
+struct Opened {
+    opts: forklite::Options,
+    limits: Limits,
+}
+
+fn opened(
+    pool_size: usize,
+    cache_pages: u32,
+    lookaside: bool,
+    policy: &str,
+    max_rows: Option<u64>,
+    max_bytes: Option<u64>,
+) -> PyResult<Opened> {
+    let policy = match policy {
+        "trusted" => forklite::Policy::Trusted,
+        "read_only" => forklite::Policy::ReadOnly,
+        "dml" => forklite::Policy::Dml,
+        "dml_ddl" => forklite::Policy::DmlDdl,
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "policy is 'trusted', 'read_only', 'dml' or 'dml_ddl', not {other:?}"
+            )));
+        }
+    };
+    let opts = forklite::Options {
+        pool_size,
+        cache_pages,
+        lookaside,
+        policy,
+        ..forklite::Options::default()
+    };
+    Ok(Opened { opts, limits: Limits { rows: max_rows, bytes: max_bytes } })
 }
 
 /// A database: a pointer to its current snapshot, the head.
 ///
 /// The head is never changed in place. Work happens on snapshots, and
 /// `promote` makes one of them the new head.
+///
+/// `policy` says what the SQL of `Snapshot.query`, `Snapshot.execute` and
+/// the methods like them may do, and of a transaction from
+/// `Snapshot.begin`:
+///
+/// - `"dml_ddl"`, the default: read and write the tables of the database,
+///   and create, alter and drop its tables, indexes, views and triggers.
+/// - `"dml"`: read and write its tables.
+/// - `"read_only"`: read them.
+/// - `"trusted"`: anything. For SQL the program wrote itself.
+///
+/// Under the first three a statement cannot reach a file, load an
+/// extension, attach a database, or change a setting of its connection.
+/// One that tries fails with `SqliteError`. A `Fork` is under no policy.
+///
+/// `max_rows` and `max_bytes` are the most one statement may return to
+/// Python from those methods; one that returns more fails with
+/// `LimitError` and returns nothing. The bytes of a result are eight for
+/// each value and the length of each text and blob. `None` is no limit,
+/// and a `Fork` has none.
 #[pyclass(module = "forklite", frozen)]
 struct Database {
     db: forklite::Db,
+    limits: Limits,
 }
 
 #[pymethods]
 impl Database {
     /// An empty database.
     #[new]
-    #[pyo3(signature = (*, pool_size=16, cache_pages=256, lookaside=true))]
-    fn new(py: Python<'_>, pool_size: usize, cache_pages: u32, lookaside: bool) -> PyResult<Self> {
-        let opts = options(pool_size, cache_pages, lookaside);
+    #[pyo3(signature = (
+        *,
+        pool_size=16,
+        cache_pages=256,
+        lookaside=true,
+        policy="dml_ddl",
+        max_rows=Some(MAX_ROWS),
+        max_bytes=Some(MAX_BYTES),
+    ))]
+    fn new(
+        py: Python<'_>,
+        pool_size: usize,
+        cache_pages: u32,
+        lookaside: bool,
+        policy: &str,
+        max_rows: Option<u64>,
+        max_bytes: Option<u64>,
+    ) -> PyResult<Self> {
+        let Opened { opts, limits } =
+            opened(pool_size, cache_pages, lookaside, policy, max_rows, max_bytes)?;
         let db = py.detach(|| forklite::Db::new(opts)).map_err(Fail::Lib)?;
-        Ok(Database { db })
+        Ok(Database { db, limits })
     }
 
     /// The current head, as a snapshot.
     #[getter]
     fn head(&self) -> Snapshot {
-        Snapshot { snapshot: self.db.head() }
+        Snapshot { snapshot: self.db.head(), limits: self.limits }
     }
 
     /// Opens a writable branch of the head with a connection of its own.
@@ -101,12 +188,12 @@ impl Database {
     fn fork(&self, py: Python<'_>) -> PyResult<Fork> {
         let db = &self.db;
         let fork = py.detach(|| db.fork()).map_err(Fail::Lib)?;
-        Ok(Fork::opened(fork))
+        Ok(Fork::opened(fork, self.limits))
     }
 
     /// Makes `winner` the head and returns the head it replaces.
     fn promote(&self, winner: &Snapshot) -> Snapshot {
-        Snapshot { snapshot: self.db.promote(&winner.snapshot) }
+        Snapshot { snapshot: self.db.promote(&winner.snapshot), limits: self.limits }
     }
 
     /// Makes `winner` the head only if the head is still `expected`, and
@@ -139,36 +226,68 @@ impl Database {
 /// Loads a SQLite database file into memory.
 ///
 /// The file must be at rest and not in WAL mode; it is read as plain bytes.
+///
+/// The keyword arguments are those of `Database`.
 #[pyfunction]
-#[pyo3(signature = (path, *, pool_size=16, cache_pages=256, lookaside=true))]
+#[pyo3(signature = (
+    path,
+    *,
+    pool_size=16,
+    cache_pages=256,
+    lookaside=true,
+    policy="dml_ddl",
+    max_rows=Some(MAX_ROWS),
+    max_bytes=Some(MAX_BYTES),
+))]
+#[expect(clippy::too_many_arguments, reason = "the keyword arguments of `Database`, one by one")]
 fn load(
     py: Python<'_>,
     path: PathBuf,
     pool_size: usize,
     cache_pages: u32,
     lookaside: bool,
+    policy: &str,
+    max_rows: Option<u64>,
+    max_bytes: Option<u64>,
 ) -> PyResult<Database> {
-    let opts = options(pool_size, cache_pages, lookaside);
+    let Opened { opts, limits } =
+        opened(pool_size, cache_pages, lookaside, policy, max_rows, max_bytes)?;
     let db = py.detach(|| forklite::Db::import_file(path, opts)).map_err(Fail::Lib)?;
-    Ok(Database { db })
+    Ok(Database { db, limits })
 }
 
 /// Loads a SQLite database image held in memory as `bytes`: the contents of
 /// a database file, or what `Snapshot.to_bytes` returned.
+///
+/// The keyword arguments are those of `Database`.
 #[pyfunction]
-#[pyo3(signature = (data, *, pool_size=16, cache_pages=256, lookaside=true))]
+#[pyo3(signature = (
+    data,
+    *,
+    pool_size=16,
+    cache_pages=256,
+    lookaside=true,
+    policy="dml_ddl",
+    max_rows=Some(MAX_ROWS),
+    max_bytes=Some(MAX_BYTES),
+))]
+#[expect(clippy::too_many_arguments, reason = "the keyword arguments of `Database`, one by one")]
 fn loads(
     py: Python<'_>,
     data: &[u8],
     pool_size: usize,
     cache_pages: u32,
     lookaside: bool,
+    policy: &str,
+    max_rows: Option<u64>,
+    max_bytes: Option<u64>,
 ) -> PyResult<Database> {
-    let opts = options(pool_size, cache_pages, lookaside);
+    let Opened { opts, limits } =
+        opened(pool_size, cache_pages, lookaside, policy, max_rows, max_bytes)?;
     // `bytes` never change, and the caller holds them for the length of the
     // call, so they are read with the interpreter lock released.
     let db = py.detach(|| forklite::Db::import_bytes(data, opts)).map_err(Fail::Lib)?;
-    Ok(Database { db })
+    Ok(Database { db, limits })
 }
 
 /// The version of the SQLite compiled into this package.
@@ -182,6 +301,9 @@ fn sqlite_version() -> &'static str {
 #[pyclass(module = "forklite", frozen)]
 struct Snapshot {
     pub(crate) snapshot: forklite::Snapshot,
+    /// The limits of the database the snapshot came from, which every
+    /// snapshot made from this one has too.
+    pub(crate) limits: Limits,
 }
 
 impl Snapshot {
@@ -215,7 +337,7 @@ impl Snapshot {
             let result = snapshot.apply(|tx| through(|| work(tx), &mut slot));
             back(result, slot).map(|((), child)| child)
         })?;
-        Ok(Snapshot { snapshot: child })
+        Ok(Snapshot { snapshot: child, limits: self.limits })
     }
 
     fn rows(
@@ -225,7 +347,7 @@ impl Snapshot {
         params: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Table> {
         let params = to_params(params)?;
-        self.read(py, |conn| sql::query(conn, sql, &params))
+        self.read(py, |conn| sql::query(conn, sql, &params, self.limits))
     }
 }
 
@@ -298,7 +420,7 @@ impl Snapshot {
     fn begin(&self, py: Python<'_>) -> PyResult<Transaction> {
         let snapshot = &self.snapshot;
         let tx = py.detach(|| snapshot.begin()).map_err(Fail::Lib)?;
-        Ok(Transaction::begun(tx))
+        Ok(Transaction::begun(tx, self.limits))
     }
 
     /// Opens a writable branch of this snapshot with a connection of its
@@ -308,7 +430,7 @@ impl Snapshot {
     fn fork(&self, py: Python<'_>) -> PyResult<Fork> {
         let snapshot = &self.snapshot;
         let fork = py.detach(|| snapshot.fork()).map_err(Fail::Lib)?;
-        Ok(Fork::opened(fork))
+        Ok(Fork::opened(fork, self.limits))
     }
 
     /// What `other` holds and this snapshot does not, and the reverse: the

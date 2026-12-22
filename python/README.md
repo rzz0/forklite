@@ -54,8 +54,53 @@ Every error the package raises is a `forklite.Error`: `SqliteError` for what
 SQLite reports, `InvalidImageError` for bytes that are not a database it can
 load, `ClosedError` for a transaction that has ended or a fork that is closed,
 `TransactionOpenError` for a snapshot asked of a fork whose SQL has a
-transaction open. Parameters that do not fit the statement raise `ValueError`
+transaction open, `LimitError` for a statement that returns more than its
+database hands over. Parameters that do not fit the statement raise `ValueError`
 or `TypeError`, and a file that cannot be read or written raises `OSError`.
+
+## What SQL may do, and how much it returns
+
+A program often runs SQL it did not write. So the SQL of `Snapshot` and of
+`Transaction` is held to a policy, which is an argument of `Database`, `load`
+and `loads`:
+
+| `policy` | The SQL may |
+|---|---|
+| `"read_only"` | read the tables and views of the database |
+| `"dml"` | and insert, update and delete their rows |
+| `"dml_ddl"`, the default | and create, alter and drop tables, indexes, views and triggers |
+| `"trusted"` | do anything SQLite does |
+
+Under the first three a statement cannot reach a file, attach a database,
+load an extension, change a setting of its connection, or end the
+transaction it runs in. One that tries raises `SqliteError`, with SQLite's
+`not authorized`, and changes nothing. The presets are those of the Rust
+crate, which holds each to a table of every statement, function and pragma
+of SQLite.
+
+What one statement returns to Python is bounded as well:
+
+| Argument | Default | What it bounds |
+|---|---|---|
+| `max_rows` | 1,000,000 | the rows of one `query` or `query_dicts` |
+| `max_bytes` | 67,108,864 (64 MiB) | their bytes: eight for each value, and the length of each text and blob |
+
+A statement that returns more is stopped at the row or the value that is one
+too many, raises `LimitError` and returns nothing. `None` is no limit. The
+bytes are those SQLite returned and not the size of the Python objects: on
+one desktop a million rows of three small values were 25 MiB by this count,
+took a second to return and held 240 MiB as lists and tuples. In a
+transaction, a statement that writes and returns rows (`RETURNING`) has
+written by the time it is stopped, as SQLite makes its changes before it
+returns the first row.
+
+A `Fork` is the way out of both. Its connection is its own, so its SQL is
+under no policy and what it returns has no limit; the snapshots taken of it
+are held like any other. Use it for the SQL the program wrote itself: a
+`PRAGMA`, a `VACUUM`, an integrity check.
+
+A policy says what a statement may do. It does not bound how long one runs
+or how much memory it takes: see below.
 
 ## What differs between two snapshots
 
@@ -89,7 +134,8 @@ crate does not count `diff` as part of its stable API yet.
 **Connections are reused.** `Snapshot` and `Transaction` run on connections
 from a pool, which is what makes a branch cost microseconds and not a schema
 load. So no connection object reaches Python on that path, and nothing may be
-left on one: do not run `PRAGMA` statements that change settings there. Use a
+left on one. A policy refuses the `PRAGMA` statements that change settings;
+with `policy="trusted"` it is for the program not to run them there. Use a
 `Fork` for that; its connection is its own. `db.stats()` shows what the pool
 did (`pool_opened`, `pool_reused`, `pool_discarded`).
 
@@ -109,8 +155,11 @@ A database lives in one process; another process has to load its own.
 
 ## Not there yet
 
-- No statement is refused and no call has a deadline: the policy of the Rust
-  crate is not reachable from Python. Do not run SQL from an untrusted source.
+- No call has a deadline and none has a bound on the pages it writes: the
+  deadline and the page quota of the Rust crate are not reachable from
+  Python. A statement a policy allows can still run for as long as it likes
+  and fill memory, so a policy alone is not enough for SQL from a source
+  that means harm.
 - No `sqlite3.Connection` and no DB-API (PEP 249) layer, so SQLAlchemy and
   pandas do not work on it.
 - Wheels do not support the free-threaded build of Python.
