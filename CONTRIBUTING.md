@@ -150,6 +150,9 @@ PROPTEST_CASES=4000 cargo test -p forklite --test model
 cargo test -p forklite --features probe --test cost
 ```
 
+The first one takes 64 seeds from `FORKLITE_FIRST_SEED` on (from 1000 when it
+is not set) and prints which. A failure names its seed.
+
 `tests/model.rs` runs random lists of the public operations against a naive
 model, 256 lists by default. When it fails it prints the shortest list it
 could find that still fails and writes the seed to

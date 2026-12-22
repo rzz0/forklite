@@ -18,7 +18,8 @@ moving to a new major version of `rusqlite` counts as a breaking change.
   3.55). The bundled SQLite is one of them; a system SQLite or a later
   `libsqlite3-sys` may not be.
 - Tests: every cell of the variant matrix is compared with its record on each
-  run.
+  run, and the long differential run takes its first seed from
+  `FORKLITE_FIRST_SEED`.
 
 ## 0.1.1
 
