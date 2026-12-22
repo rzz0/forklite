@@ -48,11 +48,15 @@ version `xtask/src/steps.rs` names. To work on the bindings by hand,
 `maturin develop` in `python/` builds the extension in place.
 
 The same command runs on Linux x86-64 and arm64, Windows x86-64 and macOS
-arm64 every week and on a pull request that changes what a wheel is built
-from (`.github/workflows/wheels.yml`). Each wheel that passed its tests is
-kept as an artifact of the run. Nothing is published, and no merge waits for
-any of the four jobs. The macOS one is the only job on macOS, and it fails
-without having run when no runner is assigned.
+arm64 every week, and on the first three for a pull request that changes
+what a wheel is built from (`.github/workflows/wheels.yml`). Each wheel that
+passed its tests is kept as an artifact of the run. Nothing is published,
+and no merge waits for any of these jobs. The macOS one is the only job on
+macOS. It runs every week and when the workflow is started by hand, and not
+for a pull request: when no hosted runner is assigned it is cancelled without
+having run, and there that is a red mark that says nothing about the change.
+A change that breaks the macOS wheel is found by the weekly run, after its
+merge.
 
 A job named `gate` succeeds only when every other job did.
 
