@@ -15,20 +15,26 @@ every page the statement did not write.
         left = tx.query("SELECT count(*) FROM users")
     other = tx.snapshot
     db.promote(child)
+    changes = base.diff(child)
 
 ``execute`` and ``begin`` run on connections the database keeps and reuses.
 A :class:`Fork` is a branch with a connection of its own, for work that holds
-one or changes its settings.
+one or changes its settings. ``diff`` says what differs between two
+snapshots, as a :class:`Diff`.
 """
 
 from ._forklite import (
     ClosedError,
     Database,
+    Diff,
+    DiffRow,
     Error,
     Fork,
     InvalidImageError,
+    SchemaRow,
     Snapshot,
     SqliteError,
+    TableDiff,
     Transaction,
     TransactionOpenError,
     __version__,
@@ -40,11 +46,15 @@ from ._forklite import (
 __all__ = [
     "ClosedError",
     "Database",
+    "Diff",
+    "DiffRow",
     "Error",
     "Fork",
     "InvalidImageError",
+    "SchemaRow",
     "Snapshot",
     "SqliteError",
+    "TableDiff",
     "Transaction",
     "TransactionOpenError",
     "__version__",

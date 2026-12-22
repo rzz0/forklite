@@ -39,6 +39,7 @@
     clippy::cast_sign_loss
 )]
 
+mod diff;
 mod fail;
 mod fork;
 mod sql;
@@ -52,6 +53,7 @@ use forklite::rusqlite::{self, Connection};
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyBytes, PyDict, PyList};
 
+use crate::diff::{Diff, DiffRow, SchemaRow, TableDiff};
 use crate::fail::{Fail, back, through};
 use crate::fork::Fork;
 use crate::transaction::Transaction;
@@ -309,6 +311,28 @@ impl Snapshot {
         Ok(Fork::opened(fork))
     }
 
+    /// What `other` holds and this snapshot does not, and the reverse: the
+    /// rows of `sqlite_schema` that differ, and for each table the rows that
+    /// were inserted, deleted and updated, by key. This snapshot is the
+    /// first and `other` the second. They may be any two, of one database or
+    /// of two, as long as both store text in one encoding.
+    ///
+    /// Two snapshots that share every page are found equal without reading a
+    /// row. Otherwise both are attached to a connection opened for this call
+    /// and compared in SQL, table by table, at a cost that follows the size
+    /// of the tables and not what changed in them. The answer is held in
+    /// memory, every changed row of it.
+    ///
+    /// Tables are matched by name and their rows by rowid, or by primary key
+    /// for a table `WITHOUT ROWID`. A table that is new, or whose `CREATE
+    /// TABLE` statement is not the one it was, is given whole in `inserted`.
+    /// A virtual table is not compared; its shadow tables are.
+    fn diff(&self, py: Python<'_>, other: &Snapshot) -> PyResult<Diff> {
+        let (first, second) = (&self.snapshot, &other.snapshot);
+        let diff = py.detach(|| first.diff(second)).map_err(Fail::Lib)?;
+        Diff::new(py, diff)
+    }
+
     /// The database as the bytes of a SQLite database file.
     fn to_bytes<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
         let snapshot = &self.snapshot;
@@ -347,6 +371,10 @@ fn _forklite(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Snapshot>()?;
     m.add_class::<Transaction>()?;
     m.add_class::<Fork>()?;
+    m.add_class::<Diff>()?;
+    m.add_class::<TableDiff>()?;
+    m.add_class::<DiffRow>()?;
+    m.add_class::<SchemaRow>()?;
     m.add_function(wrap_pyfunction!(load, m)?)?;
     m.add_function(wrap_pyfunction!(loads, m)?)?;
     m.add_function(wrap_pyfunction!(sqlite_version, m)?)?;

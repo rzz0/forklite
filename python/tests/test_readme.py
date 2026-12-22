@@ -30,6 +30,13 @@ def test_the_first_example_runs(tmp_path, monkeypatch):
     assert names["child"].query(names_of) == [("Ada",), ("Grace",), ("Edsger",)]
     assert names["other"].query(names_of) == [("Augusta",), ("Edsger",)]
     assert names["db"].head.same_as(names["child"])
+    # One row of one table differs, and nothing of the schema.
+    changes = names["changes"]
+    assert (changes.schema_removed, changes.schema_added, changes.is_empty) == ((), (), False)
+    (users,) = changes.tables
+    assert (users.name, users.key, users.columns) == ("users", ("rowid",), ("id", "name"))
+    assert (users.deleted, users.inserted) == ((), ())
+    assert [(row.key, row.values) for row in users.updated] == [((1,), (1, "Ada"))]
 
 
 def test_the_readme_names_every_class_and_function():
