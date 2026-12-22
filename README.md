@@ -39,8 +39,9 @@ allocated memory.**
 **Status: research prototype.** Everything lives in memory: no durability,
 no network, no server, no merging of branches. The API will change. The
 engine is unmodified SQLite, bundled through `rusqlite`, so SQL, JSON and
-FTS5 behave as usual. Tested on Linux, macOS and Windows; measured on
-Windows and Linux.
+FTS5 behave as usual. Tested on Linux and Windows on every change; measured
+on Windows and Linux. macOS passed the same suite until December 2026 and is
+not tested now.
 
 ## Install
 

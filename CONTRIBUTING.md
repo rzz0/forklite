@@ -24,9 +24,10 @@ its exit code and time, and the end of the output of any that failed.
 `just evidence` prints that file. The steps are listed in
 `xtask/src/steps.rs`, and the full run needs `tar`.
 
-CI runs `just evidence` on Linux and Windows for every pull request, and on
-macOS after a change reaches `main`: a pull request does not wait for a macOS
-runner, so a failure there is found after the merge. Five more checks have
+CI runs `just evidence` on Linux and Windows for every pull request. Nothing
+runs on macOS now: GitHub's hosted macOS runners were assigned to few of the
+runs, and a job that waits for one fails without having run. A change that
+breaks only macOS is not found by CI. Five more checks have
 recipes of their own and run for every pull request too: `just msrv`,
 `just miri`, `just asan`, `just tsan` and `just deny`. rustup installs the
 toolchain each of the first four needs. The two sanitizers run on Linux
