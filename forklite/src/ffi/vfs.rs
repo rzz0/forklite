@@ -6,9 +6,13 @@
 //! A main database file is addressed by name, `forklite-<id>`. The creator
 //! registers the file under that id and opens one connection. The open takes
 //! the name away, so the connection owns the only handle there can be.
+//!
+//! A connection whose files share a [`Budget`] is opened on a VFS of its
+//! own, a copy of this one under another name: see [`BudgetedVfs`].
 
+use std::cell::UnsafeCell;
 use std::collections::HashMap;
-use std::ffi::{CStr, c_char, c_int, c_void};
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Once, OnceLock};
@@ -27,6 +31,89 @@ const MAX_PATHNAME: c_int = 512;
 const SECTOR_SIZE: c_int = 4096;
 const _: () = assert!(PAGE_SIZE == 4096);
 
+/// How many granules the files of one connection may hold that no snapshot
+/// shares, and how many they hold.
+///
+/// A database with a quota gives each of its pooled connections one. The
+/// connection's main file and the nameless files SQLite opens for it, for a
+/// temporary table or a sort that does not fit in memory, charge to it each
+/// granule they allocate: one copied from the snapshot to be written, or one
+/// added to a file. A write that needs a granule more than the limit fails.
+/// What a file charged is given back when the file is cut, closed, or
+/// pointed at other contents.
+///
+/// A connection is used by one thread at a time, so its files charge in
+/// turn. The counters are atomics because the files are shared.
+pub(crate) struct Budget {
+    limit: AtomicU64,
+    held: AtomicU64,
+    peak: AtomicU64,
+    written: AtomicU64,
+    refused: AtomicBool,
+}
+
+/// What one call did with its budget.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Spent {
+    /// The most granules the files held at one time.
+    pub(crate) peak: u64,
+    /// Granules the writes covered, counted each time one was written.
+    pub(crate) written: u64,
+    /// Whether a write was refused for want of room.
+    pub(crate) refused: bool,
+}
+
+impl Budget {
+    fn new() -> Arc<Self> {
+        Arc::new(Budget {
+            limit: AtomicU64::new(u64::MAX),
+            held: AtomicU64::new(0),
+            peak: AtomicU64::new(0),
+            written: AtomicU64::new(0),
+            refused: AtomicBool::new(false),
+        })
+    }
+
+    /// Begins a call with room for `limit` granules: what the call before
+    /// reached is forgotten. Its files hold nothing by now, unless a
+    /// temporary file of its is still open.
+    pub(crate) fn begin(&self, limit: u64) {
+        self.limit.store(limit, Ordering::Relaxed);
+        self.peak.store(self.held(), Ordering::Relaxed);
+        self.written.store(0, Ordering::Relaxed);
+        self.refused.store(false, Ordering::Relaxed);
+    }
+
+    /// Granules the files hold now.
+    pub(crate) fn held(&self) -> u64 {
+        self.held.load(Ordering::Relaxed)
+    }
+
+    /// What the call did since `begin`.
+    pub(crate) fn spent(&self) -> Spent {
+        Spent {
+            peak: self.peak.load(Ordering::Relaxed),
+            written: self.written.load(Ordering::Relaxed),
+            refused: self.refused.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Granules a write may still allocate.
+    fn room(&self) -> u64 {
+        self.limit.load(Ordering::Relaxed).saturating_sub(self.held())
+    }
+
+    fn take(&self, granules: u64) {
+        let held = self.held().saturating_add(granules);
+        self.held.store(held, Ordering::Relaxed);
+        self.peak.fetch_max(held, Ordering::Relaxed);
+    }
+
+    fn give_back(&self, granules: u64) {
+        self.held.store(self.held().saturating_sub(granules), Ordering::Relaxed);
+    }
+}
+
 /// One database file. Shared between the SQLite file handle and the `Fork`
 /// that owns the connection, which reads it to take snapshots.
 pub(crate) struct ForkFile {
@@ -36,6 +123,10 @@ pub(crate) struct ForkFile {
     force_cache_reset: AtomicBool,
     /// Highest file lock the connection holds, as SQLite last reported it.
     lock_level: AtomicI32,
+    /// What the granules this file allocates are charged to, if anything.
+    budget: Option<Arc<Budget>>,
+    /// Granules this file has charged and not given back.
+    charged: AtomicU64,
 }
 
 /// Where SQLite's pager reads the 16 "file version" bytes it compares with
@@ -55,10 +146,22 @@ const IMPOSSIBLE_VERSION: [u8; VERSION_LEN as usize] = [
 
 impl ForkFile {
     pub(crate) fn new(table: PageTable) -> Arc<Self> {
+        Self::with(table, None)
+    }
+
+    /// A file that charges the granules it allocates to `budget`. The
+    /// granules `table` has now are not charged: they are a snapshot's.
+    pub(crate) fn budgeted(table: PageTable, budget: Arc<Budget>) -> Arc<Self> {
+        Self::with(table, Some(budget))
+    }
+
+    fn with(table: PageTable, budget: Option<Arc<Budget>>) -> Arc<Self> {
         Arc::new(ForkFile {
             table: Mutex::new(table),
             force_cache_reset: AtomicBool::new(false),
             lock_level: AtomicI32::new(ffi::SQLITE_LOCK_NONE),
+            budget,
+            charged: AtomicU64::new(0),
         })
     }
 
@@ -74,13 +177,88 @@ impl ForkFile {
     /// responsible for the cache.
     pub(crate) fn rebind(&self, table: PageTable, forge_version: bool) {
         *self.table.lock() = table;
+        // The granules the file allocated went with the old contents, or
+        // are a snapshot's now.
+        self.settle();
         self.force_cache_reset.store(forge_version, Ordering::Release);
+    }
+
+    /// Gives back to the budget everything this file charged.
+    fn settle(&self) {
+        if let Some(budget) = &self.budget {
+            budget.give_back(self.charged.swap(0, Ordering::Relaxed));
+        }
+    }
+
+    /// `xWrite`: within the budget, when the file has one.
+    fn write(&self, at: u64, data: &[u8]) -> c_int {
+        let mut table = self.table.lock();
+        let Some(budget) = &self.budget else {
+            return match table.write_at(at, data) {
+                Ok(()) => ffi::SQLITE_OK,
+                Err(_) => ffi::SQLITE_FULL,
+            };
+        };
+        let room = budget.room();
+        let mut left = room;
+        let done = table.write_within(at, data, &mut left);
+        let took = room.saturating_sub(left);
+        self.charged.fetch_add(took, Ordering::Relaxed);
+        budget.take(took);
+        let covered = u64::try_from(data.len().div_ceil(PAGE_SIZE)).unwrap_or(u64::MAX);
+        budget.written.fetch_add(covered, Ordering::Relaxed);
+        match done {
+            Ok(true) => ffi::SQLITE_OK,
+            Ok(false) => {
+                budget.refused.store(true, Ordering::Relaxed);
+                ffi::SQLITE_FULL
+            }
+            Err(_) => ffi::SQLITE_FULL,
+        }
+    }
+
+    /// `xTruncate`. A file with a budget gives back the granules the cut
+    /// freed, and is charged for the one a cut inside a shared granule
+    /// copies.
+    fn truncate(&self, size: u64) -> c_int {
+        let mut table = self.table.lock();
+        let alone =
+            |table: &PageTable| u64::try_from(table.stats().unique_pages).unwrap_or(u64::MAX);
+        let before = self.budget.as_ref().map(|_| alone(&table));
+        let rc = match table.truncate(size) {
+            Ok(()) => ffi::SQLITE_OK,
+            Err(_) => ffi::SQLITE_FULL,
+        };
+        if let (Some(budget), Some(before)) = (&self.budget, before) {
+            let after = alone(&table);
+            if after >= before {
+                let took = after.saturating_sub(before);
+                self.charged.fetch_add(took, Ordering::Relaxed);
+                budget.take(took);
+            } else {
+                // No more than the file charged: a granule that became this
+                // file's alone because its snapshot was dropped was never
+                // charged.
+                let charged = self.charged.load(Ordering::Relaxed);
+                let freed = before.saturating_sub(after).min(charged);
+                self.charged.store(charged.saturating_sub(freed), Ordering::Relaxed);
+                budget.give_back(freed);
+            }
+        }
+        rc
     }
 
     /// True when the connection holds no file lock: no transaction and no
     /// statement in progress, and not in exclusive locking mode.
     pub(crate) fn is_unlocked(&self) -> bool {
         self.lock_level.load(Ordering::Acquire) == ffi::SQLITE_LOCK_NONE
+    }
+}
+
+impl Drop for ForkFile {
+    /// A file that is closed holds nothing.
+    fn drop(&mut self) {
+        self.settle();
     }
 }
 
@@ -118,42 +296,16 @@ pub(crate) fn register() -> Result<(), c_int> {
             clippy::disallowed_methods,
             reason = "the registered struct is leaked on purpose: SQLite keeps the pointer"
         )]
-        let rc = if default_vfs.is_null() {
-            ffi::SQLITE_ERROR
-        } else if let Ok(os_file_size) = c_int::try_from(size_of::<CowFile>()) {
-            // SAFETY: an all-zero sqlite3_vfs is valid (null pointers, no
-            // callbacks).
-            let mut vfs: ffi::sqlite3_vfs = unsafe { std::mem::zeroed() };
-            vfs.iVersion = 2;
-            vfs.szOsFile = os_file_size;
-            vfs.mxPathname = MAX_PATHNAME;
-            vfs.zName = VFS_NAME_C.as_ptr();
-            vfs.pAppData = default_vfs.cast();
-            vfs.xOpen = Some(x_open);
-            vfs.xDelete = Some(x_delete);
-            vfs.xAccess = Some(x_access);
-            vfs.xFullPathname = Some(x_full_pathname);
-            vfs.xRandomness = Some(x_randomness);
-            vfs.xSleep = Some(x_sleep);
-            vfs.xCurrentTime = Some(x_current_time);
-            vfs.xGetLastError = Some(x_get_last_error);
-            vfs.xCurrentTimeInt64 = Some(x_current_time_int64);
-            // Extension loading goes straight to the platform VFS.
-            // SAFETY: `default_vfs` is not null and points to a VFS that is
-            // never freed. One field is read through the raw pointer.
-            vfs.xDlOpen = unsafe { (*default_vfs).xDlOpen };
-            // SAFETY: as for xDlOpen.
-            vfs.xDlError = unsafe { (*default_vfs).xDlError };
-            // SAFETY: as for xDlOpen.
-            vfs.xDlSym = unsafe { (*default_vfs).xDlSym };
-            // SAFETY: as for xDlOpen.
-            vfs.xDlClose = unsafe { (*default_vfs).xDlClose };
-            // SAFETY: the struct is fully initialised and is leaked, because
-            // SQLite keeps the pointer for the life of the process. `zName`
-            // points to a static string.
-            unsafe { ffi::sqlite3_vfs_register(Box::leak(Box::new(vfs)), 0) }
-        } else {
-            ffi::SQLITE_ERROR
+        let rc = match forklite_vfs(default_vfs) {
+            Some(mut vfs) => {
+                vfs.zName = VFS_NAME_C.as_ptr();
+                vfs.xOpen = Some(x_open);
+                // SAFETY: the struct is fully initialised and is leaked,
+                // because SQLite keeps the pointer for the life of the
+                // process. `zName` points to a static string.
+                unsafe { ffi::sqlite3_vfs_register(Box::leak(Box::new(vfs)), 0) }
+            }
+            None => ffi::SQLITE_ERROR,
         };
         // `call_once` runs this closure once, so the cell is still empty.
         RESULT.get_or_init(|| rc);
@@ -162,6 +314,161 @@ pub(crate) fn register() -> Result<(), c_int> {
         Some(ffi::SQLITE_OK) => Ok(()),
         Some(rc) => Err(rc),
         None => Err(ffi::SQLITE_ERROR),
+    }
+}
+
+/// The forklite VFS over the platform VFS `default_vfs`, but for its name
+/// and its `xOpen`, which whoever registers it sets. `None` when there is
+/// no platform VFS.
+fn forklite_vfs(default_vfs: *mut ffi::sqlite3_vfs) -> Option<ffi::sqlite3_vfs> {
+    if default_vfs.is_null() {
+        return None;
+    }
+    // SAFETY: an all-zero sqlite3_vfs is valid (null pointers, no
+    // callbacks).
+    let mut vfs: ffi::sqlite3_vfs = unsafe { std::mem::zeroed() };
+    vfs.iVersion = 2;
+    vfs.szOsFile = c_int::try_from(size_of::<CowFile>()).ok()?;
+    vfs.mxPathname = MAX_PATHNAME;
+    vfs.pAppData = default_vfs.cast();
+    vfs.xDelete = Some(x_delete);
+    vfs.xAccess = Some(x_access);
+    vfs.xFullPathname = Some(x_full_pathname);
+    vfs.xRandomness = Some(x_randomness);
+    vfs.xSleep = Some(x_sleep);
+    vfs.xCurrentTime = Some(x_current_time);
+    vfs.xGetLastError = Some(x_get_last_error);
+    vfs.xCurrentTimeInt64 = Some(x_current_time_int64);
+    // Extension loading goes straight to the platform VFS.
+    // SAFETY: `default_vfs` is not null and points to a VFS that is never
+    // freed. One field is read through the raw pointer.
+    vfs.xDlOpen = unsafe { (*default_vfs).xDlOpen };
+    // SAFETY: as for xDlOpen.
+    vfs.xDlError = unsafe { (*default_vfs).xDlError };
+    // SAFETY: as for xDlOpen.
+    vfs.xDlSym = unsafe { (*default_vfs).xDlSym };
+    // SAFETY: as for xDlOpen.
+    vfs.xDlClose = unsafe { (*default_vfs).xDlClose };
+    Some(vfs)
+}
+
+/// The VFS a connection with a budget is opened on: the forklite VFS under a
+/// name of its own, with the budget beside it.
+///
+/// SQLite does not say which connection it opens a nameless file for. It
+/// does open the file on the connection's VFS, so a VFS that one connection
+/// uses says it: `x_open_budgeted` is the `xOpen` of these and of no other
+/// VFS, and gives every nameless file the budget of its VFS.
+///
+/// One of these is never freed and never changed once SQLite has it, like
+/// the VFS it copies. A connection that is closed gives its VFS back to be
+/// used by the next one (`Slot`), so there are as many as there were
+/// connections with a budget open at one time. Because nothing is freed, a
+/// connection that outlived its `Slot` would count its granules against
+/// another connection's budget and nothing worse.
+#[repr(C)]
+struct BudgetedVfs {
+    /// First, so that the pointer SQLite passes to `xOpen` points to this
+    /// struct. In a cell, because SQLite links its VFSes through a field of
+    /// it while the library holds a shared reference.
+    base: UnsafeCell<ffi::sqlite3_vfs>,
+    /// What `base.zName` points into.
+    name: CString,
+    budget: Arc<Budget>,
+}
+
+impl BudgetedVfs {
+    /// The pointer SQLite knows this VFS by. It is made from the whole
+    /// struct and points to its first field, so that `x_open_budgeted`,
+    /// which is handed it back, may read the budget through it. A pointer
+    /// made from `base` alone would be good for `base` and nothing else.
+    fn as_sqlite(&self) -> *mut ffi::sqlite3_vfs {
+        ptr::from_ref(self).cast::<ffi::sqlite3_vfs>().cast_mut()
+    }
+}
+
+// SAFETY: `name` and `budget` are not changed after the struct is made, and
+// `Budget` is all atomics. `base` is read and written by SQLite alone, under
+// the mutex of its VFS list; the library never looks into it again.
+unsafe impl Sync for BudgetedVfs {}
+// SAFETY: as for `Sync`: nothing in it belongs to a thread.
+unsafe impl Send for BudgetedVfs {}
+
+/// The budgeted VFSes no connection is using.
+fn free_slots() -> &'static Mutex<Vec<&'static BudgetedVfs>> {
+    static FREE: OnceLock<Mutex<Vec<&'static BudgetedVfs>>> = OnceLock::new();
+    FREE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// A budgeted VFS in use by one connection, and its budget. Dropping it
+/// lets another connection have the VFS, so it is dropped after the
+/// connection that was opened on it is closed.
+pub(crate) struct Slot(&'static BudgetedVfs);
+
+impl Slot {
+    /// A VFS for one connection: one that is free, or a new one.
+    pub(crate) fn take() -> Result<Slot, c_int> {
+        if let Some(free) = free_slots().lock().pop() {
+            return Ok(Slot(free));
+        }
+        register()?;
+        // SAFETY: the name is a NUL-terminated static string. SQLite
+        // returns null or the VFS `register` leaked, which is never freed.
+        let main = unsafe { ffi::sqlite3_vfs_find(VFS_NAME_C.as_ptr()) };
+        if main.is_null() {
+            return Err(ffi::SQLITE_ERROR);
+        }
+        // The platform VFS the forklite VFS was registered over, so that
+        // both forward to the same one.
+        // SAFETY: `main` is not null and points to the struct `register`
+        // leaked. One field is read, which nothing writes once the struct
+        // is registered: SQLite changes only the link to the next VFS.
+        let default_vfs = unsafe { (*main).pAppData };
+        let Some(mut base) = forklite_vfs(default_vfs.cast()) else {
+            return Err(ffi::SQLITE_ERROR);
+        };
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let Ok(name) = CString::new(format!("{VFS_NAME}-budget-{id}")) else {
+            return Err(ffi::SQLITE_ERROR);
+        };
+        // The bytes of a `CString` do not move when the `CString` does.
+        base.zName = name.as_ptr();
+        base.xOpen = Some(x_open_budgeted);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the registered struct is leaked on purpose: SQLite keeps the pointer"
+        )]
+        let vfs: &'static BudgetedVfs = Box::leak(Box::new(BudgetedVfs {
+            base: UnsafeCell::new(base),
+            name,
+            budget: Budget::new(),
+        }));
+        // SAFETY: the struct is fully initialised and is never freed or
+        // moved. `zName` points into `name`, which lives as long. SQLite
+        // writes through the pointer only the link to the next VFS, which
+        // is in the cell.
+        let rc = unsafe { ffi::sqlite3_vfs_register(vfs.as_sqlite(), 0) };
+        if rc != ffi::SQLITE_OK {
+            return Err(rc);
+        }
+        Ok(Slot(vfs))
+    }
+
+    /// The name to open the connection with.
+    pub(crate) fn vfs_name(&self) -> &str {
+        // Made by `format!`, so it is UTF-8.
+        self.0.name.to_str().unwrap_or(VFS_NAME)
+    }
+
+    /// What the files of the connection charge to.
+    pub(crate) fn budget(&self) -> &Arc<Budget> {
+        &self.0.budget
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        free_slots().lock().push(self.0);
     }
 }
 
@@ -225,6 +532,43 @@ unsafe extern "C" fn x_open(
     flags: c_int,
     out_flags: *mut c_int,
 ) -> c_int {
+    // SAFETY: the arguments are passed on as SQLite gave them.
+    unsafe { open(name, file, flags, out_flags, None) }
+}
+
+/// `xOpen` of a [`BudgetedVfs`], and of no other VFS.
+unsafe extern "C" fn x_open_budgeted(
+    vfs: *mut ffi::sqlite3_vfs,
+    name: ffi::sqlite3_filename,
+    file: *mut ffi::sqlite3_file,
+    flags: c_int,
+    out_flags: *mut c_int,
+) -> c_int {
+    // SAFETY: SQLite passes the VFS the file is opened on, and this
+    // callback is set only in the `base` of a `BudgetedVfs`: the first
+    // field of a `repr(C)` struct, in a cell that has the layout of what it
+    // holds. SQLite was given the pointer `BudgetedVfs::as_sqlite` makes,
+    // which is to the whole struct. So `vfs` points to a `BudgetedVfs`,
+    // which is never freed, and `budget` is not changed after the struct is
+    // made.
+    let budget = unsafe { &(*vfs.cast::<BudgetedVfs>()).budget };
+    // SAFETY: the arguments are passed on as SQLite gave them.
+    unsafe { open(name, file, flags, out_flags, Some(budget)) }
+}
+
+/// What `xOpen` does. With a budget, the nameless files charge to it; a
+/// main file was made with its budget by whoever published it.
+///
+/// # Safety
+/// `name`, `file`, `flags` and `out_flags` are the arguments of an `xOpen`
+/// call by SQLite.
+unsafe fn open(
+    name: ffi::sqlite3_filename,
+    file: *mut ffi::sqlite3_file,
+    flags: c_int,
+    out_flags: *mut c_int,
+    budget: Option<&Arc<Budget>>,
+) -> c_int {
     let cow = file.cast::<CowFile>();
     // SAFETY: SQLite passes szOsFile writable bytes. pMethods must be null
     // on failure so SQLite does not call xClose.
@@ -247,7 +591,7 @@ unsafe extern "C" fn x_open(
         }
     } else if name.is_null() {
         // Anonymous temporary file, private to this handle.
-        ForkFile::new(PageTable::new())
+        ForkFile::with(PageTable::new(), budget.cloned())
     } else {
         // Named journals and WAL files are not supported: the connection
         // must stay in journal_mode=MEMORY.
@@ -329,11 +673,7 @@ unsafe extern "C" fn x_write(
     let data = unsafe { std::slice::from_raw_parts(buf.cast::<u8>(), len) };
     let _probe = crate::probe::span(crate::probe::Phase::VfsWrite);
     // SAFETY: `file` is an open CowFile.
-    let mut table = unsafe { fork_file(file) }.table.lock();
-    match table.write_at(at, data) {
-        Ok(()) => ffi::SQLITE_OK,
-        Err(_) => ffi::SQLITE_FULL,
-    }
+    unsafe { fork_file(file) }.write(at, data)
 }
 
 unsafe extern "C" fn x_truncate(file: *mut ffi::sqlite3_file, size: ffi::sqlite3_int64) -> c_int {
@@ -342,11 +682,7 @@ unsafe extern "C" fn x_truncate(file: *mut ffi::sqlite3_file, size: ffi::sqlite3
         return ffi::SQLITE_IOERR_TRUNCATE;
     };
     // SAFETY: `file` is an open CowFile.
-    let mut table = unsafe { fork_file(file) }.table.lock();
-    match table.truncate(size) {
-        Ok(()) => ffi::SQLITE_OK,
-        Err(_) => ffi::SQLITE_FULL,
-    }
+    unsafe { fork_file(file) }.truncate(size)
 }
 
 unsafe extern "C" fn x_sync(_file: *mut ffi::sqlite3_file, _flags: c_int) -> c_int {
@@ -574,6 +910,22 @@ mod tests {
             let (rc, handle) = Handle::open(name, flags);
             assert_eq!(rc, ffi::SQLITE_OK);
             assert!(handle.methods().is_some());
+            handle
+        }
+
+        /// Opens a nameless file as SQLite does for a connection that was
+        /// opened on `vfs`: with the `xOpen` of a budgeted VFS.
+        fn opened_on(vfs: &BudgetedVfs) -> Handle {
+            let mut handle = Handle { memory: Box::new(MaybeUninit::uninit()) };
+            let mut out_flags = -1;
+            // SAFETY: the first argument is the pointer SQLite is given to
+            // a `BudgetedVfs`, as it is when SQLite calls this. The name is
+            // null, the file is a buffer of the size of a `CowFile`, and
+            // `out_flags` is a valid out pointer.
+            let rc = unsafe {
+                x_open_budgeted(vfs.as_sqlite(), ptr::null(), handle.raw(), TEMP, &mut out_flags)
+            };
+            assert_eq!((rc, out_flags), (ffi::SQLITE_OK, TEMP));
             handle
         }
 
@@ -823,6 +1175,209 @@ mod tests {
         assert_eq!(handle.truncate(0), ffi::SQLITE_OK);
         assert_eq!(handle.size(), 0);
     }
+
+    /// A budgeted VFS as `Slot::take` makes one, but for SQLite: it is not
+    /// registered, and only its budget is read.
+    fn budgeted_vfs(limit: u64) -> BudgetedVfs {
+        // SAFETY: an all-zero sqlite3_vfs is valid: null pointers and no
+        // callbacks.
+        let base: ffi::sqlite3_vfs = unsafe { std::mem::zeroed() };
+        let vfs = BudgetedVfs {
+            base: UnsafeCell::new(base),
+            name: c"unregistered".into(),
+            budget: Budget::new(),
+        };
+        vfs.budget.begin(limit);
+        vfs
+    }
+
+    fn page_at(n: usize) -> i64 {
+        i64::try_from(n.checked_mul(PAGE_SIZE).unwrap()).unwrap()
+    }
+
+    fn spent(peak: u64, written: u64, refused: bool) -> Spent {
+        Spent { peak, written, refused }
+    }
+
+    #[test]
+    fn a_nameless_file_of_a_budgeted_vfs_charges_the_pages_it_allocates() {
+        let vfs = budgeted_vfs(4);
+        let budget = &vfs.budget;
+        let mut file = Handle::opened_on(&vfs);
+        let page = vec![0x5A; PAGE_SIZE];
+        for n in 0..3 {
+            assert_eq!(file.write(page_at(n), &page), ffi::SQLITE_OK);
+        }
+        assert_eq!((budget.held(), budget.spent()), (3, spent(3, 3, false)));
+        // Written again, whole and in part: the pages are the file's
+        // already. The writes are counted and the pages are not.
+        assert_eq!(file.write(page_at(1), &vec![0xA5; PAGE_SIZE]), ffi::SQLITE_OK);
+        assert_eq!(file.write(page_at(2) + 9, b"part"), ffi::SQLITE_OK);
+        assert_eq!((budget.held(), budget.spent()), (3, spent(3, 5, false)));
+        // Two pages more with room for one: the first is written, and the
+        // file ends after it.
+        assert_eq!(file.write(page_at(3), &vec![0x11; 2 * PAGE_SIZE]), ffi::SQLITE_FULL);
+        assert_eq!((budget.held(), budget.spent()), (4, spent(4, 7, true)));
+        assert_eq!(file.size(), page_at(4));
+        assert_eq!(file.read(page_at(3), 4), (ffi::SQLITE_OK, vec![0x11; 4]));
+        // With no room a page the file has is still written, and no other.
+        assert_eq!(file.write(page_at(0), &vec![0x22; PAGE_SIZE]), ffi::SQLITE_OK);
+        assert_eq!(file.write(page_at(9), b"x"), ffi::SQLITE_FULL);
+        assert_eq!(file.size(), page_at(4));
+        // A cut gives back the pages it frees, and a second file of the
+        // connection has that room.
+        assert_eq!(file.truncate(page_at(1)), ffi::SQLITE_OK);
+        assert_eq!(budget.held(), 1);
+        let mut other = Handle::opened_on(&vfs);
+        assert_eq!(other.write(0, &vec![0x33; 3 * PAGE_SIZE]), ffi::SQLITE_OK);
+        assert_eq!(other.write(page_at(3), &page), ffi::SQLITE_FULL);
+        assert_eq!(budget.held(), 4);
+        // A file that is closed holds nothing.
+        assert_eq!(other.close(), ffi::SQLITE_OK);
+        assert_eq!(budget.held(), 1);
+        assert_eq!(file.close(), ffi::SQLITE_OK);
+        assert_eq!((budget.held(), budget.spent()), (0, spent(4, 13, true)));
+        // The next call starts its own count, with the room it is given.
+        budget.begin(2);
+        assert_eq!((budget.held(), budget.spent()), (0, spent(0, 0, false)));
+        let mut file = Handle::opened_on(&vfs);
+        assert_eq!(file.write(0, &vec![0x44; 2 * PAGE_SIZE]), ffi::SQLITE_OK);
+        assert_eq!(file.write(page_at(2), &page), ffi::SQLITE_FULL);
+        // A file left open across calls keeps what it holds, and the count
+        // of the call after starts from there.
+        budget.begin(3);
+        assert_eq!((budget.held(), budget.spent()), (2, spent(2, 0, false)));
+        assert_eq!(file.write(page_at(2), &page), ffi::SQLITE_OK);
+        assert_eq!(file.write(page_at(3), &page), ffi::SQLITE_FULL);
+    }
+
+    #[test]
+    fn a_main_file_charges_what_it_copies_from_its_snapshot_until_it_is_rebound() {
+        let budget = Budget::new();
+        budget.begin(2);
+        let bytes: Vec<u8> = (0..4 * PAGE_SIZE).map(|i| u8::try_from(i % 251).unwrap()).collect();
+        let snapshot = PageTable::from_bytes(&bytes).unwrap();
+        let file = ForkFile::budgeted(snapshot.clone(), budget.clone());
+        let (id, name) = publish(file.clone());
+        let mut handle = Handle::opened(Some(name.as_bytes()), MAIN);
+        unpublish(id);
+        // The pages of the snapshot are not the file's: none is charged.
+        assert_eq!(budget.held(), 0);
+        // The bytes a page of the snapshot holds, written back: the page
+        // stays the snapshot's. A rollback does this with no room left.
+        assert_eq!(handle.write(page_at(1), &bytes[PAGE_SIZE..2 * PAGE_SIZE]), ffi::SQLITE_OK);
+        assert_eq!((budget.held(), budget.spent()), (0, spent(0, 1, false)));
+        // Other bytes copy the page, once.
+        assert_eq!(handle.write(page_at(0) + 5, b"changed"), ffi::SQLITE_OK);
+        assert_eq!(handle.write(page_at(0) + 50, b"again"), ffi::SQLITE_OK);
+        assert_eq!(handle.write(page_at(1), &vec![1; PAGE_SIZE]), ffi::SQLITE_OK);
+        assert_eq!((budget.held(), budget.spent()), (2, spent(2, 4, false)));
+        assert_eq!(handle.write(page_at(2), &vec![2; PAGE_SIZE]), ffi::SQLITE_FULL);
+        // The page that was refused is the snapshot's still, here and
+        // there, and what a rollback writes to it goes through.
+        assert_eq!(handle.read(page_at(2), 8).1, bytes[2 * PAGE_SIZE..][..8]);
+        assert_eq!(handle.write(page_at(2), &bytes[2 * PAGE_SIZE..3 * PAGE_SIZE]), ffi::SQLITE_OK);
+        assert_eq!(handle.write(page_at(1), &bytes[PAGE_SIZE..2 * PAGE_SIZE]), ffi::SQLITE_OK);
+        assert_eq!(snapshot.to_bytes(), bytes);
+        assert_eq!((budget.held(), budget.spent()), (2, spent(2, 7, true)));
+        // A cut in the middle of a page of the snapshot copies the page to
+        // clear its end: it is charged, with room or without.
+        assert_eq!(handle.truncate(page_at(3) + 100), ffi::SQLITE_OK);
+        assert_eq!(budget.held(), 3);
+        assert_eq!(handle.truncate(page_at(3)), ffi::SQLITE_OK);
+        assert_eq!(budget.held(), 2);
+        // Pointed at other contents, the file holds nothing of its own.
+        file.rebind(PageTable::new(), false);
+        assert_eq!(budget.held(), 0);
+        file.rebind(snapshot.clone(), false);
+        budget.begin(1);
+        assert_eq!(handle.write(page_at(3), &vec![3; PAGE_SIZE]), ffi::SQLITE_OK);
+        assert_eq!(budget.held(), 1);
+        // Closed by SQLite, and then let go by the connection's owner.
+        assert_eq!(handle.close(), ffi::SQLITE_OK);
+        assert_eq!(budget.held(), 1);
+        drop(file);
+        assert_eq!(budget.held(), 0);
+        assert_eq!(snapshot.to_bytes(), bytes);
+    }
+
+    #[test]
+    fn a_cut_gives_back_no_more_than_the_file_was_charged() {
+        let budget = Budget::new();
+        budget.begin(10);
+        let snapshot = PageTable::from_bytes(&vec![7; 4 * PAGE_SIZE]).unwrap();
+        let file = ForkFile::budgeted(snapshot.clone(), budget.clone());
+        assert_eq!(file.write(0, &[1; PAGE_SIZE]), ffi::SQLITE_OK);
+        // Another file of the connection holds two pages.
+        let other = ForkFile::with(PageTable::new(), Some(budget.clone()));
+        assert_eq!(other.write(0, &[2; 2 * PAGE_SIZE]), ffi::SQLITE_OK);
+        assert_eq!(budget.held(), 3);
+        // The snapshot goes, and its pages are the file's alone without
+        // having been charged. Cutting them all gives back the one that
+        // was, and leaves what the other file holds.
+        drop(snapshot);
+        assert_eq!(file.truncate(0), ffi::SQLITE_OK);
+        assert_eq!(budget.held(), 2);
+        drop(other);
+        assert_eq!(budget.held(), 0);
+    }
+
+    #[test]
+    fn a_file_without_a_budget_is_not_counted() {
+        let vfs = budgeted_vfs(1);
+        // Opened with the `xOpen` of the forklite VFS: no budget.
+        let mut plain = Handle::opened(None, TEMP);
+        assert_eq!(plain.write(0, &vec![1; 3 * PAGE_SIZE]), ffi::SQLITE_OK);
+        assert_eq!(plain.truncate(0), ffi::SQLITE_OK);
+        assert_eq!((vfs.budget.held(), vfs.budget.spent()), (0, spent(0, 0, false)));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "calls into SQLite, which Miri cannot run")]
+    fn a_slot_is_a_registered_vfs_of_its_own_and_is_used_again_once_given_back() {
+        let (one, other) = (Slot::take().unwrap(), Slot::take().unwrap());
+        assert_ne!(one.vfs_name(), other.vfs_name());
+        assert!(!Arc::ptr_eq(one.budget(), other.budget()));
+        for slot in [&one, &other] {
+            let name = CString::new(slot.vfs_name()).unwrap();
+            // SAFETY: the name is a NUL-terminated string.
+            let found = unsafe { ffi::sqlite3_vfs_find(name.as_ptr()) };
+            assert_eq!(found, slot.0.as_sqlite());
+            // SAFETY: SQLite returned the struct `Slot::take` leaked, which
+            // is never freed.
+            let vfs = unsafe { &*found };
+            assert_eq!(usize::try_from(vfs.szOsFile).unwrap(), size_of::<CowFile>());
+            assert!(vfs.xOpen.is_some_and(|open| ptr::fn_addr_eq(open, x_open_budgeted as XOpen)));
+            assert!(vfs.xRandomness.is_some() && !vfs.pAppData.is_null());
+            // SAFETY: `zName` points into the name the struct holds.
+            assert_eq!(unsafe { CStr::from_ptr(vfs.zName) }, name.as_c_str());
+        }
+        // The forklite VFS itself opens without a budget.
+        // SAFETY: the name is a NUL-terminated static string.
+        let main = unsafe { ffi::sqlite3_vfs_find(VFS_NAME_C.as_ptr()) };
+        // SAFETY: `register` leaked the struct, which is never freed.
+        let open = unsafe { (*main).xOpen };
+        assert!(open.is_some_and(|open| ptr::fn_addr_eq(open, x_open as XOpen)));
+
+        let names = [one.vfs_name().to_owned(), other.vfs_name().to_owned()];
+        drop((one, other));
+        // No other test of this binary takes a slot, so these are the two.
+        let again = (Slot::take().unwrap(), Slot::take().unwrap());
+        let mut got = [again.0.vfs_name().to_owned(), again.1.vfs_name().to_owned()];
+        got.sort();
+        let mut names = names;
+        names.sort();
+        assert_eq!(got, names);
+    }
+
+    /// The type of `xOpen`.
+    type XOpen = unsafe extern "C" fn(
+        *mut ffi::sqlite3_vfs,
+        ffi::sqlite3_filename,
+        *mut ffi::sqlite3_file,
+        c_int,
+        *mut c_int,
+    ) -> c_int;
 
     #[test]
     fn negative_amounts_offsets_and_sizes_are_refused() {

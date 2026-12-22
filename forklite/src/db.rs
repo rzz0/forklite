@@ -409,6 +409,47 @@ pub struct Options {
     /// Not part of the stable API.
     #[doc(hidden)]
     pub deadline: Option<Duration>,
+    /// How many 4 KiB pages the files of one [`Snapshot::apply`], one
+    /// [`Snapshot::read`] or one transaction from [`Snapshot::begin`] may
+    /// hold at one time beyond the pages of the snapshot. `None`, the
+    /// default, is no limit, and nothing below applies. A [`Fork`] has
+    /// none.
+    ///
+    /// The files are the private copy the call writes and the temporary
+    /// files SQLite opens for it. A page is counted when it is copied from
+    /// the snapshot to be written, or added to a file: once, however often
+    /// it is written afterwards, and until its file is cut or closed. A
+    /// write that needs a page more than the limit fails with SQLite's
+    /// `SQLITE_FULL`, an error of the call's SQL like any other. SQLite
+    /// undoes the statement, or the transaction when it cannot undo less,
+    /// and a call that ends in an error keeps nothing. A transaction from
+    /// `begin` has one count, from its start to its commit or rollback, and
+    /// a commit that needs more than is left fails and keeps nothing.
+    ///
+    /// With a limit, and only then:
+    ///
+    /// - A connection keeps its temporary tables, and the sorts and
+    ///   intermediate results that do not fit in SQLite's memory, in files
+    ///   of the library, where they are counted (`PRAGMA temp_store=FILE`).
+    ///   Without a limit they are in memory SQLite allocates.
+    /// - `SAVEPOINT` is refused with SQLite's `SQLITE_AUTH`, under every
+    ///   [`Policy`]. Each open savepoint keeps in SQLite's memory the pages
+    ///   changed since it, and nothing bounds how many are nested.
+    ///
+    /// This bounds the pages the library keeps for a call. It does not
+    /// bound the memory of the process. SQLite's own memory is not counted:
+    /// the page cache of the connection (`cache_pages`), a sort that fits
+    /// in the sorter's memory, and the journals, which hold the first
+    /// contents of the pages a transaction changes. Neither are the nodes
+    /// of the tree above the pages, one for every 32 pages and a path to
+    /// each. A file whose pages are smaller than 4 KiB can pass the limit
+    /// by one page when it is cut. Under [`Policy::Trusted`] the SQL of a
+    /// call can set `temp_store` back, and what is temporary then leaves
+    /// the count.
+    ///
+    /// Not part of the stable API.
+    #[doc(hidden)]
+    pub quota_pages: Option<u64>,
     /// Experiment switches; leave at the default. Present only with the
     /// cargo feature `experimental`.
     #[cfg(feature = "experimental")]
@@ -484,6 +525,7 @@ impl Default for Options {
             on_connect: None,
             policy: Policy::Trusted,
             deadline: None,
+            quota_pages: None,
             #[cfg(feature = "experimental")]
             experiment: Experiment::default(),
             #[cfg(feature = "experimental")]
@@ -506,6 +548,7 @@ impl fmt::Debug for Options {
             .field("on_connect", &self.on_connect.as_ref().map(|_| "set"))
             .field("policy", &self.policy)
             .field("deadline", &self.deadline)
+            .field("quota_pages", &self.quota_pages)
             .field("experiment", &self.experiment())
             .field("fault", &self.fault())
             .field("sqlite_version", &self.sqlite_version())
@@ -547,6 +590,21 @@ pub struct Stats {
     /// schema, or SQLite did not purge its cache. A connection closed
     /// because the pool was full, or has no room at all, is not counted.
     pub pool_discarded: u64,
+    /// The most pages the files of one pooled call on this database held at
+    /// one time beyond its snapshot, over every call so far. Counted only
+    /// with a page quota (`Options::quota_pages`), which it never passes
+    /// but as that option says.
+    #[doc(hidden)]
+    pub quota_peak_pages: u64,
+    /// Pages the pooled calls on this database wrote to their files, a page
+    /// counted each time it was written. Counted only with a page quota.
+    /// It says how much a workload writes; the quota does not look at it.
+    #[doc(hidden)]
+    pub quota_written_pages: u64,
+    /// Pooled calls on this database in which a write was refused because
+    /// it needed a page more than the quota.
+    #[doc(hidden)]
+    pub quota_refused: u64,
 }
 
 /// Memory a fork owns exclusively, which dropping it would free.
@@ -700,12 +758,19 @@ fn length_in_header(image: &[u8]) -> Option<u64> {
     page.checked_mul(u64::from(pages))
 }
 
+/// Opens a connection on `table`. With a `slot` the connection is one whose
+/// calls have a page quota: it is opened on the VFS of the slot, and its
+/// files, the temporary ones included, charge to the budget of the slot.
 fn open_connection(
     table: PageTable,
     opts: &Options,
+    slot: Option<&vfs::Slot>,
 ) -> Result<(Connection, Arc<ForkFile>, u64), Error> {
     let _probe = probe::span(Phase::Open);
-    let file = ForkFile::new(table);
+    let file = match slot {
+        Some(slot) => ForkFile::budgeted(table, slot.budget().clone()),
+        None => ForkFile::new(table),
+    };
     let (id, name) = vfs::publish(file.clone());
     #[expect(
         clippy::disallowed_methods,
@@ -716,7 +781,7 @@ fn open_connection(
         OpenFlags::SQLITE_OPEN_READ_WRITE
             | OpenFlags::SQLITE_OPEN_CREATE
             | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        vfs::VFS_NAME,
+        slot.map_or(vfs::VFS_NAME, vfs::Slot::vfs_name),
     );
     vfs::unpublish(id);
     let conn = opened?;
@@ -726,12 +791,15 @@ fn open_connection(
         raw::disable_lookaside(&conn);
     }
     // The rollback journal must stay in memory: the VFS has no journal
-    // files. Durability settings are meaningless here.
+    // files. Durability settings are meaningless here. What is temporary
+    // is in memory too, but under a quota: there it goes to files of the
+    // VFS, which count their pages.
     conn.execute_batch(&format!(
         "PRAGMA journal_mode=MEMORY;\
          PRAGMA synchronous=OFF;\
-         PRAGMA temp_store=MEMORY;\
+         PRAGMA temp_store={};\
          PRAGMA cache_size={};",
+        if slot.is_some() { "FILE" } else { "MEMORY" },
         opts.cache_pages
     ))?;
     if let Some(hook) = &opts.on_connect {
@@ -756,6 +824,11 @@ struct Lease {
     /// Says to the progress handler of `conn`, when it has one, when the
     /// call this lease serves runs out of time.
     clock: Clock,
+    /// The VFS `conn` was opened on and the budget its files charge to,
+    /// when the calls of the database have a page quota. Declared after
+    /// `conn` and `file`: it is given to another connection once dropped,
+    /// and by then this one is closed and its files hold nothing.
+    slot: Option<vfs::Slot>,
 }
 
 impl Lease {
@@ -799,6 +872,14 @@ impl Lease {
             }
         }
         Ok(Snapshot { table, schema_id, shared: shared.clone() })
+    }
+
+    /// Starts the count of pages of the call this lease is handed to, with
+    /// room for `quota` of them.
+    fn count_from_here(&self, quota: Option<u64>) {
+        if let (Some(slot), Some(quota)) = (&self.slot, quota) {
+            slot.budget().begin(quota);
+        }
     }
 
     /// True when nothing from the last use can leak into the next one.
@@ -850,6 +931,11 @@ struct Pool {
     opened: AtomicU64,
     reused: AtomicU64,
     discarded: AtomicU64,
+    /// What `Stats` reports of the page quota: the highest peak of a call,
+    /// the pages the calls wrote, the calls that had a write refused.
+    quota_peak: AtomicU64,
+    quota_written: AtomicU64,
+    quota_refused: AtomicU64,
 }
 
 impl Pool {
@@ -860,6 +946,9 @@ impl Pool {
             opened: AtomicU64::new(0),
             reused: AtomicU64::new(0),
             discarded: AtomicU64::new(0),
+            quota_peak: AtomicU64::new(0),
+            quota_written: AtomicU64::new(0),
+            quota_refused: AtomicU64::new(0),
         }
     }
 }
@@ -939,9 +1028,24 @@ impl Shared {
             if let Some(budget) = self.opts.deadline {
                 lease.clock.set(budget);
             }
+            // And so does its count of pages. The rebind above gave back
+            // what the call before had charged.
+            lease.count_from_here(self.opts.quota_pages);
             return Ok(lease);
         }
-        let (mut conn, file, _) = open_connection(snapshot.table.clone(), &self.opts)?;
+        // Before the connection, so that it is dropped after it on every
+        // way out of this function.
+        let slot = match self.opts.quota_pages {
+            Some(_) => Some(vfs::Slot::take().map_err(|rc| {
+                Error::Sqlite(rusqlite::Error::SqliteFailure(
+                    ffi::Error::new(rc),
+                    Some("could not register a forklite VFS for a connection".to_owned()),
+                ))
+            })?),
+            None => None,
+        };
+        let (mut conn, file, _) =
+            open_connection(snapshot.table.clone(), &self.opts, slot.as_ref())?;
         // From here on SQLite asks the policy about every statement it
         // compiles on this connection, but for those the library says are
         // its own. What `open_connection` ran, the caller's `on_connect`
@@ -952,8 +1056,11 @@ impl Shared {
             refuse_what_the_hook_left(&conn)?;
         }
         policy.harden(&conn)?;
-        if policy.asks() && !self.opts.has(Fault::NoAuthorizer) {
-            conn.authorizer(Some(policy.authorizer(own.clone())))?;
+        // A quota refuses savepoints, and it does under a policy that asks
+        // nothing else too.
+        let bounded = slot.is_some();
+        if (policy.asks() || bounded) && !self.opts.has(Fault::NoAuthorizer) {
+            conn.authorizer(Some(policy.authorizer(own.clone(), bounded)))?;
         }
         // SQLite asks the clock as a statement runs, and stops the
         // statement when the clock says the time of its call is up. The
@@ -971,19 +1078,37 @@ impl Shared {
             clock.set(budget);
         }
         self.pool.opened.fetch_add(1, Ordering::Relaxed);
-        Ok(Lease {
+        let lease = Lease {
             conn,
             file,
             schema_id: Some(snapshot.schema_id),
             cookie: schema_cookie(&snapshot.table),
             own,
             clock,
-        })
+            slot,
+        };
+        lease.count_from_here(self.opts.quota_pages);
+        Ok(lease)
+    }
+
+    /// Adds what the call a lease served did with its page quota to what
+    /// `Stats` reports. Once for each call, when the call is over.
+    fn account(&self, lease: &Lease) {
+        let Some(slot) = &lease.slot else {
+            return;
+        };
+        let spent = slot.budget().spent();
+        self.pool.quota_peak.fetch_max(spent.peak, Ordering::Relaxed);
+        self.pool.quota_written.fetch_add(spent.written, Ordering::Relaxed);
+        if spent.refused {
+            self.pool.quota_refused.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Returns a connection for reuse, or closes it if it is not clean.
     fn checkin(&self, lease: Lease) {
         let _probe = probe::span(Phase::Checkin);
+        self.account(&lease);
         if self.pool.capacity == 0 {
             return;
         }
@@ -1002,6 +1127,12 @@ impl Shared {
         // cache is purged at the next checkout, whichever way is configured.
         if !self.opts.has(Fault::BoundWhileIdle) {
             lease.file.rebind(PageTable::new(), false);
+        }
+        // Nor pages of its own: a temporary file it still has open would
+        // take them from the quota of every call it served from here on.
+        if lease.slot.as_ref().is_some_and(|slot| slot.budget().held() > 0) {
+            self.pool.discarded.fetch_add(1, Ordering::Relaxed);
+            return;
         }
         let evicted = {
             let mut idle = self.pool.idle.lock();
@@ -1026,6 +1157,7 @@ impl Shared {
             // lease, which closes the connection, and that ends the
             // transaction and keeps nothing of it.
             Err(_) => {
+                self.account(&lease);
                 if self.pool.capacity > 0 {
                     self.pool.discarded.fetch_add(1, Ordering::Relaxed);
                 }
@@ -1116,7 +1248,7 @@ impl Db {
         let pool = Pool::new(opts.pool_size);
         let schema_id = match opts.experiment().schema_identity {
             SchemaIdentity::ContentHash => {
-                let (conn, _file, _id) = open_connection(table.clone(), &opts)?;
+                let (conn, _file, _id) = open_connection(table.clone(), &opts, None)?;
                 schema_hash(&conn)?
             }
             identity if identity.rewrites_cookie() && table.size() >= 100 => {
@@ -1194,6 +1326,9 @@ impl Db {
             pool_opened: self.inner.shared.pool.opened.load(Ordering::Relaxed),
             pool_reused: self.inner.shared.pool.reused.load(Ordering::Relaxed),
             pool_discarded: self.inner.shared.pool.discarded.load(Ordering::Relaxed),
+            quota_peak_pages: self.inner.shared.pool.quota_peak.load(Ordering::Relaxed),
+            quota_written_pages: self.inner.shared.pool.quota_written.load(Ordering::Relaxed),
+            quota_refused: self.inner.shared.pool.quota_refused.load(Ordering::Relaxed),
         }
     }
 }
@@ -1215,7 +1350,7 @@ impl Snapshot {
     /// For one unit of work, [`Snapshot::apply`] is faster because it reuses
     /// connections.
     pub fn fork(&self) -> Result<Fork, Error> {
-        let (conn, file, id) = open_connection(self.table.clone(), &self.shared.opts)?;
+        let (conn, file, id) = open_connection(self.table.clone(), &self.shared.opts, None)?;
         LIVE_FORKS.fetch_add(1, Ordering::Relaxed);
         Ok(Fork {
             conn,
@@ -1354,7 +1489,7 @@ impl Snapshot {
         {
             return Ok(Diff::default());
         }
-        let (conn, _first, _) = open_connection(self.table.clone(), &self.shared.opts)?;
+        let (conn, _first, _) = open_connection(self.table.clone(), &self.shared.opts, None)?;
         // The second snapshot is a file of its own under a name that the
         // attach takes, as the open of a connection takes its name.
         let (id, name) = vfs::publish(ForkFile::new(other.table.clone()));
