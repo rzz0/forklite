@@ -232,6 +232,98 @@ fn import_rejects_garbage_and_wal_databases() {
 }
 
 #[test]
+fn import_refuses_an_image_shorter_than_its_header_says() -> Result<(), Error> {
+    let (_db, base) = seeded(1_500)?;
+    let image = base.export_bytes();
+    let whole = image.len();
+    // The first two cuts are inside the last page. SQLite reads the missing
+    // bytes as zeros and, with one byte gone, answers every query and passes
+    // its own integrity check.
+    for kept in [whole - 1, whole - 500, whole - 4096, whole / 2, 4096, 100] {
+        assert!(
+            matches!(
+                Db::import_bytes(&image[..kept], Options::default()),
+                Err(Error::InvalidImage(_))
+            ),
+            "{kept} bytes of {whole} were imported"
+        );
+    }
+    let path = std::env::temp_dir().join(format!("forklite-cut-{}.db", std::process::id()));
+    std::fs::write(&path, &image[..whole - 1])?;
+    let from_file = Db::import_file(&path, Options::default());
+    std::fs::remove_file(&path).ok();
+    assert!(matches!(from_file, Err(Error::InvalidImage(_))));
+
+    // Bytes after the last page are not what the check is about.
+    let mut longer = image.clone();
+    longer.extend_from_slice(&[0; 4096]);
+    assert_eq!(Db::import_bytes(&longer, Options::default())?.head().read(count)?, 1_500);
+
+    // The page size is read from the header, in each way it is written:
+    // 1 stands for 65536.
+    for page_size in [512, 1024, 65_536] {
+        let mut stock = Connection::open_in_memory()?;
+        stock.execute_batch(&format!(
+            "PRAGMA page_size={page_size};
+             CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER NOT NULL);
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3000)
+             INSERT INTO t SELECT i, i FROM n;"
+        ))?;
+        let image = stock.serialize("main")?.to_vec();
+        assert_eq!(image.len() % page_size, 0);
+        assert_eq!(Db::import_bytes(&image, Options::default())?.head().read(count)?, 3_000);
+        for kept in [image.len() - 1, image.len() - page_size] {
+            assert!(
+                matches!(
+                    Db::import_bytes(&image[..kept], Options::default()),
+                    Err(Error::InvalidImage(_))
+                ),
+                "page size {page_size}: {kept} bytes of {} were imported",
+                image.len()
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn import_goes_by_the_length_of_the_file_where_sqlite_does() -> Result<(), Error> {
+    let (_db, base) = seeded(1_500)?;
+    let sound = base.export_bytes();
+    let read = |image: &[u8]| -> Result<i64, Error> {
+        let head = Db::import_bytes(image, Options::default())?.head();
+        head.read(integrity_ok)?;
+        head.read(count)
+    };
+
+    // A count of pages the file does not have, which SQLite goes by.
+    let mut image = sound.clone();
+    image[28..32].copy_from_slice(&u32::MAX.to_be_bytes());
+    assert!(matches!(read(&image), Err(Error::InvalidImage(_))));
+
+    // The same count in a header SQLite does not take it from: the
+    // version-valid-for number is not the change counter, as in a file last
+    // written by a SQLite older than 3.7.0.
+    let stale = u32::from_be_bytes([image[24], image[25], image[26], image[27]]).wrapping_add(1);
+    image[92..96].copy_from_slice(&stale.to_be_bytes());
+    assert_eq!(read(&image)?, 1_500);
+
+    // And a count of zero, which the same old files have.
+    let mut image = sound.clone();
+    image[28..32].copy_from_slice(&[0; 4]);
+    assert_eq!(read(&image)?, 1_500);
+
+    // A page size that is none, with a count that would refuse the image:
+    // what the header means is then SQLite's to say, on the first read.
+    let mut image = sound;
+    image[16..18].copy_from_slice(&3000_u16.to_be_bytes());
+    image[28..32].copy_from_slice(&u32::MAX.to_be_bytes());
+    let imported = Db::import_bytes(&image, Options::default())?;
+    assert!(imported.head().read(count).is_err());
+    Ok(())
+}
+
+#[test]
 fn json_and_fts5_work_through_the_vfs() -> Result<(), Error> {
     let db = Db::new(Options::default())?;
     let fork = db.fork()?;

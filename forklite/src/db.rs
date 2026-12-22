@@ -590,6 +590,29 @@ impl fmt::Display for HeadMoved {
 impl std::error::Error for HeadMoved {}
 
 /// Opens a connection whose main database file is `table`.
+/// The length in bytes the header of a database image gives the database,
+/// when it gives one that SQLite itself goes by.
+///
+/// Bytes 28 to 31 count the pages. SQLite takes that count only when it is
+/// not zero and the change counter (bytes 24 to 27) equals the
+/// version-valid-for number (bytes 92 to 95); a file last written by a
+/// SQLite older than 3.7.0 does not pass, and SQLite then goes by the length
+/// of the file. Bytes 16 and 17 are the size of a page, where 1 stands for
+/// 65536.
+fn length_in_header(image: &[u8]) -> Option<u64> {
+    let word = |at: usize| Some(u32::from_be_bytes(*image.get(at..)?.first_chunk()?));
+    let pages = word(28)?;
+    if pages == 0 || word(24)? != word(92)? {
+        return None;
+    }
+    let page = match u16::from_be_bytes(*image.get(16..)?.first_chunk()?) {
+        1 => 65_536,
+        size if size >= 512 && size.is_power_of_two() => u64::from(size),
+        _ => return None,
+    };
+    page.checked_mul(u64::from(pages))
+}
+
 fn open_connection(
     table: PageTable,
     opts: &Options,
@@ -892,7 +915,8 @@ impl Db {
     /// written, or that still needs its journal rolled back, loads as an
     /// inconsistent or corrupt database. To take a copy of a database in
     /// use, make it with SQLite first (`VACUUM INTO` or the backup API) and
-    /// import the copy. Files in WAL mode are refused.
+    /// import the copy. Files in WAL mode are refused, and so is a file
+    /// shorter than its header says, as [`Db::import_bytes`] describes.
     pub fn import_file(path: impl AsRef<Path>, opts: Options) -> Result<Db, Error> {
         #[expect(
             clippy::disallowed_methods,
@@ -904,6 +928,11 @@ impl Db {
 
     /// Loads a SQLite database image, as produced by `sqlite3_serialize` or
     /// read from a database file.
+    ///
+    /// An image shorter than its header says is refused: it was cut short,
+    /// or is still being written. That is the one check of the content made
+    /// here. Any other damage loads, and is SQLite's to report when the
+    /// database is read; `PRAGMA integrity_check` looks for it.
     pub fn import_bytes(image: &[u8], opts: Options) -> Result<Db, Error> {
         if !image.is_empty() {
             if image.len() < 100 || &image[..16] != SQLITE_MAGIC {
@@ -912,6 +941,15 @@ impl Db {
             if image[18] == WAL_FORMAT || image[19] == WAL_FORMAT {
                 return Err(Error::InvalidImage(
                     "database is in WAL mode; run `PRAGMA journal_mode=DELETE` on it first",
+                ));
+            }
+            // SQLite reads the bytes a short file does not have as zeros,
+            // and with a few of them missing it returns rows with no error.
+            let held = u64::try_from(image.len()).unwrap_or(u64::MAX);
+            if length_in_header(image).is_some_and(|said| held < said) {
+                return Err(Error::InvalidImage(
+                    "the image is shorter than its header says: it was cut short, or is still \
+                     being written",
                 ));
             }
         }
