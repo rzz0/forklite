@@ -110,6 +110,8 @@ fn what_a_call_holds_and_writes() {
     );
     let ladder: String =
         (0..50).map(|i| format!("SAVEPOINT s{i}; UPDATE small SET v = v + 1;")).collect();
+    let released: String =
+        (0..50).map(|_| "SAVEPOINT s; UPDATE small SET v = v + 1; RELEASE s;").collect();
     let hot: String = (0..100).map(|_| "UPDATE t SET k = k + 1 WHERE id <= 5000;").collect();
     let sorts: String = (0..10).map(|_| "SELECT id, pad FROM t ORDER BY pad;").collect();
     let work: Vec<(&str, &str)> = vec![
@@ -127,6 +129,10 @@ fn what_a_call_holds_and_writes() {
         ("update of every row (statement journal)", "UPDATE t SET pad = pad || 'x'"),
         ("update that fails at its last row", "UPDATE t SET pad = pad || 'x', k = CASE WHEN id = 100000 THEN 2000000000 ELSE k END"),
         ("50 savepoints, each rewriting 420 pages", &ladder),
+        ("50 savepoints released one by one", &released),
+        ("two updates of every row, one transaction", "UPDATE t SET pad = pad || 'x'; UPDATE t SET pad = pad || 'y'"),
+        ("second update fails at its last row", "UPDATE t SET pad = pad || 'x'; UPDATE t SET pad = pad || 'y', k = CASE WHEN id = 100000 THEN 2000000000 ELSE k END"),
+        ("update of every row inside a savepoint", "SAVEPOINT a; UPDATE t SET pad = pad || 'x'; UPDATE t SET pad = pad || 'y'"),
     ];
     for cache in [256, 4000] {
         let base = base(cache);
