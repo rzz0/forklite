@@ -51,4 +51,6 @@ forklite/proptest-regressions/**
 
 # What the timings are held to.
 bench/gate.toml
+
+# The fuzz target and its own lock file.
 fuzz/**

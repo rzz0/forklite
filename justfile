@@ -49,6 +49,12 @@ deny:
 mutants:
     cargo xtask mutants
 
+# The fuzz target of fuzz/ for five minutes, with libFuzzer under
+# AddressSanitizer: bytes from outside into Db::import_bytes. Linux only; the
+# first run compiles cargo-fuzz. Weekly in CI, not in verify.
+fuzz:
+    cargo xtask fuzz
+
 # The checks, checked: one fault per rule is committed in a copy of the tree,
 # and the check of that rule has to fail and name it. Minutes the first time,
 # when the copy is built. `cargo xtask selftest <words>` runs the cases with

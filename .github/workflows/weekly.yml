@@ -1,14 +1,19 @@
 name: weekly
 
-# What is too slow for a pull request to wait for.
+# The two checks that are too slow, or too much a matter of chance, for a
+# pull request to wait for:
 #
-# `just mutants`: every change cargo-mutants can make to the page table, each
-# against the unit tests of the page table and the model beside it. A mutant
-# that no test notices fails the run.
+# - `just mutants`: every change cargo-mutants can make to the page table,
+#   each against the unit tests of the page table and the model beside it. A
+#   mutant that no test notices fails the run.
+# - `just fuzz`: bytes from outside into `Db::import_bytes` for five minutes,
+#   with libFuzzer under AddressSanitizer.
 #
-# It is not one of the jobs the `gate` of ci.yml waits for. It runs every
-# week, on demand, and on a pull request that changes what it looks at, where
-# a red run is read by a person.
+# Neither is one of the jobs the `gate` of ci.yml waits for. A fuzzer finds
+# what it finds when it finds it, and that must not stop a pull request that
+# changed something else. They run every week, on demand, and on a pull
+# request that changes what they look at, where a red run is read by a
+# person.
 on:
   schedule:
     # Mondays, 05:47 UTC.
@@ -18,11 +23,14 @@ on:
     paths:
       - forklite/src/page_table.rs
       - forklite/tests/page_table_model.rs
+      - forklite/src/db.rs
+      - forklite/src/ffi/**
+      - fuzz/**
       - .cargo/mutants.toml
       - xtask/src/steps.rs
       - .github/workflows/weekly.yml
 
-# The job that checks reads the repository and nothing else. Only the job that
+# The jobs that check read the repository and nothing else. Only the job that
 # reports a failed weekly run may write, and only an issue.
 permissions:
   contents: read
@@ -48,11 +56,29 @@ jobs:
             fi
           done
 
+  fuzz:
+    # libFuzzer prints an input that fails in base64, and the log of the step
+    # keeps it.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - run: rustup toolchain install
+      - run: cargo xtask fuzz
+      - name: Show the end of the fuzzer's log on the run's page
+        if: always()
+        shell: bash
+        run: |
+          for log in target/verify/fuzz/logs/*fuzz-import.log; do
+            if [ -s "$log" ]; then
+              { echo "### fuzz-import"; echo '```text'; tail -n 12 "$log"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
+
   report:
     # A weekly run that failed opens an issue, unless one is already open.
     # Nobody is watching a scheduled run; a pull request and a run started by
     # hand have someone reading them.
-    needs: [mutants]
+    needs: [mutants, fuzz]
     if: failure() && github.event_name == 'schedule'
     runs-on: ubuntu-latest
     permissions:
@@ -61,7 +87,7 @@ jobs:
       - name: Open an issue
         env:
           GH_TOKEN: ${{ github.token }}
-          TITLE: "weekly: the mutation run failed"
+          TITLE: "weekly: the mutation run or the fuzz run failed"
           RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           open=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open \
@@ -70,5 +96,5 @@ jobs:
             gh issue create --repo "$GITHUB_REPOSITORY" --title "$TITLE" \
               --body "The weekly run failed: $RUN
 
-          The summary of the job lists each change to the page table that no test caught and each that ran past the time limit. A missed mutant is a test to write, or, when no test can tell the change apart, a line of \`.cargo/mutants.toml\` that says why."
+          For \`mutants\`, the summary of the job lists each change to the page table that no test caught and each that ran past the time limit. A missed mutant is a test to write, or, when no test can tell the change apart, a line of \`.cargo/mutants.toml\` that says why. For \`fuzz\`, the log of the step prints the input that failed; it becomes a test of the library before the fix."
           fi

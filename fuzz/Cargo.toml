@@ -1,0 +1,30 @@
+# The fuzz target, which `cargo xtask fuzz` runs through cargo-fuzz.
+#
+# A package of its own with a lock file of its own, outside the workspace:
+# it builds on a nightly with a sanitizer and takes libFuzzer, which nothing
+# else here needs. `cargo xtask verify` does not build it; the `fuzz` job of
+# the weekly workflow does. Fuzzing is Linux only; `cargo test
+# --manifest-path fuzz/Cargo.toml` runs anywhere.
+[package]
+name = "forklite-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# Keeps this package out of the workspace of the directory above.
+[workspace]
+
+[dependencies]
+forklite = { path = "../forklite" }
+libfuzzer-sys = "0.4"
+
+[[bin]]
+name = "import"
+path = "fuzz_targets/import.rs"
+test = false
+doc = false
+bench = false
