@@ -6,10 +6,12 @@
 //! what happened to any other fork since.
 
 mod common;
+mod seeds;
 
 use common::{Dump, Rng, create_table, deep_copy, dump, integrity, run, script};
 use forklite::rusqlite::Connection;
 use forklite::{Db, Options, Snapshot};
+use seeds::{SEEDS, on_each_seed};
 
 struct Node {
     snapshot: Snapshot,
@@ -296,17 +298,7 @@ fn forks_match_deep_copies_on_a_multi_level_tree() {
 #[test]
 #[ignore = "takes minutes; run explicitly"]
 fn ten_thousand_random_steps() {
-    let first = match std::env::var("FORKLITE_FIRST_SEED") {
-        Ok(text) => match text.parse::<u64>() {
-            Ok(first) => first,
-            Err(why) => panic!("FORKLITE_FIRST_SEED is `{text}`, which is not a seed: {why}"),
-        },
-        Err(_) => 1_000,
-    };
-    let Some(end) = first.checked_add(SEEDS) else {
-        panic!("FORKLITE_FIRST_SEED is {first}, which leaves no room for {SEEDS} seeds");
-    };
-    println!("seeds {first} to {}", end - 1);
+    let first = seeds::first_seed(1_000);
     on_each_seed(first, |seed| {
         let opts = Options {
             cache_pages: if seed.is_multiple_of(3) { 8 } else { 256 },
@@ -315,34 +307,6 @@ fn ten_thousand_random_steps() {
             ..Options::default()
         };
         explore(seed, opts, 150, 160, 24);
-    });
-}
-
-/// The seeds of a long run.
-const SEEDS: u64 = 64;
-
-/// Calls `run` once with each of the `SEEDS` seeds from `first` on, spread
-/// over all cores. `first + SEEDS` must not overflow.
-///
-/// The workers share a count of the seeds that were taken, and not the next
-/// seed. Each worker takes one number more than there is work for before it
-/// stops, and a counter of seeds that began near the largest number would
-/// then go round to 0 and never reach its end.
-fn on_each_seed(first: u64, run: impl Fn(u64) + Sync) {
-    let taken = std::sync::atomic::AtomicU64::new(0);
-    let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
-    std::thread::scope(|scope| {
-        for _ in 0..workers {
-            scope.spawn(|| {
-                loop {
-                    let index = taken.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if index >= SEEDS {
-                        break;
-                    }
-                    run(first + index);
-                }
-            });
-        }
     });
 }
 
@@ -361,4 +325,9 @@ fn a_long_run_takes_its_64_seeds_and_no_other() {
         taken.sort_unstable();
         assert_eq!(taken, (first..first + SEEDS).collect::<Vec<_>>());
     }
+    // The largest first seed is the last one with a number after its run.
+    assert_eq!(seeds::last_seed(1_000), Some(1_063));
+    assert_eq!(seeds::last_seed(u64::MAX - SEEDS), Some(u64::MAX - 1));
+    assert_eq!(seeds::last_seed(u64::MAX - SEEDS + 1), None);
+    assert_eq!(seeds::last_seed(u64::MAX), None);
 }
