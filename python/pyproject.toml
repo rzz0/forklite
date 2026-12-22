@@ -5,6 +5,7 @@ build-backend = "maturin"
 [project]
 name = "forklite"
 description = "Forkable in-memory SQLite databases with copy-on-write snapshots"
+readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT OR Apache-2.0"
 keywords = ["sqlite", "database", "snapshot", "copy-on-write", "branching"]

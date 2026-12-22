@@ -1,0 +1,109 @@
+# forklite for Python
+
+Forkable in-memory SQLite databases with copy-on-write snapshots. This package
+is a binding to the Rust crate in the same repository, with SQLite compiled
+in. See the [repository README](https://github.com/rzz0/forklite#readme) for
+what the library is and where it is not the right tool.
+
+**Status: not released.** The names below may still change.
+
+```python
+import forklite
+
+db = forklite.load("app.db")          # or forklite.Database() for an empty one
+base = db.head                        # a snapshot: it never changes
+
+rows = base.query("SELECT name FROM users WHERE id = ?", (1,))
+child = base.execute("UPDATE users SET name = ? WHERE id = ?", ("Ada", 1))
+
+with base.begin() as tx:              # several statements, one transaction
+    tx.execute("DELETE FROM users WHERE id = ?", (2,))
+    left = tx.query("SELECT count(*) FROM users")
+other = tx.snapshot                   # what the block committed
+
+db.promote(child)                     # make a snapshot the head
+```
+
+`base`, `child` and `other` are three versions of the database. They share
+every page that the statements did not write, and each can be queried, branched
+again or dropped independently. Dropping a snapshot frees what only it held.
+
+## The objects
+
+| Object | What it is | Its SQL methods return |
+|---|---|---|
+| `Database` | A pointer to the head snapshot: `head`, `fork`, `promote`, `compare_and_promote`, `stats` | |
+| `Snapshot` | A version that never changes: `query`, `query_dicts`, `execute`, `executemany`, `executescript`, `begin`, `fork`, `to_bytes`, `save`, `page_count`, `same_as` | rows, or a **new snapshot** |
+| `Transaction` | A transaction in progress on a branch, from `snapshot.begin()`. It commits at the end of its `with` block and rolls back on an exception; `snapshot` is what it committed | rows, or the number of rows changed |
+| `Fork` | A branch with a connection of its own, from `snapshot.fork()`. Statements commit one by one, `snapshot()` gives what is committed, `close()` discards the rest | rows, or the number of rows changed |
+
+`forklite.load(path)` and `forklite.loads(data)` make a database from a SQLite
+database file and from its bytes; `Snapshot.save` and `Snapshot.to_bytes` go
+the other way. `forklite.sqlite_version()` is the version of the SQLite that
+is compiled in.
+
+Parameters are a sequence for `?` or a dict for `:name`, `@name` and `$name`.
+Values are `None`, `int`, `float`, `str` and `bytes`, as in the standard
+`sqlite3` module. Rows are lists of tuples; `query_dicts` gives dicts keyed by
+column name.
+
+Every error the package raises is a `forklite.Error`: `SqliteError` for what
+SQLite reports, `InvalidImageError` for bytes that are not a database it can
+load, `ClosedError` for a transaction that has ended or a fork that is closed,
+`TransactionOpenError` for a snapshot asked of a fork whose SQL has a
+transaction open. Parameters that do not fit the statement raise `ValueError`
+or `TypeError`, and a file that cannot be read or written raises `OSError`.
+
+## Three things to know
+
+**Connections are reused.** `Snapshot` and `Transaction` run on connections
+from a pool, which is what makes a branch cost microseconds and not a schema
+load. So no connection object reaches Python on that path, and nothing may be
+left on one: do not run `PRAGMA` statements that change settings there. Use a
+`Fork` for that; its connection is its own. `db.stats()` shows what the pool
+did (`pool_opened`, `pool_reused`, `pool_discarded`).
+
+A quick measurement, not a benchmark: on one desktop, with a release build and
+a database of 20 tables, the median `query` of one row took 2.1 µs and the
+median `execute` of a one-row update 4.5 µs with the pool, against 86 µs and
+92 µs with `pool_size=0`.
+
+**An open transaction keeps a connection to itself.** Do the slow work, such as
+a call to a model, outside the `with` block. For one statement, `execute` and
+`query` on the snapshot hold a connection only for the length of the call.
+
+**Threads, not processes.** Snapshots can be used from many threads at once,
+and the interpreter lock is released while SQLite runs. A `Transaction` and a
+`Fork` can be passed between threads too; each lets one thread in at a time.
+A database lives in one process; another process has to load its own.
+
+## Not there yet
+
+- No statement is refused and no call has a deadline: the policy of the Rust
+  crate is not reachable from Python. Do not run SQL from an untrusted source.
+- No `sqlite3.Connection` and no DB-API (PEP 249) layer, so SQLAlchemy and
+  pandas do not work on it.
+- Wheels do not support the free-threaded build of Python.
+
+## Building and testing
+
+From the root of the repository, `cargo xtask python` (`just python`) builds
+the wheel in a new virtual environment under `target/python`, installs it and
+runs the tests against what was installed. It needs Python 3.11 or newer and
+a Rust toolchain.
+
+To work on the package in place:
+
+```sh
+cd python
+python -m venv .venv
+.venv/bin/pip install maturin pytest hypothesis    # .venv\Scripts\pip on Windows
+.venv/bin/maturin develop
+.venv/bin/pytest
+```
+
+The tests compare this package with the standard `sqlite3` module: every
+snapshot against an independent copy made with the backup API
+(`tests/test_differential.py`), and every value against what `sqlite3` stores
+and returns for it (`tests/test_values.py`). `FORKLITE_FIRST_SEED` moves the
+seeds of the first.
