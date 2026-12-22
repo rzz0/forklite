@@ -128,7 +128,8 @@ cannot detect it.
 | README examples | compiled and run as documentation tests |
 | `examples/candidates.rs`, `examples/fixtures.rs` | the tests inside the two examples: which migration passes and why, wrong migrations of eight kinds rejected, a default that changes what a table accepts, schemas that stay apart, tests that commit in parallel from one preloaded database |
 
-All of these pass on Linux, macOS and Windows in CI. CI also runs the suite
+All of these pass on Linux and Windows in CI; macOS ran them until December
+2026 and is not in CI now. CI also runs the suite
 under AddressSanitizer, the multi-threaded tests under ThreadSanitizer and
 the library's unit tests under Miri: the page table and the callbacks of the
 VFS. Miri cannot run SQLite, so what it sees of the `unsafe` code is those

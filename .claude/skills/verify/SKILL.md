@@ -42,7 +42,7 @@ Say so when it matters to the claim being made:
   (`cargo xtask miri`), the sanitizers (`cargo xtask asan`, `tsan`, Linux
   x86-64 only) and the dependency policy (`cargo xtask deny`, needs the
   network). CI runs all of them for every pull request.
-- macOS, which CI runs after a merge.
+- macOS, which nothing runs: CI has no macOS job.
 - Whether a new check detects anything. That is `/harden`.
 
 CI decides what merges. A green run here is a reason to open a pull request,
