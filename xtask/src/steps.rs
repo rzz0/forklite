@@ -625,10 +625,12 @@ pub fn all() -> Vec<Step> {
             modes: &[Mode::NewestSqlite],
         },
         Step {
-            // Last, and without the variable: prints the version that was
+            // Last, and with the variable off: prints the version that was
             // tested above, and fails when the library refuses it. Users who
             // update are then refused too, until a release widens
-            // `TESTED_SQLITE`.
+            // `TESTED_SQLITE`. Off and not left out: a step is given the
+            // environment of whoever runs the command, and the way to run
+            // the suites on a new SQLite by hand is to set the variable.
             name: "newest-sqlite-accepted",
             action: Action::InCopy {
                 argv: &[
@@ -641,7 +643,7 @@ pub fn all() -> Vec<Step> {
                     "--",
                     "--nocapture",
                 ],
-                env: &[],
+                env: &[("FORKLITE_ANY_SQLITE", "0")],
             },
             modes: &[Mode::NewestSqlite],
         },
@@ -849,6 +851,12 @@ mod tests {
         }
         assert_eq!(checked, ["newest-sqlite-accepted"]);
         assert_eq!(newest.last().map(|step| step.name), Some("newest-sqlite-accepted"));
+        // And it says so itself: a variable the step does not name is the
+        // caller's, who may have set it to run the suites by hand.
+        let Some(Action::InCopy { env, .. }) = newest.last().map(|step| &step.action) else {
+            panic!("the last step does not run in the copy");
+        };
+        assert_eq!(env, &[("FORKLITE_ANY_SQLITE", "0")]);
 
         let trunk = for_mode(Mode::TrunkSqlite);
         assert!(matches!(trunk[0].action, Action::TrunkBuild), "the build is made first");
