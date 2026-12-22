@@ -23,8 +23,12 @@ const UNSAFE_IN: &[(&str, &str)] = &[
 ];
 
 /// The files that name the `unsafe_code` lint, and how many times.
-const LINT_NAMED_IN: &[(&str, usize)] =
-    &[("forklite/src/lib.rs", 1), ("forklite/src/ffi/mod.rs", 1), ("xtask/src/main.rs", 1)];
+const LINT_NAMED_IN: &[(&str, usize)] = &[
+    ("forklite/src/lib.rs", 1),
+    ("forklite/src/ffi/mod.rs", 1),
+    ("xtask/src/main.rs", 1),
+    ("python/src/lib.rs", 1),
+];
 
 /// The identifiers and keywords of `source`, in order, with comments, string
 /// literals and character literals left out.
@@ -142,8 +146,9 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
 /// The sources this test answers for, as `(name, text)`, the name relative
 /// to the repository with forward slashes.
 ///
-/// In a checkout that is the three packages of the workspace. In the
-/// published crate, which is tested on its own, it is the crate.
+/// In a checkout that is the three packages of the workspace and the Python
+/// extension, which is a crate outside it. In the published crate, which is
+/// tested on its own, it is the crate.
 fn sources() -> Vec<(String, String)> {
     let package = Path::new(env!("CARGO_MANIFEST_DIR"));
     let repository = package.parent().expect("the package has a parent directory");
@@ -156,6 +161,7 @@ fn sources() -> Vec<(String, String)> {
     if in_checkout {
         rust_files(&repository.join("bench"), &mut files);
         rust_files(&repository.join("xtask"), &mut files);
+        rust_files(&repository.join("python").join("src"), &mut files);
     }
     files.sort();
 
@@ -247,6 +253,13 @@ fn the_lint_is_named_only_where_it_is_set() {
         text("forklite/src/ffi/mod.rs").contains("#![expect(unsafe_code,reason="),
         "the `ffi` module no longer says why it lifts the lint"
     );
+    // The extension is in a checkout and not in the published crate.
+    if sources.iter().any(|(name, _)| name.starts_with("xtask/")) {
+        assert!(
+            text("python/src/lib.rs").contains("#![deny(unsafe_code)]"),
+            "the Python extension no longer denies `unsafe_code`"
+        );
+    }
 }
 
 #[test]

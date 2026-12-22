@@ -34,6 +34,14 @@ allow = [
 ]
 confidence-threshold = 0.93
 
+# target-lexicon, which the build script of pyo3 reads to know the platform
+# it builds for. Only the Python extension has it (`python/Cargo.lock`), and
+# only while it is built. The exception adds a permission to Apache-2.0 and
+# takes none away. Allowed for this crate, not as a licence of the list.
+[[licenses.exceptions]]
+allow = ["Apache-2.0 WITH LLVM-exception"]
+crate = "target-lexicon"
+
 [bans]
 # One version of each crate. Two versions of one crate are two copies of its
 # code and, for a crate that links C, possibly two copies of the C library.
