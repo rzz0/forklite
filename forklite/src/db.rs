@@ -865,6 +865,7 @@ impl Shared {
         // included, was not asked about.
         let own = Own::default();
         let policy = self.opts.policy;
+        policy.harden(&conn)?;
         if policy.asks() && !self.opts.has(Fault::NoAuthorizer) {
             conn.authorizer(Some(policy.authorizer(own.clone())))?;
         }

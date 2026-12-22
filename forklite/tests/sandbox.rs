@@ -30,7 +30,9 @@ use std::collections::BTreeSet;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
+use forklite::rusqlite::config::DbConfig;
 use forklite::rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+use forklite::rusqlite::limits::Limit;
 use forklite::rusqlite::{Connection, ErrorCode};
 use forklite::{Db, Error, Options, Policy, Snapshot};
 
@@ -68,7 +70,12 @@ const FIXTURE: &str = "
     INSERT INTO s(v) VALUES ('a');
     CREATE TRIGGER copy AFTER INSERT ON s BEGIN INSERT INTO u VALUES (new.id, upper(new.v)); END;
     ANALYZE;
-    CREATE VIRTUAL TABLE f USING fts5(a);";
+    CREATE VIRTUAL TABLE f USING fts5(a);
+    INSERT INTO f(a) VALUES ('one two'), ('two three');
+    CREATE VIRTUAL TABLE h USING fts4(a);
+    INSERT INTO h(a) VALUES ('one two');
+    CREATE VIRTUAL TABLE g USING rtree(id, low, high);
+    INSERT INTO g VALUES (1, 0.0, 1.0);";
 
 /// One action code of `sqlite3.h`.
 struct Action {
@@ -219,9 +226,37 @@ const MORE: &[(&str, Least)] = &[
     ("VACUUM", Least::Never),
     ("VACUUM INTO 'file:sandbox_never?mode=memory'", Least::Never),
     ("BEGIN IMMEDIATE", Least::Never),
-    ("PRAGMA table_info(t)", Least::Never),
-    ("SELECT * FROM pragma_table_info('t')", Least::Never),
+    // A pragma that asks, as a statement and as a table.
+    ("PRAGMA table_info(t)", Least::ReadOnly),
+    ("SELECT name FROM pragma_table_xinfo('t') WHERE pk", Least::ReadOnly),
+    ("SELECT l.name, x.name FROM pragma_index_list('t') AS l, pragma_index_xinfo(l.name) AS x",
+        Least::ReadOnly),
+    ("PRAGMA foreign_key_check", Least::ReadOnly),
+    ("PRAGMA user_version", Least::ReadOnly),
+    ("PRAGMA main.page_count", Least::ReadOnly),
+    // The same one set, and the same one of another database.
+    ("PRAGMA user_version = 7", Least::Never),
+    ("PRAGMA temp.page_count", Least::Never),
     ("PRAGMA foreign_keys = OFF", Least::Never),
+    ("PRAGMA writable_schema = ON", Least::Never),
+    ("PRAGMA trusted_schema = ON", Least::Never),
+    ("PRAGMA optimize", Least::Never),
+    // On this database it would write: the check of an FTS table is an
+    // `INSERT` of the module's.
+    ("PRAGMA integrity_check", Least::Never),
+    // The virtual tables of the database are read and written as tables.
+    // Their modules run statements of their own on the same connection,
+    // pragmas among them, and those are asked about like any other.
+    ("SELECT a FROM f WHERE f MATCH 'two' ORDER BY rank", Least::ReadOnly),
+    ("SELECT highlight(f, 0, '[', ']') FROM f WHERE f MATCH 'three'", Least::ReadOnly),
+    ("SELECT a FROM h WHERE h MATCH 'one'", Least::ReadOnly),
+    // The R-tree module compiles the statements that write its index when a
+    // connection first uses a table of its, so a preset that writes nothing
+    // does not read one.
+    ("SELECT id FROM g WHERE low >= 0.0 AND high <= 2.0", Least::Dml),
+    ("INSERT INTO f(a) VALUES ('four'); DELETE FROM f WHERE rowid = 1", Least::Dml),
+    ("INSERT INTO h(a) VALUES ('four'); DELETE FROM h WHERE rowid = 1", Least::Dml),
+    ("INSERT INTO g VALUES (2, 1.0, 2.0); DELETE FROM g WHERE id = 1", Least::Dml),
     ("PRAGMA journal_mode = DELETE", Least::Never),
     ("CREATE TABLE temp.n(a)", Least::Never),
 ];
@@ -396,6 +431,27 @@ fn without_the_authorizer_what_a_policy_refuses_runs() {
     let broken = Options { fault: forklite::Fault::NoAuthorizer, ..Options::default() };
     let said = the_library_answers_as_the_lines_say(&broken);
     assert!(said.is_err(), "the table holds with no authorizer on the connection");
+
+    // What stands behind the authorizer still stands. Under the preset
+    // that only reads, SQLite itself fails a statement that would write,
+    // and under every preset it attaches nothing.
+    let read_only = fixture(Options { policy: Policy::ReadOnly, ..broken.clone() });
+    for sql in ["INSERT INTO t(v) VALUES ('c')", "DROP TABLE u", "CREATE TABLE n(a)"] {
+        let said = read_only.read(|conn| conn.execute_batch(sql)).unwrap_err();
+        assert!(
+            matches!(&said, Error::Sqlite(why)
+            if why.sqlite_error_code() == Some(ErrorCode::ReadOnly)),
+            "`{sql}`: {said}"
+        );
+    }
+    assert_eq!(read_only.read(count).unwrap(), 2);
+    for policy in PRESETS {
+        let base = fixture(Options { policy, ..broken.clone() });
+        for sql in ["ATTACH ':memory:' AS other", "VACUUM"] {
+            let said = say(&base, sql);
+            assert!(matches!(said, Said::Failed(_)), "{policy:?}: `{sql}`: {said:?}");
+        }
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -504,6 +560,167 @@ fn the_pool_stays_warm_under_a_policy() {
             "{policy:?}"
         );
     }
+}
+
+// ---------------------------------------------------------------------
+// Pragmas.
+
+/// The pragmas that ask about the schema or the content and change
+/// nothing, with an argument or without.
+const PRAGMAS_THAT_ASK: &[&str] = &[
+    "foreign_key_check",
+    "foreign_key_list",
+    "index_info",
+    "index_list",
+    "index_xinfo",
+    "table_info",
+    "table_list",
+    "table_xinfo",
+];
+
+/// The pragmas that may be read and not set.
+const PRAGMAS_THAT_READ: &[&str] = &[
+    "application_id",
+    "collation_list",
+    "data_version",
+    "encoding",
+    "foreign_keys",
+    "freelist_count",
+    "page_count",
+    "page_size",
+    "schema_version",
+    "user_version",
+];
+
+/// Every other pragma of the bundled SQLite. Each sets something of the
+/// connection or of the file, runs something, or is about the host.
+#[rustfmt::skip]
+const REFUSED_PRAGMAS: &[&str] = &[
+    "analysis_limit", "auto_vacuum", "automatic_index", "busy_timeout", "cache_size",
+    "cache_spill", "case_sensitive_like", "cell_size_check", "checkpoint_fullfsync",
+    "compile_options", "count_changes", "data_store_directory", "database_list",
+    "default_cache_size", "defer_foreign_keys", "empty_result_callbacks", "full_column_names",
+    "fullfsync", "function_list", "hard_heap_limit", "ignore_check_constraints",
+    "incremental_vacuum", "integrity_check", "journal_mode", "journal_size_limit",
+    "legacy_alter_table", "locking_mode", "max_page_count", "mmap_size", "module_list",
+    "optimize", "pragma_list", "query_only", "quick_check", "read_uncommitted", "recursive_triggers", "reverse_unordered_selects",
+    "secure_delete", "short_column_names", "shrink_memory", "soft_heap_limit", "synchronous",
+    "temp_store", "temp_store_directory", "threads", "trusted_schema", "wal_autocheckpoint",
+    "wal_checkpoint", "writable_schema",
+];
+
+#[test]
+fn every_pragma_of_the_engine_is_allowed_or_refused_on_purpose() {
+    let engine: Vec<String> = {
+        let conn = stock();
+        let mut stmt = conn.prepare("SELECT name FROM pragma_pragma_list ORDER BY name").unwrap();
+        stmt.query_map([], |row| row.get(0)).unwrap().map(Result::unwrap).collect()
+    };
+    let snapshot = fixture(Options { policy: Policy::DmlDdl, ..Options::default() });
+    // The question is asked when the statement is compiled, and a pragma
+    // that is only compiled has set nothing.
+    let refused = |sql: &str| {
+        let said = snapshot.read(|conn| conn.prepare(sql).map(|_| ()));
+        match said {
+            Ok(()) => false,
+            Err(why) if is_refusal(&why) => true,
+            Err(why) => panic!("`{sql}`: {why}"),
+        }
+    };
+    let mut unknown = Vec::new();
+    for name in &engine {
+        let asks = PRAGMAS_THAT_ASK.contains(&name.as_str());
+        let reads = PRAGMAS_THAT_READ.contains(&name.as_str());
+        let never = REFUSED_PRAGMAS.contains(&name.as_str());
+        if u8::from(asks) + u8::from(reads) + u8::from(never) != 1 {
+            unknown.push(name.clone());
+            continue;
+        }
+        // Under the widest preset, so a refusal is not about the preset.
+        assert_eq!(refused(&format!("PRAGMA {name}")), never, "PRAGMA {name}");
+        assert_eq!(refused(&format!("PRAGMA main.{name}")), never, "PRAGMA main.{name}");
+        assert_eq!(refused(&format!("PRAGMA {name} = t")), !asks, "PRAGMA {name} = t");
+        assert_eq!(refused(&format!("PRAGMA {name}(t)")), !asks, "PRAGMA {name}(t)");
+        assert!(refused(&format!("PRAGMA temp.{name}")), "PRAGMA temp.{name}");
+    }
+    assert!(
+        unknown.is_empty(),
+        "the engine has pragmas that are in none of the three lists of this file, or in two: \
+         {unknown:?}. The library refuses them; decide what each is, here and in src/policy.rs"
+    );
+    for name in PRAGMAS_THAT_ASK.iter().chain(PRAGMAS_THAT_READ).chain(REFUSED_PRAGMAS) {
+        assert!(engine.iter().any(|known| known == name), "the engine has no pragma {name}");
+    }
+}
+
+// ---------------------------------------------------------------------
+// What SQLite is set to on a connection under a policy.
+
+/// The switches a policy sets, as a pooled connection has them.
+fn settings(conn: &Connection) -> forklite::rusqlite::Result<[i32; 8]> {
+    let on = |switch| conn.db_config(switch).map(i32::from);
+    Ok([
+        on(DbConfig::SQLITE_DBCONFIG_DEFENSIVE)?,
+        on(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA)?,
+        on(DbConfig::SQLITE_DBCONFIG_ENABLE_FTS3_TOKENIZER)?,
+        on(DbConfig::SQLITE_DBCONFIG_ENABLE_ATTACH_CREATE)?,
+        on(DbConfig::SQLITE_DBCONFIG_ENABLE_ATTACH_WRITE)?,
+        conn.limit(Limit::SQLITE_LIMIT_ATTACHED)?,
+        conn.limit(Limit::SQLITE_LIMIT_WORKER_THREADS)?,
+        conn.limit(Limit::SQLITE_LIMIT_LENGTH)?,
+    ])
+}
+
+const MAX_VALUE_BYTES: i32 = 64 * 1024 * 1024;
+
+#[test]
+fn a_connection_under_a_policy_is_set_against_sql_that_is_not_trusted() {
+    // What the caller's hook sets comes first and does not stay.
+    let unset: forklite::ConnectHook = Arc::new(|conn| {
+        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, false)?;
+        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, true)?;
+        conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 5)?;
+        Ok(())
+    });
+    for policy in PRESETS {
+        for on_connect in [None, Some(unset.clone())] {
+            let base = fixture(Options { policy, on_connect, ..Options::default() });
+            assert_eq!(
+                base.read(settings).unwrap(),
+                [1, 0, 0, 0, 0, 0, 0, MAX_VALUE_BYTES],
+                "{policy:?}"
+            );
+            // A value over the bound is not made, and one at the bound is.
+            let length = |bytes: i32| {
+                base.read(|conn| {
+                    conn.query_row("SELECT length(zeroblob(?1))", [bytes], |r| r.get::<_, i32>(0))
+                })
+            };
+            assert_eq!(length(MAX_VALUE_BYTES).unwrap(), MAX_VALUE_BYTES, "{policy:?}");
+            let over = length(MAX_VALUE_BYTES + 1).unwrap_err();
+            assert!(
+                matches!(&over, Error::Sqlite(why)
+                if why.sqlite_error_code() == Some(ErrorCode::TooBig)),
+                "{policy:?}: {over}"
+            );
+            // The authorizer lets a preset that writes write to any table
+            // that is not SQLite's own. The tables a virtual table keeps its
+            // index in are such tables, and SQLite's defensive mode is what
+            // keeps a statement out of them.
+            if allows(policy, Least::Dml) {
+                let said = say(&base, "DELETE FROM f_data");
+                assert!(
+                    matches!(&said, Said::Failed(why) if why.contains("may not be modified")),
+                    "{policy:?}: {said:?}"
+                );
+            }
+        }
+    }
+    // Without a policy a connection is as SQLite makes it.
+    let trusted = fixture(Options::default());
+    let [defensive, .., attached, _, length] = trusted.read(settings).unwrap();
+    assert_eq!((defensive, attached, length), (0, 10, 1_000_000_000));
+    assert_eq!(say(&trusted, "DELETE FROM f_data"), Said::Ran);
 }
 
 // ---------------------------------------------------------------------

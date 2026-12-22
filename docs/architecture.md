@@ -151,7 +151,52 @@ alternatives that were tried and the limits of this scheme.
 `Options::on_connect` runs once per connection, which is where settings such
 as `PRAGMA foreign_keys=ON` belong. A closure that changes connection
 settings would hand them to the next user of that connection, and the library
-cannot detect it.
+cannot detect it, unless the database has a policy.
+
+## Policy
+
+A program that runs SQL it did not write can give its database a policy:
+`Options::policy`, hidden and not part of the stable API, with the presets
+`ReadOnly`, `Dml` and `DmlDdl`. The default asks nothing. A policy is about
+the text of SQL statements on the pooled connections of `apply`, `read` and
+`begin`. It is not a defence against the Rust code that calls the library,
+which holds the connection, and a `Fork` carries none: the fork is where a
+program does what its own SQL needs and a policy refuses.
+
+SQLite asks an authorizer about every action of a statement while it compiles
+it. The answers come from a table that denies by default
+(`src/policy.rs`): an action code, a function, a pragma or a table of SQLite's
+own that the table does not name is refused, and so is one a later SQLite
+adds until it is given a line.
+
+| Preset | Allows, on top of the one above |
+|---|---|
+| `ReadOnly` | `SELECT` from the tables, views and virtual tables of `main`; the built-in functions that read only their arguments; the pragmas that describe the schema (`table_info`, `index_list` and the like) and a few that are read and never set (`user_version`, `page_count`, `data_version`) |
+| `Dml` | `INSERT`, `UPDATE`, `DELETE` on tables that are not SQLite's own; savepoints |
+| `DmlDdl` | `CREATE`, `DROP`, `ALTER` of tables, indexes, views and triggers; `REINDEX`, `ANALYZE`; writes to `sqlite_sequence` and the `sqlite_stat` tables |
+
+No preset allows `ATTACH`, `DETACH` or `VACUUM` (which attaches the copy it
+makes), a temporary object, a virtual table made or dropped, a pragma that
+sets anything, `load_extension`, a function the host registered, or `BEGIN`,
+`COMMIT` and `ROLLBACK`. The transaction of a pooled call is the library's:
+it sets a flag around the statements it runs for itself and the authorizer
+lets those through. So a refused statement fails like any other SQL error,
+the transaction ends where the library ends it, and the connection goes back
+to the pool.
+
+Behind the authorizer a connection under a policy is set, after
+`on_connect` ran, to what SQLite offers against SQL that is not trusted:
+defensive mode (no write to a shadow table or to the schema table), trusted
+schema off, nothing attachable (`SQLITE_LIMIT_ATTACHED` 0 and the two attach
+switches off), no worker threads, one value of at most 64 MiB, and
+`query_only` under `ReadOnly`.
+
+What a policy does not bound yet: how long a statement runs and how many
+pages it writes. Two things it refuses that a reader may want: an R-tree
+table under `ReadOnly`, because the module compiles the statements that write
+its index when a connection first uses the table; and `PRAGMA
+integrity_check`, which on a database with an FTS table runs an `INSERT` of
+the module's.
 
 ## Testing
 
@@ -163,6 +208,7 @@ cannot detect it.
 | `tests/faults.rs` | the cases of `tests/model.rs`, drawn from a fixed seed, on the library with one mechanism taken away at a time: the cache reset, the schema identity, the clean-connection check, the rowid reset, the unbinding of an idle connection, the `expected` of `compare_and_promote`, the new schema id after a schema change in `apply` and in a fork, the refusal to freeze a fork in a write transaction. Each must fail within a fixed number of cases, and with nothing taken away the same cases pass |
 | `tests/cost.rs` | what operations cost, on counters and at two database sizes with the same bounds: a head, a clone and a fork allocate nothing; a read leaves nothing behind; a one-row step costs at most two pages and two paths of the page tree, a ten-row step eleven; a read 300 steps from the base reads the pages a read one step from it does; a thousand steps and reads open no connection, and neither do a thousand transactions that were handed out, committed or abandoned; a schema change opens one; a diff of a snapshot with itself, with a clone or with what a transaction that wrote nothing gave opens no connection and reads no page, and a diff of two snapshots that differ opens one and leaves nothing; a thousand live snapshots cost what they changed and nothing once dropped. With connections opened on every call, or left bound while idle, or with an abandoned transaction that is not rolled back, it fails. Needs the cargo feature `probe` |
 | `tests/diff.rs` | `Snapshot::diff` on pairs of snapshots of random trees, a parent and its child and any two, against two things that do not share its code: the diff applied to a stock copy of the first snapshot's twin gives what the second's twin holds, schema and rows and rowids, and back; and the twins compared by `EXCEPT` in stock SQLite give the same rows and keys. The trees start from tables of the three shapes with rows and grow by the SQL of `tests/common/mod.rs`, with `VACUUM` now and then. Cases written by hand for what that SQL does not write: a value that changed type, case under a collation, or to `NULL`; names that need quotes; a column called `rowid`; a table that hides its rowid, which is refused. 64 trees in the long run |
+| `tests/sandbox.rs` | the policy against a table of its own: every action code of the bundled `sqlite3.h`, every function and every pragma of the engine has a line, or the test fails; each statement of the table asks stock SQLite about the action its line names; each runs under every preset and is refused exactly where its line says, virtual tables, renames, triggers and tables of SQLite's own included. `apply` and `begin` work under every preset and a statement cannot end their transaction; thirty-odd calls, refused ones among them, open one connection and discard none; the settings behind the authorizer are read back, also after an `on_connect` that unset them. With the authorizer taken away the table fails and the settings still stop a write under `ReadOnly` and an attach under every preset |
 | `tests/schema_reuse.rs` | trees of branches whose schemas diverge, compared node by node with independent copies: statement results, schema rows, table contents, `PRAGMA integrity_check`; pools of 0, 1 and 16 |
 | `tests/pool.rs`, `promotion.rs`, `stress.rs`, `leak.rs`, `smoke.rs` | pool rules, head promotion, 12-thread stress, live-object counters back to zero, API basics |
 | unit tests in `page_table.rs` | the tree against a plain vector model, with every page whose bytes differ between two files among the pages `changed_pages` lists; how many nodes that walk looks into, counted; also run under Miri, the random cases fewer and shorter there |

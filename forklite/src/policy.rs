@@ -12,7 +12,10 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use rusqlite::config::DbConfig;
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+use rusqlite::limits::Limit;
+use rusqlite::{Connection, Result};
 
 /// What SQL may do on the connections that [`Snapshot::apply`],
 /// [`Snapshot::read`] and [`Snapshot::begin`] run it on. It is a property of
@@ -43,7 +46,12 @@ pub enum Policy {
     #[default]
     Trusted,
     /// `SELECT` from the tables and views of the database, with the
-    /// functions SQLite builds in that read nothing but their arguments.
+    /// functions SQLite builds in that read nothing but their arguments,
+    /// and the pragmas that describe the schema.
+    ///
+    /// An R-tree table is not read under this preset. Its module compiles
+    /// the statements that write its index when a connection first uses
+    /// the table, and those are writes like any other to the authorizer.
     ReadOnly,
     /// And `INSERT`, `UPDATE` and `DELETE` on its tables, and savepoints.
     Dml,
@@ -51,6 +59,12 @@ pub enum Policy {
     /// triggers, `REINDEX` and `ANALYZE`.
     DmlDdl,
 }
+
+/// The most bytes one text or blob may have on a connection under a policy,
+/// a row counted as one value: 64 MiB, where SQLite's own bound is 1 GB.
+/// Without it `SELECT randomblob(1000000000)` is one allocation of that
+/// size.
+pub(crate) const MAX_VALUE_BYTES: i32 = 64 * 1024 * 1024;
 
 /// How much a statement has to be allowed to take an action. The order is
 /// that of the presets.
@@ -77,6 +91,40 @@ impl Policy {
     /// Whether connections under this policy carry an authorizer.
     pub(crate) fn asks(self) -> bool {
         self.grants().is_some()
+    }
+
+    /// Sets what SQLite itself offers against SQL that is not trusted, on a
+    /// connection that will carry this policy. Each setting is a second
+    /// line behind an answer of the authorizer, or covers what the
+    /// authorizer is not asked about. It runs after the caller's
+    /// `on_connect`, so these are the settings the connection has.
+    pub(crate) fn harden(self, conn: &Connection) -> Result<()> {
+        if !self.asks() {
+            return Ok(());
+        }
+        // No write to a shadow table of a virtual table or to the schema
+        // table, by a statement that is otherwise an ordinary write, and no
+        // `PRAGMA writable_schema`.
+        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
+        // What a view, a trigger, a default or a constraint of the database
+        // calls is held to the functions and virtual tables that are safe
+        // inside a schema somebody else wrote.
+        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)?;
+        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_FTS3_TOKENIZER, false)?;
+        // Behind the refusal of `ATTACH`: nothing can be attached, no file
+        // is made for an attach and none is opened for writing.
+        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_ATTACH_CREATE, false)?;
+        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_ATTACH_WRITE, false)?;
+        conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 0)?;
+        conn.set_limit(Limit::SQLITE_LIMIT_WORKER_THREADS, 0)?;
+        // The authorizer is not asked how much memory one value takes.
+        conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, MAX_VALUE_BYTES)?;
+        // Behind the refusal of every write: SQLite fails a statement that
+        // would change the file, whatever let it be compiled.
+        if self.grants() == Some(Needs::Read) {
+            conn.pragma_update(None, "query_only", true)?;
+        }
+        Ok(())
     }
 
     /// The answer to one question of SQLite's.
@@ -291,6 +339,38 @@ const TEMP_SCHEMA: &[&str] = &["sqlite_temp_master", "sqlite_temp_schema"];
 /// pages of the file and not its rows.
 const PAGE_TABLES: &[&str] = &["dbstat"];
 
+/// The pragmas that answer a question about the schema or the content and
+/// change nothing. Their argument, when they take one, is the name of what
+/// is asked about. `integrity_check` and `quick_check` are not among them:
+/// on a database with a virtual table they run the module's own check,
+/// which for FTS is an `INSERT`, so what they need depends on the schema.
+const PRAGMAS_THAT_ASK: &[&str] = &[
+    "foreign_key_check",
+    "foreign_key_list",
+    "index_info",
+    "index_list",
+    "index_xinfo",
+    "table_info",
+    "table_list",
+    "table_xinfo",
+];
+
+/// The pragmas that may be read and not set: with an argument each of them
+/// changes the database or the connection. FTS5 reads `data_version` and
+/// FTS3 reads `page_size` on every use of a table of theirs.
+const PRAGMAS_THAT_READ: &[&str] = &[
+    "application_id",
+    "collation_list",
+    "data_version",
+    "encoding",
+    "foreign_keys",
+    "freelist_count",
+    "page_count",
+    "page_size",
+    "schema_version",
+    "user_version",
+];
+
 /// SQLite says of the names it passes that their case is arbitrary.
 fn among(names: &[&str], name: &str) -> bool {
     names.iter().any(|known| known.eq_ignore_ascii_case(name))
@@ -352,6 +432,14 @@ fn needs(asked: &AuthContext<'_>) -> Needs {
             in_main(if is_system(table_name) { Needs::Schema } else { Needs::Write })
         }
         AuthAction::Savepoint { .. } => Needs::Write,
+        // A pragma of `main`, named or not: a read of the two lists, with
+        // an argument only where the argument is a question.
+        AuthAction::Pragma { pragma_name, pragma_value } => {
+            let of_main = asked.database_name.is_none() || is_main(asked.database_name);
+            let asks = among(PRAGMAS_THAT_ASK, pragma_name);
+            let reads = among(PRAGMAS_THAT_READ, pragma_name) && pragma_value.is_none();
+            if of_main && (asks || reads) { Needs::Read } else { Needs::Never }
+        }
         AuthAction::CreateTable { .. }
         | AuthAction::CreateIndex { .. }
         | AuthAction::CreateView { .. }
@@ -369,8 +457,8 @@ fn needs(asked: &AuthContext<'_>) -> Needs {
                 Needs::Never
             }
         }
-        // `BEGIN`, `COMMIT` and `ROLLBACK`, every pragma, `ATTACH` and
-        // `DETACH` (which is also `VACUUM`: it attaches the copy it makes),
+        // `BEGIN`, `COMMIT` and `ROLLBACK`, `ATTACH` and `DETACH` (which is
+        // also `VACUUM`: it attaches the copy it makes),
         // temporary objects, virtual tables, a code `rusqlite` does not
         // know and whatever it names next.
         _ => Needs::Never,
