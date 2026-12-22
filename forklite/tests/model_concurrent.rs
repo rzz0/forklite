@@ -228,8 +228,10 @@ fn threads(opts: &Options) -> Check {
 
 /// The library with something taken away that this run has to notice.
 fn broken() -> Vec<(String, Options)> {
-    let sound =
-        Experiment { cache_reset: CacheReset::Counter, schema_identity: SchemaIdentity::Lineage };
+    let sound = Experiment {
+        cache_reset: CacheReset::FileControl,
+        schema_identity: SchemaIdentity::Lineage,
+    };
     let mode = |experiment| Options { experiment, pool_size: 3, ..Options::default() };
     let mut out = vec![
         (

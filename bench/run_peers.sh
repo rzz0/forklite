@@ -10,6 +10,11 @@
 #   forklite            pooled connections (the default)
 #   forklite, pool 0    a new connection for every expansion
 #   forklite, fcntl     pooled, cache purged with SQLITE_FCNTL_RESET_CACHE
+#
+# The runs under bench/results/ were recorded when the default purged the
+# cache with a forged change-counter read. The default is now the file
+# control, so today the rows "forklite" and "forklite, fcntl" run the same
+# code; FORKLITE_CACHE_RESET=counter selects the forged read.
 #   ncruces             go-sqlite3 vfs/mvcc as shipped
 #   ncruces+reuse       the same VFS with an 11-line patch (bench/peers/ncruces/mvccx)
 # Lines that print the same checksum ran the same reads and writes.

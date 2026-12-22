@@ -9,6 +9,10 @@ Everything here was run with SQLite 3.55.0, on Windows and on Linux, with the
 same outcome in every cell of the test matrix. The Go implementation tested
 alongside is `ncruces/go-sqlite3` v0.39.0.
 
+The library default was variant F up to 0.1.1 and is variant E since: the
+cache is purged with the documented file control and no longer with the forged
+read. The two variants pass and fail the same cells.
+
 ## Summary
 
 1. **A page-cache reset is necessary and is not sufficient.** Without it a reused
@@ -140,8 +144,8 @@ Three things are deliberately left out of the comparison with the twin:
 | B' | **none** | none | 15 |
 | C | `RESET_CACHE` | none (SQLite's cookie check only) | **13** |
 | D | forged counter | none | **13** |
-| E | `RESET_CACHE` | lineage schema id | 0 |
-| F (library default) | forged counter | lineage schema id | 0 |
+| E (library default) | `RESET_CACHE` | lineage schema id | 0 |
+| F (the default up to 0.1.1) | forged counter | lineage schema id | 0 |
 | G | `RESET_CACHE` | schema discarded on every re-point | 0 |
 | J | `RESET_CACHE` | unique cookie per schema-changing snapshot, SQLite's check only | **5** |
 | J' | forged counter | as J | **5** |
@@ -299,7 +303,7 @@ Where the assumptions break:
 | 2^32 schema changes in one lineage (A1) | cookie repeats | not reachable in practice | not tested |
 | Repeated `ANALYZE` | statistics differ between snapshots with one id; plans differ, results do not | same as two stock connections to one file, where the second keeps old statistics until it reloads | X18: plan differs in every variant that keeps a schema |
 | Settings changed in a closure | they reach the next user of the connection | forbidden by the API documentation of `Snapshot::apply` and `Snapshot::read`; not detected | X19: fails in every pooled variant |
-| `PRAGMA locking_mode = EXCLUSIVE` in a closure | in exclusive mode the pager keeps its lock and stops reading the change counter, which is the signal the default cache reset forges; the purge would be skipped and rows of another branch served | detected: the library does not return to the pool a connection that still holds a file lock, so the connection is closed instead | X20: passes in every variant that resets the cache, the default included |
+| `PRAGMA locking_mode = EXCLUSIVE` in a closure | in exclusive mode the pager keeps its lock and stops reading the change counter, which is the signal the forged cache reset relies on; that purge would be skipped and rows of another branch served. What the file control would leave stale in this mode was not examined, because the next column applies to both | detected: the library does not return to the pool a connection that still holds a file lock, so the connection is closed instead | X20: passes in every variant that resets the cache, the default included |
 
 X19 is the weakest point of the design from a user's side: the library cannot
 tell that a closure ran `PRAGMA foreign_keys = ON`. A complete solution would

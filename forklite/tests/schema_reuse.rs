@@ -714,9 +714,10 @@ fn x19_settings_leak(opts: &Options) -> Check {
 
 /// `PRAGMA locking_mode = EXCLUSIVE` inside a closure, which the API forbids
 /// like any other setting. In exclusive mode the pager keeps its file lock
-/// between transactions and does not read the change counter again; the
-/// change counter is the signal the default cache reset forges. No schema
-/// change is involved: this is about rows.
+/// between transactions and skips the checks it makes when it takes a lock
+/// again; the forged cache reset depends on one of them, the read of the
+/// change counter. The library does not reuse a connection that still holds
+/// a lock. No schema change is involved: this is about rows.
 fn x20_exclusive_locking(opts: &Options) -> Check {
     let (_db, mut lab) = Lab::new(opts);
     let a = lab.apply(0, &["UPDATE t SET a = 111 WHERE id = 1"])?;
@@ -798,8 +799,8 @@ fn variant_matrix() {
         ("B' pool, no cache reset, no schema id", 1, NoReset, CookieOnly),
         ("C  pool, RESET_CACHE, no schema id", 1, FileControl, CookieOnly),
         ("D  pool, forged counter, no schema id", 1, Counter, CookieOnly),
-        ("E  pool, RESET_CACHE, schema id", 1, FileControl, Lineage),
-        ("F  pool, forged counter, schema id (default)", 1, Counter, Lineage),
+        ("E  pool, RESET_CACHE, schema id (default)", 1, FileControl, Lineage),
+        ("F  pool, forged counter, schema id", 1, Counter, Lineage),
         ("G  pool, RESET_CACHE, schema reload", 1, FileControl, AlwaysReload),
         ("J  pool, RESET_CACHE, unique cookie", 1, FileControl, UniqueCookie),
         ("J' pool, forged counter, unique cookie", 1, Counter, UniqueCookie),

@@ -83,13 +83,19 @@ fn fresh_unique_cookie() -> u32 {
 #[cfg_attr(not(feature = "experimental"), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CacheReset {
-    /// Answer SQLite's next version read with an impossible value (default).
+    /// Answer SQLite's next version read with an impossible value. Relies
+    /// on how the pager validates its cache, which SQLite does not document.
+    /// The default up to 0.1.1; kept for comparison.
     Counter,
-    /// Call `SQLITE_FCNTL_RESET_CACHE`.
+    /// Call `SQLITE_FCNTL_RESET_CACHE`, the documented way (default).
     FileControl,
     /// Do nothing. Incorrect; exists to show what goes wrong.
     None,
 }
+
+/// How the library purges the cache when nobody chooses: the same with and
+/// without the feature `experimental`.
+const DEFAULT_CACHE_RESET: CacheReset = CacheReset::FileControl;
 
 /// How a reused connection is kept from using a schema it parsed from a
 /// different snapshot. Experiment switch, not part of the API.
@@ -217,7 +223,7 @@ impl Fault {
 /// the benchmarks turn on. Without the feature the library always uses the
 /// defaults and reads no environment variable.
 ///
-/// With the feature, `FORKLITE_CACHE_RESET` (`counter`, `fcntl`, `none`) and
+/// With the feature, `FORKLITE_CACHE_RESET` (`fcntl`, `counter`, `none`) and
 /// `FORKLITE_SCHEMA_IDENTITY` (`lineage`, `cookie`, `reload`, `unique`,
 /// `unique-checked`, `hash`, `lineage-reload`) change the defaults for a
 /// whole process.
@@ -231,7 +237,7 @@ pub struct Experiment {
 impl Default for Experiment {
     #[cfg(not(feature = "experimental"))]
     fn default() -> Self {
-        Experiment { cache_reset: CacheReset::Counter, schema_identity: SchemaIdentity::Lineage }
+        Experiment { cache_reset: DEFAULT_CACHE_RESET, schema_identity: SchemaIdentity::Lineage }
     }
 
     #[cfg(feature = "experimental")]
@@ -243,9 +249,9 @@ impl Default for Experiment {
         let var = |name: &str| std::env::var(name).unwrap_or_default();
         Experiment {
             cache_reset: match var("FORKLITE_CACHE_RESET").as_str() {
-                "fcntl" => CacheReset::FileControl,
+                "counter" => CacheReset::Counter,
                 "none" => CacheReset::None,
-                _ => CacheReset::Counter,
+                _ => DEFAULT_CACHE_RESET,
             },
             schema_identity: match var("FORKLITE_SCHEMA_IDENTITY").as_str() {
                 "cookie" => SchemaIdentity::CookieOnly,
@@ -666,9 +672,10 @@ impl Shared {
         if schema_cookie(&lease.file.table.lock()) != lease.cookie {
             return;
         }
-        // An idle connection must not keep any snapshot's pages alive.
+        // An idle connection must not keep any snapshot's pages alive. Its
+        // cache is purged at the next checkout, whichever way is configured.
         if !self.opts.has(Fault::BoundWhileIdle) {
-            lease.file.rebind(PageTable::new(), true);
+            lease.file.rebind(PageTable::new(), false);
         }
         let evicted = {
             let mut idle = self.pool.idle.lock();
