@@ -20,6 +20,14 @@ moving to a new major version of `rusqlite` counts as a breaking change.
   is not a version this release was tested with (every patch release of
   3.55). The bundled SQLite is one of them; a system SQLite or a later
   `libsqlite3-sys` may not be.
+- **Breaking:** `Options` has two new fields, `policy` and `deadline`, so a
+  literal that names every field no longer compiles (`E0063`). Write
+  `Options { pool_size: 4, ..Options::default() }`, which keeps compiling
+  when a field is added. The two fields are hidden from the documentation
+  and not part of the stable API yet: `policy` says what the SQL of
+  `Snapshot::apply` and `Snapshot::read` may do, for a program that runs
+  SQL it did not write, and `deadline` stops a statement of theirs that
+  runs long. The defaults ask nothing and stop nothing.
 - **Breaking:** `Stats` and `ForkStats` are now `#[non_exhaustive]`: they can
   be read field by field, and cannot be built or matched in full outside the
   crate.

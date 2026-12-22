@@ -339,6 +339,17 @@ fn schema_cookie(table: &PageTable) -> u32 {
 pub type ConnectHook = Arc<dyn Fn(&Connection) -> rusqlite::Result<()> + Send + Sync>;
 
 /// Settings applied to every connection a database opens.
+///
+/// Start from the default and name the fields to change. A release may add
+/// a field, and a literal that names every field then stops compiling:
+///
+/// ```
+/// use forklite::{Db, Options};
+///
+/// let db = Db::new(Options { pool_size: 4, ..Options::default() })?;
+/// # drop(db);
+/// # Ok::<(), forklite::Error>(())
+/// ```
 #[derive(Clone)]
 pub struct Options {
     /// SQLite page cache size, in pages, for each connection.
