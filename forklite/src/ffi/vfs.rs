@@ -210,7 +210,8 @@ unsafe fn default_vfs(vfs: *mut ffi::sqlite3_vfs) -> *mut ffi::sqlite3_vfs {
     unsafe { (*vfs).pAppData.cast() }
 }
 
-fn parse_file_id(name: &CStr) -> Option<u64> {
+/// The number a file name of this VFS was published under.
+pub(crate) fn parse_file_id(name: &CStr) -> Option<u64> {
     name.to_str().ok()?.strip_prefix(FILE_PREFIX)?.parse().ok()
 }
 

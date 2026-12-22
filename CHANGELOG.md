@@ -24,6 +24,12 @@ moving to a new major version of `rusqlite` counts as a breaking change.
   database did: `pool_opened`, `pool_reused` and `pool_discarded`.
 - `PageTable::changed_pages` lists the pages two tables do not share, at a
   cost that follows what was written and not the size of the file.
+- `Error` has a new variant, `MainReplaced`. `Fork::snapshot`,
+  `Fork::into_snapshot` and `Fork::fork` return it when the `main` database
+  of the fork's connection was replaced, which `Connection::deserialize`
+  does. They used to succeed with the state the fork had before, which the
+  connection no longer showed. `Db::import_bytes` loads an image, and the
+  backup API copies a database into a fork.
 - `Db::import_bytes` and `Db::import_file` refuse an image shorter than its
   header says, with `Error::InvalidImage`. Such an image used to load.
   SQLite reads the bytes a short file does not have as zeros: with a page

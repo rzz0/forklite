@@ -522,6 +522,15 @@ pub enum Error {
         /// `3055000` is 3.55.0.
         linked: i32,
     },
+    /// The connection of the fork no longer reads and writes the fork: its
+    /// `main` database was replaced, which `sqlite3_deserialize` does. What
+    /// the connection holds now is not in the fork, so there is nothing of
+    /// it to freeze.
+    ///
+    /// To load an image, use [`Db::import_bytes`]. To copy a database into
+    /// a fork, use SQLite's backup API with the fork's connection as the
+    /// destination: it writes through the fork.
+    MainReplaced,
 }
 
 impl fmt::Display for Error {
@@ -534,6 +543,12 @@ impl fmt::Display for Error {
             Error::InvalidImage(why) => write!(f, "invalid database image: {why}"),
             Error::TooLarge => write!(f, "database exceeds the maximum size of 512 GiB"),
             Error::Io(e) => write!(f, "io: {e}"),
+            Error::MainReplaced => write!(
+                f,
+                "the main database of the fork's connection was replaced \
+                 (sqlite3_deserialize), so the connection no longer reads the fork; load an \
+                 image with Db::import_bytes, or copy into the fork with the backup API"
+            ),
             Error::UnsupportedSqlite { linked } => write!(
                 f,
                 "SQLite {} is linked into the process; this version of forklite was tested \
@@ -1279,14 +1294,28 @@ impl Fork {
     }
 
     /// Mutable access, needed for `Connection::transaction`.
+    ///
+    /// The connection must keep the fork as its `main` database.
+    /// `Connection::deserialize` puts an in-memory database in its place:
+    /// the connection then reads and writes that one, and
+    /// [`Fork::snapshot`] fails with [`Error::MainReplaced`]. The backup
+    /// API, with this connection as the destination, copies a database into
+    /// the fork.
     pub fn conn_mut(&mut self) -> &mut Connection {
         &mut self.conn
     }
 
     /// Freezes the committed state of this fork. O(1). Fails while a write
-    /// transaction is in progress.
+    /// transaction is in progress, and when the `main` database of the
+    /// connection is no longer the fork ([`Error::MainReplaced`]).
     pub fn snapshot(&self) -> Result<Snapshot, Error> {
         let opts = &self.shared.opts;
+        // The table frozen below is what the fork's file holds. A connection
+        // whose `main` was replaced reads and writes somewhere else, and the
+        // snapshot would be a state the caller no longer sees.
+        if raw::main_file_id(&self.conn) != Some(self.id.0) {
+            return Err(Error::MainReplaced);
+        }
         if !opts.has(Fault::FreezeInTransaction)
             && self.conn.transaction_state(None::<&str>)? == TransactionState::Write
         {
