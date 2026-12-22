@@ -280,7 +280,8 @@ fn changes_cost(fault: Fault) -> bool {
         | Fault::IgnoreExpected
         | Fault::ApplyKeepsSchemaId
         | Fault::ForkKeepsSchemaId
-        | Fault::FreezeInTransaction => false,
+        | Fault::FreezeInTransaction
+        | Fault::PurgeRefused => false,
     }
 }
 

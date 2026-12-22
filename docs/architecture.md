@@ -91,7 +91,9 @@ has no attached database and no temporary objects. Otherwise it is closed.
 
 **Page cache.** After a connection is re-pointed, the library purges its
 page cache with `SQLITE_FCNTL_RESET_CACHE`, the file control SQLite documents
-for that. Up to 0.1.1 the library used another way, which passes the same
+for that. If the call does not answer `SQLITE_OK` the connection is closed
+and the caller gets the error: a cache that was not purged may hold another
+snapshot's pages. Up to 0.1.1 the library used another way, which passes the same
 tests at the same speed: SQLite revalidates its page cache when a connection
 goes from no lock to a shared lock, by reading 16 bytes at offset 24 of the
 file, and the VFS answered the next such read with a value that cannot match.

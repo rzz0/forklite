@@ -74,6 +74,8 @@ fn line(fault: Fault) -> (usize, Catcher) {
         Fault::ForkKeepsSchemaId => (6, Catcher::Model(64)),
         Fault::FreezeInTransaction => (7, Catcher::Model(64)),
         Fault::OpenEveryTime => (8, Catcher::Cost),
+        // Every reuse is an error where the model expects an answer.
+        Fault::PurgeRefused => (9, Catcher::Model(64)),
     }
 }
 
