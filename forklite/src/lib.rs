@@ -63,6 +63,7 @@
 )]
 
 mod db;
+mod deadline;
 mod diff;
 mod ffi;
 pub mod page_table;

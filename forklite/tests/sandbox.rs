@@ -29,6 +29,7 @@
 use std::collections::BTreeSet;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use forklite::rusqlite::config::DbConfig;
 use forklite::rusqlite::hooks::{AuthAction, AuthContext, Authorization};
@@ -560,6 +561,139 @@ fn the_pool_stays_warm_under_a_policy() {
             "{policy:?}"
         );
     }
+}
+
+// ---------------------------------------------------------------------
+// How long the SQL of a call may run.
+
+/// Counts without end.
+const ENDLESS: &str = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) \
+                       SELECT count(*) FROM c";
+/// Writes without end.
+const ENDLESS_WRITE: &str = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) \
+                             INSERT INTO t(v) SELECT x FROM c";
+
+const BUDGET: Duration = Duration::from_millis(150);
+/// How late a statement may be stopped on a machine that is busy with
+/// other tests. Without a deadline the statements above do not end at all.
+const SLACK: Duration = Duration::from_secs(20);
+
+fn is_interrupt(why: &Error) -> bool {
+    matches!(why, Error::Sqlite(why)
+        if why.sqlite_error_code() == Some(ErrorCode::OperationInterrupted))
+}
+
+/// Runs a call that cannot end by itself, and holds it to its budget.
+fn stopped<T>(what: &str, call: impl FnOnce() -> Result<T, Error>) {
+    stopped_since(Instant::now(), what, call);
+}
+
+/// The same for a statement whose time began at `started`, before this
+/// function was called: that of a transaction counts from the moment the
+/// transaction was handed out.
+fn stopped_since<T>(started: Instant, what: &str, call: impl FnOnce() -> Result<T, Error>) {
+    let said = call().map(|_| ()).unwrap_err();
+    let took = started.elapsed();
+    assert!(is_interrupt(&said), "{what}: {said}");
+    assert!(took >= BUDGET, "{what}: stopped after {took:?}, before its budget of {BUDGET:?}");
+    assert!(took < BUDGET + SLACK, "{what}: stopped after {took:?}");
+}
+
+#[test]
+fn a_statement_that_never_ends_stops_within_its_budget() {
+    for policy in [Policy::Trusted, Policy::ReadOnly, Policy::DmlDdl] {
+        let db = Db::new(Options { policy, deadline: Some(BUDGET), ..Options::default() }).unwrap();
+        let fork = db.fork().unwrap();
+        fork.conn().execute_batch(FIXTURE).unwrap();
+        let base = fork.into_snapshot().unwrap();
+        let writes = allows(policy, Least::Dml);
+        let endless = if writes { ENDLESS_WRITE } else { ENDLESS };
+
+        stopped("read", || base.read(|conn| conn.execute_batch(ENDLESS)));
+        stopped("apply", || base.apply(|tx| tx.execute_batch(endless)));
+        // A call that goes on after it was stopped is stopped again, and
+        // what it wrote before is not kept.
+        stopped("apply, twice", || {
+            base.apply(|tx| {
+                if writes {
+                    tx.execute("DELETE FROM t", [])?;
+                }
+                assert!(tx.execute_batch(endless).is_err());
+                tx.execute_batch(ENDLESS)
+            })
+        });
+        // A transaction that was handed out has the same time, counted
+        // from the moment it was handed out, and commits what it wrote
+        // before the time was up: the commit is the library's.
+        let handed_out = Instant::now();
+        let mut open = base.begin().unwrap();
+        if writes {
+            open.conn().unwrap().execute("DELETE FROM t WHERE id = 1", []).unwrap();
+        }
+        stopped_since(handed_out, "begin", || {
+            open.conn().unwrap().execute_batch(ENDLESS).map_err(Error::Sqlite)
+        });
+        let kept = open.commit().unwrap();
+        assert_eq!(kept.read(count).unwrap(), if writes { 1 } else { 2 }, "{policy:?}");
+        let handed_out = Instant::now();
+        let open = base.begin().unwrap();
+        stopped_since(handed_out, "begin, abandoned", || {
+            open.conn().unwrap().execute_batch(endless).map_err(Error::Sqlite)
+        });
+        drop(open);
+
+        // Each call has its own time: the calls that follow run, also
+        // after a wait longer than the budget, on the connection that
+        // served the ones that were stopped.
+        std::thread::sleep(BUDGET * 2);
+        assert_eq!(base.read(count).unwrap(), 2, "{policy:?}");
+        let ((), same) = base.apply(|tx| count(tx).map(|rows| assert_eq!(rows, 2))).unwrap();
+        assert_eq!(same.read(count).unwrap(), 2, "{policy:?}");
+        let stats = db.stats();
+        assert_eq!((stats.pool_opened, stats.pool_discarded), (1, 0), "{policy:?}");
+    }
+}
+
+/// SQLite counts the instructions of a prepared statement across its runs
+/// and asks the progress handler at every thousandth. The library keeps one
+/// statement prepared on each pooled connection, the look at
+/// `sqlite_temp_schema` before the connection goes back to the pool, so
+/// after enough calls that statement is the one asked about. With a budget
+/// of nothing the clock is always up: if the library's own statements were
+/// held to it, that look would be stopped and the connection closed.
+#[test]
+fn the_statements_of_the_library_are_not_held_to_the_deadline() {
+    let db = Db::new(Options { deadline: Some(Duration::ZERO), ..Options::default() }).unwrap();
+    let fork = db.fork().unwrap();
+    fork.conn().execute_batch(FIXTURE).unwrap();
+    let mut head = fork.into_snapshot().unwrap();
+    for round in 0..2_000 {
+        assert_eq!(head.read(count).unwrap(), 2 + round);
+        let (_, next) = head.apply(|tx| tx.execute("INSERT INTO t(v) VALUES ('d')", [])).unwrap();
+        let mut open = next.begin().unwrap();
+        open.conn().unwrap().execute("DELETE FROM t WHERE id = 1", []).unwrap();
+        open.rollback();
+        head = next;
+    }
+    // A statement of the call that runs long enough to be asked about is
+    // stopped at once.
+    assert!(head.read(|conn| conn.execute_batch(ENDLESS)).is_err_and(|why| is_interrupt(&why)));
+    let stats = db.stats();
+    assert_eq!((stats.pool_opened, stats.pool_discarded), (1, 0));
+}
+
+#[test]
+fn without_a_deadline_a_long_statement_runs_to_its_end() {
+    let base = fixture(Options::default());
+    let long = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 2000000) \
+                SELECT count(*) FROM c";
+    let rows: i64 = base.read(|conn| conn.query_row(long, [], |row| row.get(0))).unwrap();
+    assert_eq!(rows, 2_000_000);
+    // And with one that is long enough, the same statement.
+    let roomy =
+        fixture(Options { deadline: Some(Duration::from_secs(3600)), ..Options::default() });
+    let rows: i64 = roomy.read(|conn| conn.query_row(long, [], |row| row.get(0))).unwrap();
+    assert_eq!(rows, 2_000_000);
 }
 
 // ---------------------------------------------------------------------

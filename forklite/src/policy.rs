@@ -173,7 +173,8 @@ impl Own {
         f()
     }
 
-    fn is_speaking(&self) -> bool {
+    /// Whether the SQL that is running now is the library's own.
+    pub(crate) fn is_speaking(&self) -> bool {
         self.0.load(Ordering::Relaxed)
     }
 }
