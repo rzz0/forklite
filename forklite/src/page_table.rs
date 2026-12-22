@@ -1061,7 +1061,9 @@ mod tests {
         table.truncate(2 * 1024 * 1024 + 1).unwrap();
         let bytes = read_all(&table);
         assert_eq!(bytes.len(), 2 * 1024 * 1024 + 1);
-        assert!(bytes.iter().all(|&b| b == 0));
+        // Compared whole, not byte by byte: Miri takes minutes to walk two
+        // megabytes and no time to compare them.
+        assert!(bytes == vec![0u8; bytes.len()]);
         assert_eq!(table.stats().unique_pages, 0);
     }
 
