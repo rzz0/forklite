@@ -38,6 +38,7 @@ usage: cargo xtask <command>
   asan            the tests under AddressSanitizer (Linux x86-64 only)
   tsan            the threaded tests under ThreadSanitizer (Linux x86-64 only)
   deny            the dependencies against deny.toml (needs the network)
+  mutants         every mutant of the page table against its tests; minutes
   guard-bash      the hook that reads a shell command before an agent runs it
   stop-hook       the hook that verifies a changed tree when an agent ends its turn
   guard-pr        the protected paths a branch touches, and whose its commits are
@@ -63,6 +64,7 @@ fn parse(args: &[&str]) -> Option<(Mode, bool)> {
         ["asan"] => Some((Mode::Asan, false)),
         ["tsan"] => Some((Mode::Tsan, false)),
         ["deny"] => Some((Mode::Deny, false)),
+        ["mutants"] => Some((Mode::Mutants, false)),
         _ => None,
     }
 }
@@ -415,7 +417,7 @@ mod tests {
 
     #[test]
     fn every_mode_has_a_command_and_nothing_else_parses() {
-        let commands: [&[&str]; 8] = [
+        let commands: [&[&str]; 9] = [
             &["verify"],
             &["verify", "--full"],
             &["evidence"],
@@ -424,6 +426,7 @@ mod tests {
             &["asan"],
             &["tsan"],
             &["deny"],
+            &["mutants"],
         ];
         let reached: Vec<Mode> = commands.iter().map(|args| parse(args).unwrap().0).collect();
         for mode in Mode::ALL {

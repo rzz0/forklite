@@ -43,6 +43,12 @@ tsan:
 deny:
     cargo xtask deny
 
+# Every change cargo-mutants can make to the page table, each against the
+# tests of the page table. A mutant no test notices fails the run. Minutes;
+# the first run compiles cargo-mutants. Weekly in CI, not in verify.
+mutants:
+    cargo xtask mutants
+
 # The checks, checked: one fault per rule is committed in a copy of the tree,
 # and the check of that rule has to fail and name it. Minutes the first time,
 # when the copy is built. `cargo xtask selftest <words>` runs the cases with

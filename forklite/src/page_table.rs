@@ -345,6 +345,18 @@ impl Root {
         true
     }
 
+    /// Adds levels until the tree holds `pages` granules. Returns false when
+    /// no height does, which ends the loop whatever the caller checked
+    /// before: the limit of a file is far below the tallest tree.
+    fn cover(&mut self, pages: u64) -> bool {
+        while pages > self.capacity() {
+            if !self.grow() {
+                return false;
+            }
+        }
+        true
+    }
+
     /// The granule at `at`, which must be below [`Root::capacity`].
     fn get(&self, at: Granule) -> Option<&Page> {
         on_root!(self, n => n.get(at.0))
@@ -463,11 +475,8 @@ impl PageTable {
         // An end that no u64 holds is past any file this table can be.
         let end = ByteOffset(offset).checked_add(data.len()).ok_or(TableFull)?;
         let pages_needed = end.granules();
-        if pages_needed > MAX_PAGES {
+        if pages_needed > MAX_PAGES || !self.root.cover(pages_needed) {
             return Err(TableFull);
-        }
-        while pages_needed > self.root.capacity() {
-            self.root.grow();
         }
         let mut rest = data;
         let mut at = ByteOffset(offset);
@@ -500,12 +509,9 @@ impl PageTable {
     pub fn truncate(&mut self, new_size: u64) -> Result<(), TableFull> {
         let end = ByteOffset(new_size);
         let pages_needed = end.granules();
-        if pages_needed > MAX_PAGES {
-            return Err(TableFull);
-        }
         // Keep the invariant that the tree covers every index below `size`.
-        while pages_needed > self.root.capacity() {
-            self.root.grow();
+        if pages_needed > MAX_PAGES || !self.root.cover(pages_needed) {
+            return Err(TableFull);
         }
         if new_size < self.size {
             if pages_needed < self.root.capacity() {
@@ -727,6 +733,39 @@ mod tests {
         let levels = (1..).find(|h| 1u64 << (h * FANOUT_BITS) >= 1000).unwrap();
         assert_eq!(stats.unique_nodes, levels as usize);
         assert_eq!(stats.total_pages, 1000);
+    }
+
+    #[test]
+    fn a_file_that_fills_a_tree_exactly_adds_no_level() {
+        // Found by cargo-mutants: a tree one level taller than the file
+        // needs reads the same and holds one node more.
+        let full = FANOUT as u64 * P;
+        let mut written = PageTable::new();
+        written.write_at(full - 1, &[1]).unwrap();
+        assert_eq!(written.stats().unique_nodes, 1, "one leaf holds {FANOUT} pages");
+        written.write_at(full, &[1]).unwrap();
+        assert_eq!(written.stats().unique_nodes, 3, "a root over two leaves");
+
+        let mut grown = PageTable::new();
+        grown.truncate(full).unwrap();
+        assert_eq!(grown.stats().unique_nodes, 1, "one leaf covers {FANOUT} pages");
+        grown.truncate(full + 1).unwrap();
+        assert_eq!(grown.stats().unique_nodes, 2, "a root over the leaf, and a hole");
+    }
+
+    #[test]
+    fn a_truncate_to_the_size_a_file_has_copies_nothing() {
+        // Found by cargo-mutants: zeroing the tail of the last page again
+        // changes no byte, and copies the page when another table holds it.
+        let mut a = PageTable::new();
+        a.write_at(0, &vec![5u8; PAGE_SIZE + 10]).unwrap();
+        let mut b = a.clone();
+        b.truncate(P + 10).unwrap();
+        let stats = b.stats();
+        assert_eq!((stats.unique_pages, stats.unique_nodes), (0, 0));
+        assert!(b.ptr_eq(&a));
+        drop(a);
+        assert_eq!(read_all(&b), vec![5u8; PAGE_SIZE + 10]);
     }
 
     #[derive(Debug, Clone)]
