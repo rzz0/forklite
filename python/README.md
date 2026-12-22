@@ -126,8 +126,13 @@ Any other two are read in full, on a connection opened for the call, so the
 cost follows the size of the tables and not what changed in them, and the
 whole answer is held in memory. A table whose columns took all three names
 of its rowid (`rowid`, `_rowid_`, `oid`) and two snapshots that store text
-in two encodings are not compared: the call raises `SqliteError`. The Rust
-crate does not count `diff` as part of its stable API yet.
+in two encodings are not compared: the call raises `SqliteError`. So does
+any diff whose second snapshot has a table whose key and columns are more
+than 2000 together, changed or not, because SQLite gives a row 2000 values
+at most (`too many columns in result set`). Text that is not valid UTF-8, in
+a row or a key the answer has to hold, raises a `forklite.Error` and no part
+of the answer is given; `CAST(v AS BLOB)` in a query reads such bytes. The
+Rust crate does not count `diff` as part of its stable API yet.
 
 ## Three things to know
 

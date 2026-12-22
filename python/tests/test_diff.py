@@ -787,6 +787,31 @@ def test_text_that_is_not_utf8_is_an_error_and_not_a_guess():
         first.diff(second)
     # The key of a row that is gone is all the other way gives.
     assert only_table(second.diff(first)).deleted == ((2,),)
+    # A query that asks for the text as bytes is given them.
+    assert second.query("SELECT CAST(v AS BLOB) FROM t WHERE id = 2") == [(b"\xff",)]
+
+
+def test_a_table_with_more_values_to_a_row_than_sqlite_gives_is_an_error():
+    # A row is given as its key and then its columns, and SQLite gives a row
+    # 2000 values at most: a rowid and 2000 columns are one too many.
+    columns = ", ".join(f"c{i}" for i in range(2000))
+    first, second = two(
+        f"CREATE TABLE w({columns}); CREATE TABLE o(x);",
+        "INSERT INTO o VALUES (1);",
+    )
+    # The table did not change. Every table the second has is compared.
+    for a, b in ((first, second), (second, first)):
+        with pytest.raises(forklite.SqliteError, match="too many columns in result set"):
+            a.diff(b)
+    assert second.query("SELECT x FROM o") == [(1,)]
+    assert first.query("SELECT count(*) FROM w") == [(0,)]
+    # With one column fewer it is compared.
+    columns = ", ".join(f"c{i}" for i in range(1999))
+    first, second = two(
+        f"CREATE TABLE w({columns}); CREATE TABLE o(x);",
+        "INSERT INTO o VALUES (1);",
+    )
+    assert only_table(first.diff(second)).name == "o"
 
 
 def test_a_snapshot_does_not_differ_from_itself_and_a_diff_changes_nothing():

@@ -18,13 +18,20 @@
 //! which must then hold what a stock database that ran those of the second
 //! holds.
 //!
-//! The narrow tables at the end are for what a wide one does not show: a
-//! row for each column, which differs from another in that column alone, so
-//! that no part of a condition can be wrong and go unseen.
+//! The narrow tables are for what a wide one does not show: a row for each
+//! column, which differs from another in that column alone, so that no part
+//! of a condition can be wrong and go unseen.
+//!
+//! Two things a diff does not answer are held to how they fail: with an
+//! error, and with nothing left broken. A row is given as its key and then
+//! its columns, and SQLite gives a row 2000 values at most, so a table with
+//! more than that to a row fails every diff that compares it. And a text
+//! that is not UTF-8 fails a diff that has to give it, in a row or in a
+//! key, because the values of the answer hold text as a `String`.
 
 use forklite::rusqlite::types::Value;
 use forklite::rusqlite::{self, Connection, params_from_iter};
-use forklite::{Db, Diff, DiffRow, Options, Snapshot, TableDiff};
+use forklite::{Db, Diff, DiffRow, Error, Options, Snapshot, TableDiff};
 
 /// What tells the rows of the wide table apart.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -422,5 +429,178 @@ fn two_keys_that_differ_in_one_column_are_two_rows_whichever_column_it_is() {
         assert_eq!(table.deleted, gone, "{n} columns");
         assert_eq!(pairs(&table.inserted), [(vec![int(0); n], vec![int(0); n])], "{n} columns");
         assert!(table.updated.is_empty(), "{n} columns: {:?}", table.updated);
+    }
+}
+
+/// What SQLite or `rusqlite` said of a diff that failed.
+fn refused(first: &Snapshot, second: &Snapshot, of: &str) -> rusqlite::Error {
+    match first.diff(second) {
+        Err(Error::Sqlite(why)) => why,
+        Err(other) => panic!("{of}: failed with {other}"),
+        Ok(diff) => panic!(
+            "{of}: answered, with {:?}",
+            diff.tables.iter().map(|table| &table.name).collect::<Vec<_>>()
+        ),
+    }
+}
+
+/// The first and the last column of each row of the wide table, which a
+/// query can ask of a table of any width, and the rows of the narrow one.
+fn ends(conn: &Connection, n: usize) -> rusqlite::Result<Vec<Vec<Value>>> {
+    let last = n - 1;
+    let mut rows = query(conn, &format!("SELECT c0, c{last} FROM w ORDER BY c0, c{last}"))?;
+    rows.extend(query(conn, "SELECT rowid, x FROM o ORDER BY rowid")?);
+    Ok(rows)
+}
+
+#[test]
+fn a_table_with_more_values_to_a_row_than_sqlite_gives_is_refused() {
+    // A row is given as its key and then its columns: 2001 values for a
+    // rowid and 2000 columns, 2002 for 1001 columns that are all in the
+    // key. SQLite answers no query with more than 2000.
+    for (kind, n) in [(Kind::Rowid, 2000), (Kind::AllKey, 1001)] {
+        let of = format!("{kind:?} of {n}");
+        let db = Db::new(Options::default()).unwrap();
+        let (_, empty) = db.head().apply(|tx| tx.execute_batch("CREATE TABLE z(x)")).unwrap();
+        let (_, narrow) = empty.apply(|tx| tx.execute_batch("INSERT INTO z VALUES (1)")).unwrap();
+        let (_, first) = narrow.apply(|tx| setup(tx, kind, n)).unwrap();
+        let (_, other) = first.apply(|tx| tx.execute_batch("INSERT INTO o VALUES (2)")).unwrap();
+        let (_, second) = first.apply(|tx| change(tx, kind, n)).unwrap();
+
+        // Refused when the table changed, when another did, and when the
+        // table is new, with what SQLite says of the query. And again: the
+        // first failure left nothing that makes the second another one.
+        for _ in 0..2 {
+            for (what, a, b) in [
+                ("the wide table changed", &first, &second),
+                ("another table changed", &first, &other),
+                ("the wide table is new", &narrow, &first),
+            ] {
+                let why = refused(a, b, &format!("{of}, {what}")).to_string();
+                assert!(why.contains("too many columns in result set"), "{of}, {what}: {why}");
+            }
+        }
+
+        // The snapshots read as before: they hold what stock SQLite holds
+        // after the same statements.
+        let (before, after) = (twin(kind, n, false), twin(kind, n, true));
+        assert!(
+            first.read(|c| ends(c, n)).unwrap() == ends(&before, n).unwrap(),
+            "{of}: the first"
+        );
+        assert!(
+            second.read(|c| ends(c, n)).unwrap() == ends(&after, n).unwrap(),
+            "{of}: the second"
+        );
+        let sound: String =
+            second.read(|c| c.query_row("PRAGMA integrity_check", [], |row| row.get(0))).unwrap();
+        assert_eq!(sound, "ok", "{of}");
+        // And are written to as before.
+        let (_, third) = second.apply(|tx| tx.execute_batch("INSERT INTO o VALUES (3)")).unwrap();
+        let rows: i64 =
+            third.read(|c| c.query_row("SELECT count(*) FROM o", [], |row| row.get(0))).unwrap();
+        assert_eq!(rows, 2, "{of}");
+
+        // A diff that compares no such table answers: of two snapshots made
+        // before the table was, and of two of which the second has not got
+        // it, where the table is a row of the schema that is gone.
+        let diff = empty.diff(&narrow).unwrap();
+        let table = only_table(&diff, &of);
+        assert_eq!(table.name, "z", "{of}");
+        assert_eq!(pairs(&table.inserted), [(vec![int(1)], vec![int(1)])], "{of}");
+        let gone = second.diff(&narrow).unwrap();
+        let removed: Vec<&str> = gone.schema_removed.iter().map(|row| row.name.as_str()).collect();
+        assert_eq!(removed, ["o", "w"], "{of}");
+        assert!(gone.schema_added.is_empty() && gone.tables.is_empty(), "{of}");
+    }
+}
+
+/// A table with a rowid and one without, each with a text of one byte that
+/// is not UTF-8 in one row and a text that is in another. In the second
+/// table the text is the key.
+const NOT_UTF8: &str = "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT, n INTEGER);
+     INSERT INTO t VALUES (1, CAST(x'80' AS TEXT), 0), (2, 'fine', 0);
+     CREATE TABLE k(v TEXT PRIMARY KEY, n INTEGER) WITHOUT ROWID;
+     INSERT INTO k VALUES (CAST(x'80' AS TEXT), 0), ('fine', 0);";
+
+#[test]
+fn text_that_is_not_utf8_is_refused_where_the_diff_has_to_give_it() {
+    for (what, change) in [
+        ("a row with such a text changed in another column", "UPDATE t SET n = 1 WHERE id = 1"),
+        ("a row with such a text is inserted", "INSERT INTO t VALUES (3, CAST(x'ff' AS TEXT), 0)"),
+        ("a text is changed to such a one", "UPDATE t SET v = CAST(x'c3' AS TEXT) WHERE id = 2"),
+        ("the key of a row that is gone", "DELETE FROM k WHERE v <> 'fine'"),
+        ("the key of a row that changed", "UPDATE k SET n = 1 WHERE v <> 'fine'"),
+    ] {
+        let (first, second) = two(NOT_UTF8, change);
+        let why = refused(&first, &second, what);
+        assert!(matches!(why, rusqlite::Error::Utf8Error(..)), "{what}: {why:?}");
+
+        // Both snapshots read as before, and a query that asks for the
+        // text as bytes is given them.
+        for snapshot in [&first, &second] {
+            let bytes: Vec<u8> = snapshot
+                .read(|c| {
+                    c.query_row("SELECT CAST(v AS BLOB) FROM t WHERE id = 1", [], |row| row.get(0))
+                })
+                .unwrap();
+            assert_eq!(bytes, [0x80], "{what}");
+            let sound: String = snapshot
+                .read(|c| c.query_row("PRAGMA integrity_check", [], |row| row.get(0)))
+                .unwrap();
+            assert_eq!(sound, "ok", "{what}");
+        }
+    }
+    // A table that is new is given whole, that text with it.
+    let (first, second) = two("CREATE TABLE z(x)", NOT_UTF8);
+    let why = refused(&first, &second, "a new table with such a text");
+    assert!(matches!(why, rusqlite::Error::Utf8Error(..)), "{why:?}");
+}
+
+#[test]
+fn text_that_is_not_utf8_is_no_obstacle_where_the_diff_does_not_give_it() {
+    let text = |s: &str| Value::Text(s.to_owned());
+    type Rows = Vec<(Vec<Value>, Vec<Value>)>;
+    let none = || (Vec::<Vec<Value>>::new(), Rows::new(), Rows::new());
+    for (what, change, table, (deleted, inserted, updated)) in [
+        (
+            "another row is inserted",
+            "INSERT INTO t VALUES (3, 'new', 0)",
+            "t",
+            (none().0, vec![(vec![int(3)], vec![int(3), text("new"), int(0)])], none().2),
+        ),
+        (
+            "another row changes",
+            "UPDATE t SET n = 1 WHERE id = 2",
+            "t",
+            (none().0, none().1, vec![(vec![int(2)], vec![int(2), text("fine"), int(1)])]),
+        ),
+        // Of a row that is gone only the key is given, here a rowid.
+        (
+            "the row with the text is gone",
+            "DELETE FROM t WHERE id = 1",
+            "t",
+            (vec![vec![int(1)]], none().1, none().2),
+        ),
+        (
+            "the text is changed to one that is UTF-8",
+            "UPDATE t SET v = 'mended' WHERE id = 1",
+            "t",
+            (none().0, none().1, vec![(vec![int(1)], vec![int(1), text("mended"), int(0)])]),
+        ),
+        (
+            "another row changes in a table whose key has such a text",
+            "UPDATE k SET n = 1 WHERE v = 'fine'",
+            "k",
+            (none().0, none().1, vec![(vec![text("fine")], vec![text("fine"), int(1)])]),
+        ),
+    ] {
+        let (first, second) = two(NOT_UTF8, change);
+        let diff = first.diff(&second).unwrap_or_else(|e| panic!("{what}: {e}"));
+        let found = only_table(&diff, what);
+        assert_eq!(found.name, table, "{what}");
+        assert_eq!(found.deleted, deleted, "{what}");
+        assert_eq!(pairs(&found.inserted), inserted, "{what}");
+        assert_eq!(pairs(&found.updated), updated, "{what}");
     }
 }
