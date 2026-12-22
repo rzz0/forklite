@@ -160,6 +160,8 @@ class Harness:
         check = snapshot.query("PRAGMA integrity_check")
         if check != [("ok",)]:
             self.fail(f"node {at}: integrity_check says {check}")
+        with snapshot.fork() as fork:
+            self.compare(f"node {at}, new connection", dump(fork.query), expected)
         # The image, read by a SQLite that is not this package's.
         stock = sqlite3.connect(":memory:")
         stock.deserialize(snapshot.to_bytes())
@@ -287,6 +289,44 @@ class Harness:
                 ran(snapshot.query, sql, forklite.SqliteError)  # a read discards what it writes
         self.verify(parent)
 
+    def fork(self, parent, rng):
+        """A connection of its own, with the transactions of the SQL and a
+        snapshot after each script."""
+        snapshot, parent_twin = self.nodes[parent]
+        fork = snapshot.fork()
+        twin = deep_copy(parent_twin)
+        taken = []
+        for _ in range(1 + rng.randrange(3)):
+            work = script(rng)
+            wrap = (None, "COMMIT", "ROLLBACK")[rng.randrange(3)]
+            if wrap:
+                fork.execute("BEGIN")
+                twin.execute("BEGIN")
+            for sql in work:
+                ours = ran(fork.execute, sql, forklite.SqliteError)
+                theirs = ran(twin.execute, sql, sqlite3.Error)
+                if ours != theirs:
+                    said = "succeeded" if ours else "failed"
+                    self.fail(f"fork: `{sql}` {said} here but not on the twin")
+            if wrap:
+                fork.execute(wrap)
+                twin.execute(wrap)
+            if rng.randrange(100) < 10:
+                fork.execute("VACUUM")
+                twin.execute("VACUUM")
+            # Freeze here and keep writing: the snapshot must not move.
+            self.nodes.append((fork.snapshot(), deep_copy(twin)))
+            taken.append(len(self.nodes) - 1)
+        if rng.randrange(100) < 40:
+            # Left open: closing the fork has to discard it.
+            fork.execute("BEGIN")
+            for sql in script(rng):
+                ran(fork.execute, sql, forklite.SqliteError)
+        fork.close()
+        for at in taken:
+            self.verify(at)
+        self.verify(parent)
+
     def reload(self, parent):
         """The image of a snapshot is a database of its own."""
         snapshot, twin = self.nodes[parent]
@@ -327,14 +367,16 @@ def explore(seed, rows, steps, max_nodes, **options):
         h.step = step
         parent = rng.randrange(len(h.nodes))
         pick = rng.randrange(100)
-        if pick < 30:
+        if pick < 28:
             h.one_transaction(parent, rng)
-        elif pick < 55:
+        elif pick < 42:
             h.one_by_one(parent, rng)
-        elif pick < 65:
+        elif pick < 50:
             h.many_rows(parent, rng)
-        elif pick < 77:
+        elif pick < 60:
             h.discarded_work(parent, rng)
+        elif pick < 80:
+            h.fork(parent, rng)
         elif pick < 85:
             h.reload(parent)
         else:
@@ -402,6 +444,10 @@ def test_a_cached_statement_sees_columns_added_since_it_was_compiled():
         assert tx.query(read) == [(1, 2, "x")]
         assert tx.query_dicts(read) == [{"id": 1, "v": 2, "other": "x"}]
     assert tx.snapshot.query(read) == [(1, 2, "x")]
+    with base.fork() as fork:
+        assert fork.query(read) == [(1, 2)]
+        fork.execute("ALTER TABLE t ADD COLUMN third TEXT DEFAULT 'y'")
+        assert fork.query_dicts(read) == [{"id": 1, "v": 2, "third": "y"}]
     # And back, on the same connection.
     assert base.query(read) == [(1, 2)]
     assert base.query_dicts(read) == [{"id": 1, "v": 2}]
