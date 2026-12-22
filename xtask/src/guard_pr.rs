@@ -267,6 +267,7 @@ mod tests {
             "forklite/tests/faults.rs",
             "forklite/tests/cost.rs",
             "forklite/tests/diff.rs",
+            "forklite/tests/diff_wide.rs",
             "forklite/tests/sandbox.rs",
             "forklite/tests/escape.rs",
             "forklite/tests/quota.rs",
