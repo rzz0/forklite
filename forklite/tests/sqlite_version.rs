@@ -84,12 +84,17 @@ fn the_error_names_both_versions() {
 /// versions, and it is the one whose header the bindings were made from: a
 /// library and a header of different versions would make the number checked
 /// say little about the code that runs.
+///
+/// The version found is printed first, for the runs on another SQLite
+/// (`cargo xtask sqlite-newest`, `sqlite-trunk`), whose logs have to say
+/// which one that was.
 #[test]
 fn the_bundled_sqlite_is_accepted() {
+    let linked = rusqlite::version_number();
+    println!("linked SQLite: {} ({linked})", rusqlite::version());
     if any_sqlite_is_taken() {
         return;
     }
-    let linked = rusqlite::version_number();
     assert_eq!(linked, ffi::SQLITE_VERSION_NUMBER, "the library is not the header's version");
     assert!((3_055_000..=3_055_999).contains(&linked), "the linked SQLite is {linked}");
     if let Err(why) = Db::new(Options::default()) {

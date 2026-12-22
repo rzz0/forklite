@@ -37,8 +37,8 @@ list, crates.io as the only source, one version of each crate. It needs the
 network, and its first run compiles cargo-deny. A job named `gate` succeeds
 only when every other job did.
 
-Two slower checks run every week and when their subject changes, and no
-merge waits for either (`.github/workflows/weekly.yml`).
+Five slower checks run every week and when their subject changes, and no
+merge waits for any of them (`.github/workflows/weekly.yml`).
 
 `just mutants` (`cargo xtask mutants`) asks more of the page table than of
 the rest: cargo-mutants makes every change it knows to
@@ -56,6 +56,21 @@ outside the workspace with a lock file of its own, which `just deny` does not
 read; `cargo test --manifest-path fuzz/Cargo.toml` runs the target on a few
 thousand inputs on any system. The two models have no fuzz target: their
 property tests draw new cases on every run of `just verify`.
+
+`just seeds` (`cargo xtask seeds`) is the long differential run of
+`just verify-full` on 64 seeds taken from the clock, an hour to a block, so
+that every week covers histories no run covered before. A failure names its
+seed.
+
+`just sqlite-newest` (`cargo xtask sqlite-newest`) runs the tests of the
+library on the newest `rusqlite` and `libsqlite3-sys` the manifest accepts,
+which is the SQLite a user gets from `cargo update`. The update is made in a
+copy of the tree under `target/sqlite-newest`; `Cargo.lock` stays as it is.
+Its last step fails when the library refuses that version. Needs the
+network. `just sqlite-trunk` (`cargo xtask sqlite-trunk`) clones SQLite's
+trunk from the project's mirror, builds it with the options of the bundled
+copy and links it in its place. Linux only, with a C compiler, make and
+pkg-config.
 
 Timings are not part of that. `just bench-gate` (`cargo xtask bench-gate`)
 runs the benchmarks of `bench/` in release mode and holds four ratios, each
@@ -201,6 +216,7 @@ other. To accept a new version:
 1. Run every suite above against it, the longer runs included. With the
    cargo feature `experimental`, which the tests turn on,
    `FORKLITE_ANY_SQLITE=1` takes the version check out of the way.
+   `just sqlite-newest` and `just sqlite-trunk` do this every week.
 2. If every cell of the matrix is as recorded, widen `TESTED_SQLITE` and say
    so in the changelog. If a cell moved, that is a finding: write it up in
    `docs/correctness.md` before deciding anything.

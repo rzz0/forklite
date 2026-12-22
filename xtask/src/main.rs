@@ -17,6 +17,7 @@ mod run;
 #[cfg(test)]
 mod scratch;
 mod selftest;
+mod sqlite;
 mod steps;
 mod stop_hook;
 
@@ -40,6 +41,11 @@ usage: cargo xtask <command>
   deny            the dependencies against deny.toml (needs the network)
   mutants         every mutant of the page table against its tests; minutes
   fuzz            the fuzz target of fuzz/ for five minutes (Linux only)
+  sqlite-newest   the tests on the newest SQLite `cargo update` reaches, in a
+                  copy of the tree (needs the network)
+  sqlite-trunk    the tests on SQLite's trunk, cloned and built here (Linux
+                  only, needs the network)
+  seeds           the long differential run on seeds taken from the clock
   guard-bash      the hook that reads a shell command before an agent runs it
   stop-hook       the hook that verifies a changed tree when an agent ends its turn
   guard-pr        the protected paths a branch touches, and whose its commits are
@@ -67,6 +73,9 @@ fn parse(args: &[&str]) -> Option<(Mode, bool)> {
         ["deny"] => Some((Mode::Deny, false)),
         ["mutants"] => Some((Mode::Mutants, false)),
         ["fuzz"] => Some((Mode::Fuzz, false)),
+        ["sqlite-newest"] => Some((Mode::NewestSqlite, false)),
+        ["sqlite-trunk"] => Some((Mode::TrunkSqlite, false)),
+        ["seeds"] => Some((Mode::Seeds, false)),
         _ => None,
     }
 }
@@ -419,7 +428,7 @@ mod tests {
 
     #[test]
     fn every_mode_has_a_command_and_nothing_else_parses() {
-        let commands: [&[&str]; 10] = [
+        let commands: [&[&str]; 13] = [
             &["verify"],
             &["verify", "--full"],
             &["evidence"],
@@ -430,6 +439,9 @@ mod tests {
             &["deny"],
             &["mutants"],
             &["fuzz"],
+            &["sqlite-newest"],
+            &["sqlite-trunk"],
+            &["seeds"],
         ];
         let reached: Vec<Mode> = commands.iter().map(|args| parse(args).unwrap().0).collect();
         for mode in Mode::ALL {

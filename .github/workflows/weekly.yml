@@ -1,19 +1,31 @@
 name: weekly
 
-# The two checks that are too slow, or too much a matter of chance, for a
-# pull request to wait for:
+# The checks that are too slow, too much a matter of chance, or too much
+# about what happens outside the repository for a pull request to wait for:
 #
 # - `just mutants`: every change cargo-mutants can make to the page table,
 #   each against the unit tests of the page table and the model beside it. A
 #   mutant that no test notices fails the run.
 # - `just fuzz`: bytes from outside into `Db::import_bytes` for five minutes,
 #   with libFuzzer under AddressSanitizer.
+# - `just seeds`: the long differential run of the full verification, on 64
+#   seeds taken from the clock.
+# - `just sqlite-newest`: the tests on the newest SQLite a user gets from
+#   `cargo update`, and whether the library accepts that version.
+# - `just sqlite-trunk`: the tests on SQLite as it will be released next.
 #
-# Neither is one of the jobs the `gate` of ci.yml waits for. A fuzzer finds
-# what it finds when it finds it, and that must not stop a pull request that
-# changed something else. They run every week, on demand, and on a pull
-# request that changes what they look at, where a red run is read by a
-# person.
+# None is one of the jobs the `gate` of ci.yml waits for. A fuzzer finds
+# what it finds when it finds it, and a new SQLite is released when it is
+# released; neither must stop a pull request that changed something else.
+# They run every week, on demand, and on a pull request that changes what
+# they look at, where a red run is read by a person.
+#
+# The last two are where a new SQLite is tested first. Connection reuse
+# rests partly on how SQLite behaves and not on what it documents
+# (docs/correctness.md, assumptions A1 to A3), so the library refuses a
+# version it was not tested with. When they pass on a version outside the
+# range, a release widens `TESTED_SQLITE` in forklite/src/db.rs; when they
+# fail, the failure is the finding.
 on:
   schedule:
     # Mondays, 05:47 UTC.
@@ -27,7 +39,10 @@ on:
       - forklite/src/ffi/**
       - fuzz/**
       - .cargo/mutants.toml
+      - forklite/tests/differential.rs
+      - forklite/tests/schema_reuse.rs
       - xtask/src/steps.rs
+      - xtask/src/sqlite.rs
       - .github/workflows/weekly.yml
 
 # The jobs that check read the repository and nothing else. Only the job that
@@ -74,11 +89,65 @@ jobs:
             fi
           done
 
+  seeds:
+    # A failure prints "seed N step M", and `FORKLITE_FIRST_SEED=N` with the
+    # test of the step runs it again.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - run: rustup toolchain install
+      - run: cargo xtask seeds
+      - name: Show the seeds on the run's page
+        if: always()
+        shell: bash
+        run: |
+          for log in target/verify/seeds/logs/*.log; do
+            if [ -s "$log" ]; then
+              { echo "### seeds"; echo '```text'; grep -E "^(FORKLITE_FIRST_SEED|seeds |test result)|panicked|^seed " "$log" || true; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
+
+  sqlite-newest:
+    # The update is made in a copy of the tree, so the lock file that was
+    # checked out is not what this job tests, on purpose.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - run: rustup toolchain install
+      - run: cargo xtask sqlite-newest
+      - name: Show which SQLite ran on the run's page
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "### sqlite-newest"; echo '```text'
+            grep -h -E "^linked SQLite|^ +(Updating|Adding|Removing|Locking) |^test result" target/verify/sqlite-newest/logs/*.log || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  sqlite-trunk:
+    # Ubuntu's runner has the C compiler, make and pkg-config the build
+    # needs. The clone is of the SQLite project's own mirror.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - run: rustup toolchain install
+      - run: cargo xtask sqlite-trunk
+      - name: Show which SQLite ran on the run's page
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "### sqlite-trunk"; echo '```text'
+            grep -h -E "^SQLite trunk at|^linked SQLite|^test result" target/verify/sqlite-trunk/logs/*.log || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
   report:
     # A weekly run that failed opens an issue, unless one is already open.
     # Nobody is watching a scheduled run; a pull request and a run started by
     # hand have someone reading them.
-    needs: [mutants, fuzz]
+    needs: [mutants, fuzz, seeds, sqlite-newest, sqlite-trunk]
     if: failure() && github.event_name == 'schedule'
     runs-on: ubuntu-latest
     permissions:
@@ -87,7 +156,7 @@ jobs:
       - name: Open an issue
         env:
           GH_TOKEN: ${{ github.token }}
-          TITLE: "weekly: the mutation run or the fuzz run failed"
+          TITLE: "weekly: a check of the weekly run failed"
           RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           open=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open \
@@ -96,5 +165,5 @@ jobs:
             gh issue create --repo "$GITHUB_REPOSITORY" --title "$TITLE" \
               --body "The weekly run failed: $RUN
 
-          For \`mutants\`, the summary of the job lists each change to the page table that no test caught and each that ran past the time limit. A missed mutant is a test to write, or, when no test can tell the change apart, a line of \`.cargo/mutants.toml\` that says why. For \`fuzz\`, the log of the step prints the input that failed; it becomes a test of the library before the fix."
+          For \`mutants\`, the summary of the job lists each change to the page table that no test caught and each that ran past the time limit. A missed mutant is a test to write, or, when no test can tell the change apart, a line of \`.cargo/mutants.toml\` that says why. For \`fuzz\`, the log of the step prints the input that failed; it becomes a test of the library before the fix. For \`seeds\`, the summary names the seed; \`FORKLITE_FIRST_SEED\` set to it runs the same history again, and the fix is in the library, not in the test. For \`sqlite-newest\` and \`sqlite-trunk\`, the summary says which SQLite ran: a test that fails there is a finding about that version to write up in docs/correctness.md, and a run in which only the step \`newest-sqlite-accepted\` fails means the suites pass on a version the library still refuses, which a release fixes by widening \`TESTED_SQLITE\`."
           fi
