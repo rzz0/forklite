@@ -19,10 +19,16 @@ name: wheels
 #
 # It is not one of the jobs the `gate` of ci.yml waits for. Linux x86-64 and
 # Windows are in the gate already, as its `python` job. Linux arm64 and macOS
-# run only here, and a hosted macOS runner is not always assigned: a job that
-# waits for one fails without having run. It runs every week, on demand, and
-# on a pull request that changes what a wheel is built from, where a red run
-# is read by a person and blocks nothing.
+# run only here. It runs every week, on demand, and on a pull request that
+# changes what a wheel is built from, where a red run is read by a person and
+# blocks nothing.
+#
+# A pull request builds three of the four: it leaves macOS out. A hosted
+# macOS runner is not always assigned, and a job that waits for one is
+# cancelled without having run, which on a pull request is a red mark that
+# says nothing about the change. The macOS wheel is built and tested every
+# week and in a run started by hand, so a change that breaks it only there is
+# found by the next of those runs and not before the merge.
 on:
   schedule:
     # Mondays, 06:17 UTC.
@@ -52,16 +58,18 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - platform: linux-x86_64
-            os: ubuntu-latest
-          - platform: linux-aarch64
-            os: ubuntu-24.04-arm
-          - platform: windows-x86_64
-            os: windows-latest
-          - platform: macos-arm64
-            os: macos-latest
-    runs-on: ${{ matrix.os }}
+        platform: [linux-x86_64, linux-aarch64, windows-x86_64, macos-arm64]
+        # On a pull request the matrix has no macOS entry, so no job is made
+        # for it and no check of that name is on the pull request. An `if:`
+        # on the job cannot do this: it does not read `matrix`, and a job it
+        # skips is still listed. On any other event this names no platform
+        # and takes nothing out.
+        exclude:
+          - platform: ${{ github.event_name == 'pull_request' && 'macos-arm64' || 'none' }}
+    # The runner of each platform is looked up here and not given by an
+    # `include` of the matrix: `include` is applied after `exclude` and would
+    # put the macOS entry back.
+    runs-on: ${{ fromJSON('{"linux-x86_64":"ubuntu-latest","linux-aarch64":"ubuntu-24.04-arm","windows-x86_64":"windows-latest","macos-arm64":"macos-latest"}')[matrix.platform] }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - run: rustup toolchain install
