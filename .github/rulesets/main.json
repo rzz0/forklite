@@ -44,6 +44,10 @@
           {
             "context": "gate",
             "integration_id": 15368
+          },
+          {
+            "context": "guard",
+            "integration_id": 15368
           }
         ]
       }

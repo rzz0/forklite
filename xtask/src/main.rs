@@ -515,20 +515,40 @@ mod tests {
         assert!(recipes >= 6, "found only {recipes} recipe lines in {path}");
     }
 
-    /// A job that the gate does not wait for could fail without failing the
-    /// one check that branch protection requires.
-    #[test]
-    fn the_gate_needs_every_other_job() {
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../.github/workflows/ci.yml");
-        // A Windows checkout may have CRLF line ends.
-        let text = fs::read_to_string(path).unwrap().replace("\r\n", "\n");
-        let after_jobs = text.split_once("\njobs:\n").expect("a `jobs:` key").1;
-        // Job names are the keys indented by exactly two spaces.
-        let jobs: Vec<&str> = after_jobs
+    /// A file of `.github/`, with the line ends of a Windows checkout taken
+    /// for what they are.
+    fn github_file(name: &str) -> String {
+        let path = format!("{}/../.github/{name}", env!("CARGO_MANIFEST_DIR"));
+        fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}")).replace("\r\n", "\n")
+    }
+
+    /// What follows `jobs:` in a workflow, and the names of its jobs: the
+    /// keys indented by exactly two spaces.
+    fn jobs_of(workflow: &str) -> (&str, Vec<&str>) {
+        let after_jobs = workflow.split_once("\njobs:\n").expect("a `jobs:` key").1;
+        let jobs = after_jobs
             .lines()
             .filter(|line| line.starts_with("  ") && !line.starts_with("   "))
             .filter_map(|line| line.trim().strip_suffix(':'))
             .collect();
+        (after_jobs, jobs)
+    }
+
+    /// The events of pull requests a workflow starts on, as its one line
+    /// `types: [..]` lists them.
+    fn pull_request_types(workflow: &str) -> Vec<&str> {
+        let mut lists = workflow.lines().filter_map(|line| line.trim().strip_prefix("types: ["));
+        let list = lists.next().and_then(|rest| rest.strip_suffix(']')).expect("`types: [..]`");
+        assert!(lists.next().is_none(), "more than one `types: [..]` line");
+        list.split(',').map(str::trim).collect()
+    }
+
+    /// A job that the gate does not wait for could fail without failing the
+    /// check that branch protection requires of ci.yml.
+    #[test]
+    fn the_gate_needs_every_other_job() {
+        let text = github_file("workflows/ci.yml");
+        let (after_jobs, jobs) = jobs_of(&text);
         assert!(jobs.contains(&"gate") && jobs.len() > 1, "jobs found: {jobs:?}");
         let gate = after_jobs.split_once("\n  gate:\n").expect("a `gate` job").1;
         let needs = gate
@@ -548,5 +568,61 @@ mod tests {
             "the gate must hand every result to `cargo xtask gate`"
         );
         assert!(!gate.contains("contains(needs"), "the gate decides in xtask, not in the workflow");
+    }
+
+    /// The owner's label on a pull request is read by one job, `guard`. While
+    /// ci.yml started on a label for that job's sake, the label ran every
+    /// other job again on commits that had not changed. And a guard that
+    /// started on a label alone would leave a commit pushed after the label
+    /// without the check the ruleset requires.
+    #[test]
+    fn a_label_starts_the_guard_and_nothing_else() {
+        let ci = github_file("workflows/ci.yml");
+        assert_eq!(
+            pull_request_types(&ci),
+            ["opened", "synchronize", "reopened"],
+            "ci.yml must start when the commits of a pull request change, and on no label"
+        );
+        let (_, ci_jobs) = jobs_of(&ci);
+        assert!(!ci_jobs.contains(&"guard"), "`guard` is a workflow of its own: {ci_jobs:?}");
+
+        let guard = github_file("workflows/guard.yml");
+        assert_eq!(
+            pull_request_types(&guard),
+            ["opened", "synchronize", "reopened", "labeled", "unlabeled"],
+            "guard.yml must start when the commits or the labels of a pull request change"
+        );
+        let (job, guard_jobs) = jobs_of(&guard);
+        // The name of the job is the name of the check the ruleset requires.
+        assert_eq!(guard_jobs, ["guard"], "guard.yml is one job, named as the required check");
+        assert!(job.contains("run: cargo xtask guard-pr"), "the guard decides in xtask");
+        assert!(
+            job.contains("contains(github.event.pull_request.labels.*.name, 'owner-approved')"),
+            "the guard must be told whether the owner's label is on the pull request"
+        );
+    }
+
+    /// The gate does not wait for `guard`, so only the ruleset makes a merge
+    /// wait for it. What this holds is the record in the repository; that the
+    /// ruleset on GitHub equals its record is the owner's to keep.
+    #[test]
+    fn the_ruleset_on_record_requires_the_gate_and_the_guard() {
+        let ruleset = json::Json::parse(&github_file("rulesets/main.json")).unwrap();
+        let Some(json::Json::Array(rules)) = ruleset.get("rules") else {
+            panic!("no `rules` array in the ruleset");
+        };
+        let checks = rules
+            .iter()
+            .find(|rule| {
+                rule.get("type").and_then(json::Json::as_str) == Some("required_status_checks")
+            })
+            .and_then(|rule| rule.get("parameters"))
+            .and_then(|parameters| parameters.get("required_status_checks"));
+        let Some(json::Json::Array(checks)) = checks else {
+            panic!("no list of required checks in the ruleset");
+        };
+        let contexts: Vec<Option<&str>> =
+            checks.iter().map(|check| check.get("context").and_then(json::Json::as_str)).collect();
+        assert_eq!(contexts, [Some("gate"), Some("guard")]);
     }
 }

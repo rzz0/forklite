@@ -1,0 +1,50 @@
+name: guard
+
+# `cargo xtask guard-pr` on a pull request: every commit is the owner's
+# alone, and a pull request that touches a path of
+# .github/protected-paths.txt waits for the owner's `owner-approved` label.
+#
+# It is a workflow of its own because its job is the only one that reads the
+# labels. While it was a job of ci.yml, that workflow had to start on a label
+# too, and the owner's label then ran every job again on commits that had not
+# changed. Here a label starts this job and nothing else.
+#
+# So the `gate` of ci.yml does not wait for it. The ruleset of `main`
+# requires two checks, `gate` and `guard` (.github/rulesets/main.json), and
+# the name of the job below is the name of the second.
+#
+# It starts on every event that changes what it reads: the commits of the
+# pull request and its labels. A required check that started on a label alone
+# would be missing for a commit pushed after the label was set. A test in
+# xtask/ holds the list below, and holds ci.yml to starting on no label.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+
+# Nothing here publishes or writes to the repository.
+permissions:
+  contents: read
+
+# A later event of a pull request replaces the run of the one before it: the
+# last run is the one that read the labels as they are.
+concurrency:
+  group: guard-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          # The commits of the pull request and the branch it targets, not
+          # the merge of the two that a pull request checks out by default.
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+      - run: rustup toolchain install
+      - env:
+          GUARD_BASE: origin/${{ github.base_ref }}
+          GUARD_HEAD: ${{ github.event.pull_request.head.sha }}
+          GUARD_OWNER: ${{ github.repository_owner }}
+          GUARD_APPROVED: ${{ contains(github.event.pull_request.labels.*.name, 'owner-approved') }}
+        run: cargo xtask guard-pr
