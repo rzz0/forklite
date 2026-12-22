@@ -341,6 +341,13 @@ pub const CASES: &[Case] = &[
         &["Protected paths touched:", "  forklite/tests/schema_reuse.rs"],
     ),
     case(
+        "a long run of the oracles cut to one seed",
+        "forklite/tests/seeds/mod.rs",
+        Plant::Replace("pub const SEEDS: u64 = 64;", "pub const SEEDS: u64 = 1;"),
+        GUARD_PR,
+        &["Protected paths touched:", "  forklite/tests/seeds/mod.rs"],
+    ),
+    case(
         "a recorded failure of the page table deleted",
         "forklite/proptest-regressions/page_table.txt",
         Plant::Delete,

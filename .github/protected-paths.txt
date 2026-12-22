@@ -7,8 +7,10 @@
 #
 # The reasoning: these are the checks themselves, the manifests where a
 # dependency or a feature enters, and the oracle tests where a red run can be
-# made green without fixing anything. The rest of the library and new test
-# files are free.
+# made green without fixing anything. The rest of the library is free, and so
+# are the test files that hold no oracle. A test of xtask/src/guard_pr.rs
+# names those, and fails on a file under forklite/tests that is neither here
+# nor there, so a new test file is put on one list or the other.
 
 # The gate: workflows, templates, this list.
 .github/**
@@ -39,14 +41,21 @@ forklite/src/lib.rs
 # The unsafe code.
 forklite/src/ffi/**
 
-# The oracles and what they recorded.
+# The oracles, what they share and what they recorded.
 forklite/tests/differential.rs
 forklite/tests/schema_reuse.rs
 forklite/tests/model.rs
+forklite/tests/model_concurrent.rs
+forklite/tests/page_table_model.rs
 forklite/tests/faults.rs
 forklite/tests/cost.rs
+forklite/tests/diff.rs
+forklite/tests/sandbox.rs
+forklite/tests/escape.rs
+forklite/tests/quota.rs
 forklite/tests/policy.rs
 forklite/tests/common/**
+forklite/tests/seeds/**
 forklite/proptest-regressions/**
 
 # What the timings are held to.

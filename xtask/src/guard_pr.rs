@@ -261,6 +261,18 @@ mod tests {
             "forklite/tests/policy.rs",
             "forklite/tests/differential.rs",
             "forklite/tests/schema_reuse.rs",
+            "forklite/tests/model.rs",
+            "forklite/tests/model_concurrent.rs",
+            "forklite/tests/page_table_model.rs",
+            "forklite/tests/faults.rs",
+            "forklite/tests/cost.rs",
+            "forklite/tests/diff.rs",
+            "forklite/tests/sandbox.rs",
+            "forklite/tests/escape.rs",
+            "forklite/tests/quota.rs",
+            "forklite/tests/common/mod.rs",
+            "forklite/tests/common/model.rs",
+            "forklite/tests/seeds/mod.rs",
             "forklite/proptest-regressions/page_table.txt",
         ] {
             assert!(is_protected(path), "`{path}` must be protected");
@@ -276,6 +288,68 @@ mod tests {
             "docs/architecture.md",
         ] {
             assert!(!is_protected(path), "`{path}` must be free");
+        }
+    }
+
+    /// Where the tests of the library are, from the root of the repository.
+    const TESTS: &str = "forklite/tests";
+
+    /// The files under [`TESTS`] that hold no oracle: a pull request changes
+    /// them without the owner. Every other file there is on the list.
+    const FREE_TESTS: &[&str] = &[
+        "forklite/tests/attach.rs",
+        "forklite/tests/default_mechanism.rs",
+        "forklite/tests/leak.rs",
+        "forklite/tests/pool.rs",
+        "forklite/tests/promotion.rs",
+        "forklite/tests/purge.rs",
+        "forklite/tests/smoke.rs",
+        "forklite/tests/sqlite_version.rs",
+        "forklite/tests/stress.rs",
+    ];
+
+    /// The files under `dir`, however deep, each as `prefix` and its path
+    /// from `dir`, written with `/`.
+    fn files_under(dir: &Path, prefix: &str, found: &mut Vec<String>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = format!("{prefix}/{}", entry.file_name().to_str().unwrap());
+            if entry.file_type().unwrap().is_dir() {
+                files_under(&entry.path(), &path, found);
+            } else {
+                found.push(path);
+            }
+        }
+    }
+
+    /// The list was written once, and the oracles that came after it were
+    /// not on it: a pull request could weaken the library and the test that
+    /// would have said so, together and without the owner. Nothing asked
+    /// whoever added a test file where it belonged. This does: a file under
+    /// [`TESTS`] is on the list or in [`FREE_TESTS`], and not in both.
+    #[test]
+    fn every_test_file_is_protected_or_named_as_free() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let patterns = patterns(&fs::read_to_string(root.join(LIST)).unwrap());
+        let mut files = Vec::new();
+        files_under(&root.join(TESTS), TESTS, &mut files);
+        files.sort_unstable();
+
+        let unplaced: Vec<&str> = files
+            .iter()
+            .map(String::as_str)
+            .filter(|path| {
+                let listed = patterns.iter().any(|pattern| matches(pattern, path));
+                listed == FREE_TESTS.contains(path)
+            })
+            .collect();
+        assert!(
+            unplaced.is_empty(),
+            "each of these is in {LIST} and in `FREE_TESTS`, or in neither; a file that holds an \
+             oracle goes on the list, any other is named in `FREE_TESTS`: {unplaced:?}"
+        );
+        for free in FREE_TESTS {
+            assert!(files.iter().any(|path| path == free), "`{free}` is free and is not there");
         }
     }
 
