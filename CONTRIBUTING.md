@@ -37,14 +37,25 @@ list, crates.io as the only source, one version of each crate. It needs the
 network, and its first run compiles cargo-deny. A job named `gate` succeeds
 only when every other job did.
 
+Two slower checks run every week and when their subject changes, and no
+merge waits for either (`.github/workflows/weekly.yml`).
+
 `just mutants` (`cargo xtask mutants`) asks more of the page table than of
 the rest: cargo-mutants makes every change it knows to
 `forklite/src/page_table.rs`, one at a time, and the unit tests and the model
 have to fail for each. A change no test notices fails the run. A change that
 makes a loop spin for ever cannot be reported by a test; the two of them are
-listed in `.cargo/mutants.toml`, each with the reason. It takes many minutes,
-runs every week and on a pull request that touches the page table or its
-tests (`.github/workflows/weekly.yml`), and no merge waits for it.
+listed in `.cargo/mutants.toml`, each with the reason. Many minutes.
+
+`just fuzz` (`cargo xtask fuzz`) gives `Db::import_bytes` bytes from outside
+for five minutes, with libFuzzer under AddressSanitizer: raw bytes, and a
+sound image with damage written over it, which is then checked, read,
+exported, forked and written to. An error is a fine answer; a panic, a read
+outside a buffer or a hang fails the run. Linux only. `fuzz/` is a package
+outside the workspace with a lock file of its own, which `just deny` does not
+read; `cargo test --manifest-path fuzz/Cargo.toml` runs the target on a few
+thousand inputs on any system. The two models have no fuzz target: their
+property tests draw new cases on every run of `just verify`.
 
 Timings are not part of that. `just bench-gate` (`cargo xtask bench-gate`)
 runs the benchmarks of `bench/` in release mode and holds four ratios, each

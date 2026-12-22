@@ -1,0 +1,6 @@
+# What cargo-fuzz writes: the build, the inputs it keeps, the inputs that
+# crashed. A crash worth keeping becomes a test of the library.
+/target
+/corpus
+/artifacts
+/coverage

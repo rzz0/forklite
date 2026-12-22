@@ -37,6 +37,31 @@ macro_rules! cargo_mutants {
     };
 }
 
+/// The version of cargo-fuzz that `fuzz` runs, named here and nowhere else.
+/// The command installs it when it is not there.
+macro_rules! cargo_fuzz {
+    () => {
+        "0.13.2"
+    };
+}
+
+/// How long `fuzz` runs a target, as libFuzzer takes it. Five minutes show
+/// that the target builds and find what is easy to find; a longer run is
+/// `cargo fuzz run <target>` by hand.
+macro_rules! fuzz_time {
+    () => {
+        "-max_total_time=300"
+    };
+}
+
+/// The seconds libFuzzer gives one input before it calls it a hang. Its own
+/// default is twenty minutes, which a job would sit through in silence.
+macro_rules! fuzz_hang {
+    () => {
+        "-timeout=60"
+    };
+}
+
 #[cfg(test)]
 pub const MSRV: &str = msrv!();
 const SANITIZER_TARGET: &str = "x86_64-unknown-linux-gnu";
@@ -67,11 +92,13 @@ pub enum Mode {
     /// Every change cargo-mutants can make to the page table, each against
     /// the tests of the page table. One that no test notices fails the run.
     Mutants,
+    /// The fuzz target of `fuzz/` for five minutes, under AddressSanitizer.
+    Fuzz,
 }
 
 impl Mode {
     #[cfg(test)]
-    pub const ALL: [Mode; 8] = [
+    pub const ALL: [Mode; 9] = [
         Mode::Fast,
         Mode::Full,
         Mode::Msrv,
@@ -80,6 +107,7 @@ impl Mode {
         Mode::Tsan,
         Mode::Deny,
         Mode::Mutants,
+        Mode::Fuzz,
     ];
 
     pub fn name(self) -> &'static str {
@@ -92,6 +120,7 @@ impl Mode {
             Mode::Tsan => "tsan",
             Mode::Deny => "deny",
             Mode::Mutants => "mutants",
+            Mode::Fuzz => "fuzz",
         }
     }
 
@@ -104,6 +133,11 @@ impl Mode {
                  only on Linux x86-64. This machine is {os} {arch}. Run it in CI, or in WSL with a \
                  Linux distribution installed.",
                 self.name()
+            )),
+            Mode::Fuzz if os != "linux" => Some(format!(
+                "`fuzz` runs the targets of fuzz/ with libFuzzer under AddressSanitizer, which \
+                 this repository sets up on Linux only. This machine is {os} {arch}. Run it in \
+                 CI, or in WSL with a Linux distribution installed."
             )),
             _ => None,
         }
@@ -467,6 +501,45 @@ pub fn all() -> Vec<Step> {
             ]),
             modes: &[Mode::Mutants],
         },
+        Step {
+            name: "fuzz-toolchain",
+            action: command(&[
+                "rustup",
+                "toolchain",
+                "install",
+                nightly!(),
+                "--profile",
+                "minimal",
+            ]),
+            modes: &[Mode::Fuzz],
+        },
+        Step {
+            // Does nothing when this version is already installed.
+            name: "fuzz-tool",
+            action: command(&[
+                "cargo",
+                "install",
+                "cargo-fuzz",
+                "--locked",
+                "--version",
+                cargo_fuzz!(),
+            ]),
+            modes: &[Mode::Fuzz],
+        },
+        Step {
+            name: "fuzz-import",
+            action: command(&[
+                "cargo",
+                concat!("+", nightly!()),
+                "fuzz",
+                "run",
+                "import",
+                "--",
+                fuzz_time!(),
+                fuzz_hang!(),
+            ]),
+            modes: &[Mode::Fuzz],
+        },
     ]
 }
 
@@ -560,5 +633,36 @@ mod tests {
         for mode in [Mode::Fast, Mode::Full, Mode::Msrv, Mode::Miri, Mode::Deny, Mode::Mutants] {
             assert!(mode.unsupported("windows", "x86_64").is_none(), "{}", mode.name());
         }
+        assert!(Mode::Fuzz.unsupported("linux", "x86_64").is_none());
+        assert!(Mode::Fuzz.unsupported("linux", "aarch64").is_none());
+        let why = Mode::Fuzz.unsupported("windows", "x86_64").unwrap();
+        assert!(why.contains("fuzz") && why.contains("windows"), "{why}");
+    }
+
+    #[test]
+    fn every_fuzz_target_of_the_manifest_has_a_step() {
+        // A target nobody runs stops building without anyone noticing.
+        let manifest = concat!(env!("CARGO_MANIFEST_DIR"), "/../fuzz/Cargo.toml");
+        let text = std::fs::read_to_string(manifest).unwrap();
+        let mut declared: Vec<&str> = text
+            .lines()
+            .filter_map(|line| line.strip_prefix("path = \"fuzz_targets/")?.strip_suffix(".rs\""))
+            .collect();
+        declared.sort_unstable();
+        let nightly = concat!("+", nightly!());
+        let mut run: Vec<&str> = for_mode(Mode::Fuzz)
+            .iter()
+            .filter_map(|step| match &step.action {
+                Action::Command { argv, .. } if argv[2] == "fuzz" => {
+                    assert_eq!(argv[..4], ["cargo", nightly, "fuzz", "run"], "{}", step.name);
+                    assert_eq!(argv[5..], ["--", fuzz_time!(), fuzz_hang!()], "{}", step.name);
+                    Some(argv[4])
+                }
+                _ => None,
+            })
+            .collect();
+        run.sort_unstable();
+        assert!(!declared.is_empty(), "no target was read from {manifest}");
+        assert_eq!(run, declared, "the steps of `fuzz` and the targets of {manifest}");
     }
 }
