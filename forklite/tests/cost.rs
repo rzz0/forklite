@@ -360,7 +360,8 @@ fn changes_cost(fault: Fault) -> bool {
         | Fault::ApplyKeepsSchemaId
         | Fault::ForkKeepsSchemaId
         | Fault::FreezeInTransaction
-        | Fault::PurgeRefused => false,
+        | Fault::PurgeRefused
+        | Fault::NoAuthorizer => false,
     }
 }
 
