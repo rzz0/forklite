@@ -1,14 +1,19 @@
 //! Python bindings for forklite.
 //!
-//! The module keeps two rules, each for a reason the library documents:
+//! The module keeps three rules, each for a reason the library documents:
 //!
 //! - **No connection reaches Python on the pooled path.** A pooled
 //!   connection serves one snapshot after another, so nothing may be left
 //!   on it: Python gets methods that run SQL and return values, and no
 //!   handle on which to register a function or a hook.
+//! - **One thread at a time on a connection.** Connections are opened
+//!   without SQLite's own mutex, so an object that holds one between calls
+//!   keeps it behind a lock, taken for the length of one call.
 //! - **The interpreter lock is released around SQLite.** Arguments are
 //!   copied out of Python first and results are copied back afterwards, so
-//!   no Python object is touched while it is released.
+//!   no Python object is touched while it is released. The lock of a
+//!   connection is taken only after the interpreter lock is released,
+//!   never the other way round, so two threads cannot wait on each other.
 
 // `unsafe` is written nowhere in this crate: what needs it is in the
 // library, in its `ffi` module.
@@ -36,16 +41,26 @@
 
 mod fail;
 mod sql;
+mod transaction;
 mod values;
 
 use std::path::PathBuf;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use forklite::rusqlite::{self, Connection};
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyBytes, PyDict, PyList};
 
 use crate::fail::{Fail, back, through};
+use crate::transaction::Transaction;
 use crate::values::{Table, to_many, to_params};
+
+/// The lock of an object that holds a connection.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    // A panic while the lock was held leaves the value as it was; there is
+    // nothing more to protect by refusing it.
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 fn options(pool_size: usize, cache_pages: u32, lookaside: bool) -> forklite::Options {
     forklite::Options { pool_size, cache_pages, lookaside, ..forklite::Options::default() }
@@ -154,7 +169,7 @@ fn sqlite_version() -> &'static str {
 /// pointer; it keeps alive only the pages no other version shares.
 #[pyclass(module = "forklite", frozen)]
 struct Snapshot {
-    snapshot: forklite::Snapshot,
+    pub(crate) snapshot: forklite::Snapshot,
 }
 
 impl Snapshot {
@@ -261,6 +276,19 @@ impl Snapshot {
         self.apply(py, |tx| sql::script(tx, sql))
     }
 
+    /// Opens a transaction on a branch of this snapshot, for several
+    /// statements with Python in between. Use it in a `with` block: leaving
+    /// the block commits, an exception rolls back, and `tx.snapshot` is the
+    /// result.
+    ///
+    /// An open transaction keeps a connection to itself. Do the slow work
+    /// (a network call, a model call) outside the block.
+    fn begin(&self, py: Python<'_>) -> PyResult<Transaction> {
+        let snapshot = &self.snapshot;
+        let tx = py.detach(|| snapshot.begin()).map_err(Fail::Lib)?;
+        Ok(Transaction::begun(tx))
+    }
+
     /// The database as the bytes of a SQLite database file.
     fn to_bytes<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
         let snapshot = &self.snapshot;
@@ -297,6 +325,7 @@ impl Snapshot {
 fn _forklite(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Database>()?;
     m.add_class::<Snapshot>()?;
+    m.add_class::<Transaction>()?;
     m.add_function(wrap_pyfunction!(load, m)?)?;
     m.add_function(wrap_pyfunction!(loads, m)?)?;
     m.add_function(wrap_pyfunction!(sqlite_version, m)?)?;

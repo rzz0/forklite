@@ -9,6 +9,12 @@ create_exception!(forklite, Error, PyException, "Base class of the errors this p
 create_exception!(forklite, SqliteError, Error, "SQLite reported an error.");
 create_exception!(
     forklite,
+    ClosedError,
+    Error,
+    "The transaction has ended, and can no longer be used."
+);
+create_exception!(
+    forklite,
     InvalidImageError,
     Error,
     "The bytes are not a database this package can load."
@@ -18,6 +24,8 @@ create_exception!(
 /// exception once the lock is held again.
 pub(crate) enum Fail {
     Lib(forklite::Error),
+    /// The object no longer holds a connection.
+    Closed(&'static str),
     /// The caller passed something that does not fit the statement.
     Usage(String),
 }
@@ -44,6 +52,7 @@ impl From<Fail> for PyErr {
             // `OSError` and its subclasses, as `open` raises them.
             Fail::Lib(forklite::Error::Io(e)) => PyErr::from(e),
             Fail::Lib(e) => Error::new_err(e.to_string()),
+            Fail::Closed(what) => ClosedError::new_err(what),
             Fail::Usage(what) => PyValueError::new_err(what),
         }
     }
@@ -80,6 +89,7 @@ pub(crate) fn add_to(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let py = m.py();
     m.add("Error", py.get_type::<Error>())?;
     m.add("SqliteError", py.get_type::<SqliteError>())?;
+    m.add("ClosedError", py.get_type::<ClosedError>())?;
     m.add("InvalidImageError", py.get_type::<InvalidImageError>())?;
     Ok(())
 }
