@@ -15,7 +15,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use rusqlite::config::DbConfig;
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::limits::Limit;
-use rusqlite::{Connection, Result};
+use rusqlite::{Connection, Result, ffi};
+
+use crate::ffi::conn as raw;
 
 /// What SQL may do on the connections that [`Snapshot::apply`],
 /// [`Snapshot::read`] and [`Snapshot::begin`] run it on. It is a property of
@@ -116,6 +118,12 @@ impl Policy {
         conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_ATTACH_CREATE, false)?;
         conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_ATTACH_WRITE, false)?;
         conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 0)?;
+        // Behind the refusal of `load_extension`: no library is loaded,
+        // also when the caller's `on_connect` turned the loading on.
+        let rc = raw::forbid_extensions(conn);
+        if rc != ffi::SQLITE_OK {
+            return Err(rusqlite::Error::SqliteFailure(ffi::Error::new(rc), None));
+        }
         conn.set_limit(Limit::SQLITE_LIMIT_WORKER_THREADS, 0)?;
         // The authorizer is not asked how much memory one value takes.
         conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, MAX_VALUE_BYTES)?;

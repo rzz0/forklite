@@ -34,6 +34,17 @@ pub(crate) fn disable_lookaside(conn: &Connection) {
     }
 }
 
+/// Turns the loading of extensions off on `conn`: the C interface and the
+/// SQL function `load_extension` alike. Returns SQLite's result code.
+pub(crate) fn forbid_extensions(conn: &Connection) -> c_int {
+    // SAFETY: the raw handle goes to the one call below and is not kept.
+    let handle = unsafe { conn.handle() };
+    // SAFETY: the handle is valid for the life of `conn`. The call clears
+    // two flags of the connection and touches nothing else, so it leaves
+    // the connection in a state rusqlite expects.
+    unsafe { ffi::sqlite3_enable_load_extension(handle, 0) }
+}
+
 /// Whether `conn` has a database attached beside `main` and `temp`.
 pub(crate) fn has_attached_database(conn: &Connection) -> bool {
     // SAFETY: the raw handle goes to the one call below, which reads a name

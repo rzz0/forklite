@@ -23,6 +23,11 @@
 //!   `VACUUM`, and an `ATTACH` of a plain file name, which goes to the
 //!   library's own VFS and finds nothing there.
 //!
+//! And a fourth, which is about what stands behind the authorizer: with
+//! it taken away (`Fault::NoAuthorizer`) the record still stays empty under
+//! every preset, because nothing can be attached and extension loading is
+//! turned off after `on_connect` ran.
+//!
 //! One test, because the VFS list and the record are the process's, and
 //! each test file is a process of its own.
 
@@ -344,4 +349,27 @@ fn sql_under_a_policy_reaches_no_file_and_no_code() {
         assert!(next.read(|conn| conn.execute_batch(sql)).is_err(), "`{sql}`");
     }
     assert_eq!(taken(), Vec::<String>::new(), "the library's own work touched the platform");
+
+    // 4. What stands behind the authorizer. With it taken away the
+    //    statements above are compiled, and the settings of the connection
+    //    are what is left: nothing can be attached, and no extension is
+    //    loaded, whatever `on_connect` turned on.
+    #[cfg(feature = "experimental")]
+    for policy in [Policy::ReadOnly, Policy::Dml, Policy::DmlDdl] {
+        let db = Db::new(Options {
+            policy,
+            on_connect: Some(extensions_on()),
+            fault: forklite::Fault::NoAuthorizer,
+            ..Options::default()
+        })
+        .unwrap();
+        let fork = db.fork().unwrap();
+        fork.conn().execute_batch(FIXTURE).unwrap();
+        let base = fork.into_snapshot().unwrap();
+        for sql in &ways {
+            let _ = base.read(|conn| conn.execute_batch(sql));
+            let _ = base.apply(|tx| tx.execute_batch(sql));
+            assert_eq!(taken(), Vec::<String>::new(), "{policy:?} and no authorizer: `{sql}`");
+        }
+    }
 }
