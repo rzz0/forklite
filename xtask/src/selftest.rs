@@ -85,6 +85,16 @@ const POLICY: &[&str] = &["cargo", "test", "-p", "forklite", "--locked", "--test
 const BUILD_TESTS: &[&str] = &["cargo", "check", "-p", "forklite", "--tests", "--locked"];
 const GATE_NEEDS: &[&str] =
     &["cargo", "test", "-p", "xtask", "--locked", "the_gate_needs_every_other_job"];
+const LABEL_EVENTS: &[&str] =
+    &["cargo", "test", "-p", "xtask", "--locked", "a_label_starts_the_guard_and_nothing_else"];
+const RULESET_RECORD: &[&str] = &[
+    "cargo",
+    "test",
+    "-p",
+    "xtask",
+    "--locked",
+    "the_ruleset_on_record_requires_the_gate_and_the_guard",
+];
 /// Without `--locked`, unlike the step of `cargo xtask deny`: the lock file
 /// of the copy has to follow the planted dependency for the check to see it.
 const DENY_SOURCES: &[&str] = &["cargo", "deny", "check", "sources"];
@@ -305,11 +315,50 @@ pub const CASES: &[Case] = &[
         "a job the gate no longer waits for",
         ".github/workflows/ci.yml",
         Plant::Replace(
-            "needs: [verify, msrv, miri, asan, tsan, deny, guard, selftest, python]",
-            "needs: [verify, msrv, asan, tsan, deny, guard, selftest, python]",
+            "needs: [verify, msrv, miri, asan, tsan, deny, selftest, python]",
+            "needs: [verify, msrv, asan, tsan, deny, selftest, python]",
         ),
         GATE_NEEDS,
         &["the_gate_needs_every_other_job ... FAILED"],
+    ),
+    // The guard is a workflow of its own, which the gate does not wait for:
+    // what a label starts, and what the ruleset requires beside the gate.
+    case(
+        "a label that runs every job of ci.yml again",
+        ".github/workflows/ci.yml",
+        Plant::Replace(
+            "types: [opened, synchronize, reopened]",
+            "types: [opened, synchronize, reopened, labeled, unlabeled]",
+        ),
+        LABEL_EVENTS,
+        &["a_label_starts_the_guard_and_nothing_else ... FAILED"],
+    ),
+    case(
+        "a guard that a label no longer starts",
+        ".github/workflows/guard.yml",
+        Plant::Replace(
+            "types: [opened, synchronize, reopened, labeled, unlabeled]",
+            "types: [opened, synchronize, reopened]",
+        ),
+        LABEL_EVENTS,
+        &["a_label_starts_the_guard_and_nothing_else ... FAILED"],
+    ),
+    case(
+        "a guard that a new commit no longer starts",
+        ".github/workflows/guard.yml",
+        Plant::Replace(
+            "types: [opened, synchronize, reopened, labeled, unlabeled]",
+            "types: [labeled, unlabeled]",
+        ),
+        LABEL_EVENTS,
+        &["a_label_starts_the_guard_and_nothing_else ... FAILED"],
+    ),
+    case(
+        "the guard taken off the checks the ruleset requires",
+        ".github/rulesets/main.json",
+        Plant::Replace("\"context\": \"guard\"", "\"context\": \"gate\""),
+        RULESET_RECORD,
+        &["the_ruleset_on_record_requires_the_gate_and_the_guard ... FAILED"],
     ),
     // The guard of pull requests: what waits for the owner.
     case(

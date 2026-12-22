@@ -54,7 +54,8 @@ kept as an artifact of the run. Nothing is published, and no merge waits for
 any of the four jobs. The macOS one is the only job on macOS, and it fails
 without having run when no runner is assigned.
 
-A job named `gate` succeeds only when every other job did.
+A job named `gate` succeeds only when every other job of `ci.yml` did. A
+merge waits for one more check, `guard`, described below.
 
 Five slower checks run every week and when their subject changes, and no
 merge waits for any of them (`.github/workflows/weekly.yml`).
@@ -108,10 +109,15 @@ pull request touches a path listed in `.github/protected-paths.txt` (the
 workflows, `xtask`, the toolchain and lint configuration, the manifests, the
 unsafe code and the oracle tests) until the owner puts the label
 `owner-approved` on it. `cargo xtask guard-pr` shows what a branch touches
-before it is pushed.
+before it is pushed. The job is a workflow of its own
+(`.github/workflows/guard.yml`), because it is the only one that reads a
+label: setting the label runs that job again, in seconds, and no other. The
+jobs of `ci.yml` start when the commits of a pull request change and not when
+its labels do.
 
 `main` itself is held by a ruleset of the repository, which nobody bypasses:
-it changes only through a pull request, merged by rebase, with `gate` green;
+it changes only through a pull request, merged by rebase, with `gate` and
+`guard` green;
 it cannot be deleted or force-pushed, and its history stays linear. A pull
 request does not have to be up to date with `main` to merge: the run of
 `main` after each merge checks the combination. `.github/rulesets/main.json`

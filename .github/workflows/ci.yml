@@ -4,8 +4,9 @@ on:
   push:
     branches: [main]
   pull_request:
-    # The label events are here because the `guard` job reads the labels.
-    types: [opened, synchronize, reopened, labeled, unlabeled]
+    # No label event: a label changes no commit, and the one job that reads
+    # the labels is the workflow guard.yml. A test in xtask/ holds this list.
+    types: [opened, synchronize, reopened]
 
 # Nothing here publishes or writes to the repository.
 permissions:
@@ -92,29 +93,6 @@ jobs:
       - run: rustup toolchain install
       - run: cargo xtask deny
 
-  guard:
-    # `cargo xtask guard-pr`: every commit of a pull request is the owner's
-    # alone, and a pull request that touches a path of
-    # .github/protected-paths.txt waits for the owner's `owner-approved`
-    # label. On a push to main there is nothing to compare, and the job passes
-    # without running the step.
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          # The commits of the pull request and the branch it targets, not
-          # the merge of the two that a pull request checks out by default.
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-          fetch-depth: 0
-      - run: rustup toolchain install
-      - if: github.event_name == 'pull_request'
-        env:
-          GUARD_BASE: origin/${{ github.base_ref }}
-          GUARD_HEAD: ${{ github.event.pull_request.head.sha }}
-          GUARD_OWNER: ${{ github.repository_owner }}
-          GUARD_APPROVED: ${{ contains(github.event.pull_request.labels.*.name, 'owner-approved') }}
-        run: cargo xtask guard-pr
-
   selftest:
     # `just selftest`: the checks, checked. One fault per rule is committed
     # in a copy of the tree, and the check of that rule has to fail and name
@@ -143,14 +121,18 @@ jobs:
       - run: cargo xtask python
 
   gate:
-    # The one check for branch protection to require. It passes only when
-    # every other job ended in `success`, so jobs can be added or renamed
-    # without the required check changing its name. `cargo xtask gate` reads
-    # the result of each and passes on that one word alone: a job GitHub
-    # abandoned, or any result it adds later, fails. A test in xtask/ holds
-    # `needs` equal to the list of the other jobs.
+    # The check of this workflow that the ruleset of `main` requires. It
+    # passes only when every other job ended in `success`, so jobs can be
+    # added or renamed without the required check changing its name.
+    # `cargo xtask gate` reads the result of each and passes on that one word
+    # alone: a job GitHub abandoned, or any result it adds later, fails. A
+    # test in xtask/ holds `needs` equal to the list of the other jobs.
+    #
+    # The ruleset requires one more check, `guard`, which is the workflow
+    # guard.yml and not a job here: who wrote the commits, and the owner's
+    # label on a pull request that touches a protected path.
     if: always()
-    needs: [verify, msrv, miri, asan, tsan, deny, guard, selftest, python]
+    needs: [verify, msrv, miri, asan, tsan, deny, selftest, python]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
