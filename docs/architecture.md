@@ -28,6 +28,12 @@ reference-counted pointer.
   those still shared with another table (`Arc::make_mut`). Everything else
   stays shared.
 - Dropping a table frees what only it owned.
+- Two tables can be asked which pages they do not share
+  (`PageTable::changed_pages`). The walk compares pointers and does not look
+  into a subtree both tables hold, so it costs what was written since the
+  two were one, not the size of the file. A page written back to the bytes
+  it had is still listed: the answer is "written", which includes every
+  page whose bytes differ.
 - The height grows with the file: three levels cover 128 MiB, four cover
   4 GiB. The maximum is 2^27 pages, 512 GiB.
 
@@ -144,8 +150,8 @@ cannot detect it.
 | `tests/cost.rs` | what operations cost, on counters and at two database sizes with the same bounds: a head, a clone and a fork allocate nothing; a read leaves nothing behind; a one-row step costs at most two pages and two paths of the page tree, a ten-row step eleven; a read 300 steps from the base reads the pages a read one step from it does; a thousand steps and reads open no connection, and neither do a thousand transactions that were handed out, committed or abandoned; a schema change opens one; a thousand live snapshots cost what they changed and nothing once dropped. With connections opened on every call, or left bound while idle, or with an abandoned transaction that is not rolled back, it fails. Needs the cargo feature `probe` |
 | `tests/schema_reuse.rs` | trees of branches whose schemas diverge, compared node by node with independent copies: statement results, schema rows, table contents, `PRAGMA integrity_check`; pools of 0, 1 and 16 |
 | `tests/pool.rs`, `promotion.rs`, `stress.rs`, `leak.rs`, `smoke.rs` | pool rules, head promotion, 12-thread stress, live-object counters back to zero, API basics |
-| unit tests in `page_table.rs` | the tree against a plain vector model; also run under Miri, the random cases fewer and shorter there |
-| `tests/page_table_model.rs` | the page table against a model that stores only the pages that exist and counts who holds each: offsets up to the 512 GiB limit and past it, the sizes at which the tree gains a level, `live_pages` and `stats` after every operation, the counters falling by what `stats` said when a table is dropped, `ptr_eq`, an emptied file that keeps only its root, reads into a buffer that is not zero |
+| unit tests in `page_table.rs` | the tree against a plain vector model, with every page whose bytes differ between two files among the pages `changed_pages` lists; how many nodes that walk looks into, counted; also run under Miri, the random cases fewer and shorter there |
+| `tests/page_table_model.rs` | the page table against a model that stores only the pages that exist and counts who holds each: offsets up to the 512 GiB limit and past it, the sizes at which the tree gains a level, `live_pages` and `stats` after every operation, the counters falling by what `stats` said when a table is dropped, `ptr_eq`, `changed_pages` of every two tables against the pages the two models do not share, an emptied file that keeps only its root, reads into a buffer that is not zero |
 | unit tests in `ffi/vfs.rs` | every callback of the VFS called the way SQLite calls it, on a buffer the size of its file handle and with no SQLite: open by name and without one, names nobody published, reads past the end, negative amounts, truncation, lock levels, the forged version read, close twice, the callbacks that forward to the platform's VFS. Run under Miri, whose leak check holds `xClose` to releasing what `xOpen` took |
 | README examples | compiled and run as documentation tests |
 | `examples/candidates.rs`, `examples/fixtures.rs` | the tests inside the two examples: which migration passes and why, wrong migrations of eight kinds rejected, a default that changes what a table accepts, schemas that stay apart, tests that commit in parallel from one preloaded database |
