@@ -1174,9 +1174,10 @@ impl Snapshot {
         self.table.ptr_eq(&other.table)
     }
 
-    /// Database size in 4 KiB units.
+    /// Database size in 4 KiB units. O(1): it is read from the size of the
+    /// database.
     pub fn page_count(&self) -> u64 {
-        self.table.stats().total_pages
+        self.table.page_count()
     }
 
     /// The database as a SQLite file image.
