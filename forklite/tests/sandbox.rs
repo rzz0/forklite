@@ -405,6 +405,11 @@ fn is_refusal(why: &Error) -> bool {
         || why.to_string().contains("not authorized to use function")
 }
 
+/// An error of SQLite as its extended code and its words.
+fn said_by_sqlite(why: &forklite::rusqlite::Error) -> (Option<i32>, String) {
+    (why.sqlite_error().map(|error| error.extended_code.get()), why.to_string())
+}
+
 fn say(snapshot: &Snapshot, sql: &str) -> Said {
     match snapshot.read(|conn| conn.execute_batch(sql)) {
         Ok(()) => Said::Ran,
@@ -655,7 +660,9 @@ const PLAIN: &str = "SELECT 't', id, v FROM t UNION ALL SELECT 'u', a, b FROM u 
 ///
 /// - **The refusal has a name.** What the line does not allow fails with
 ///   SQLite's refusal in `apply` and on a transaction from `begin`, as the
-///   test of the table holds for `read`.
+///   test of the table holds for `read`. Seven statements SQLite fails
+///   inside a transaction before it asks, and those fail with the error,
+///   code and words, that a stock database gives them there.
 /// - **A call keeps all of its work or none.** A `read` keeps nothing. An
 ///   `apply` whose statement is refused gives no snapshot, and one whose
 ///   statement runs gives what the stock database holds after the same
@@ -666,12 +673,19 @@ const PLAIN: &str = "SELECT 't', id, v FROM t UNION ALL SELECT 'u', a, b FROM u 
 /// - **The snapshot the calls were made on does not change**, and neither
 ///   does what the next pooled call reads of it. The first is read on a new
 ///   connection, with everything the database holds and the integrity
-///   check. The second is read on the connection the call before gave back,
-///   which is where a transaction left open or a page left in a cache would
-///   show.
+///   check. The second is a pooled read.
+/// - **The connection a call gave back serves the next one.** A call that
+///   left the schema as it was gives back a connection the next read of the
+///   snapshot takes: the counters of the pool say none was opened and one
+///   reused, and a transaction left open or a page left in a cache would
+///   show in what that read sees. A call that changed the schema gives its
+///   connection back for the snapshot it made, and it is that snapshot
+///   whose pooled read takes it and is held to the stock database; the read
+///   of the first snapshot then finds no connection of its schema, and what
+///   it reads is still held.
 /// - **No connection is lost to a refusal.** The only connections closed
-///   are those of a `read` that changed the schema, which only the widest
-///   preset allows.
+///   are those of a `read` that changed the schema or left a transaction of
+///   its own open.
 #[test]
 fn a_statement_keeps_what_its_call_keeps_and_nothing_else() {
     const BEFORE: &str = "INSERT INTO t(v) VALUES ('before')";
@@ -691,31 +705,59 @@ fn a_statement_keeps_what_its_call_keeps_and_nothing_else() {
             let fork = snapshot.fork().unwrap();
             assert_eq!(held(fork.conn()), held(expected), "{policy:?}: {what}");
         };
-        let unchanged = |what: &str| {
-            let pooled = base.read(|conn| rows_of(conn, PLAIN)).unwrap();
-            assert_eq!(pooled, plain, "{policy:?}: the next pooled read after {what}");
+        // The connections a pooled read opened and reused.
+        let counted = |read: &dyn Fn()| {
+            let before = db.stats();
+            read();
+            let after = db.stats();
+            (after.pool_opened - before.pool_opened, after.pool_reused - before.pool_reused)
+        };
+        // `same_schema` says the call before gave back a connection that
+        // has the schema of `base`. The read then takes that connection.
+        let unchanged = |what: &str, same_schema: bool| {
+            let pool = counted(&|| {
+                let pooled = base.read(|conn| rows_of(conn, PLAIN)).unwrap();
+                assert_eq!(pooled, plain, "{policy:?}: the next pooled read after {what}");
+            });
+            if same_schema {
+                assert_eq!(pool, (0, 1), "{policy:?}: connections opened and reused after {what}");
+            }
             let fork = base.fork().unwrap();
             assert_eq!(held(fork.conn()), as_made, "{policy:?}: the snapshot after {what}");
         };
+        // What a call kept, read through the pool: on the connection the
+        // call gave back, which is filed under the schema of what it kept.
+        let kept = |what: &str, next: &Snapshot, expected: &Connection| {
+            let pool = counted(&|| {
+                let pooled = next.read(|conn| rows_of(conn, PLAIN)).ok();
+                assert_eq!(pooled, rows_of(expected, PLAIN).ok(), "{policy:?}: {what}, pooled");
+            });
+            assert_eq!(pool, (0, 1), "{policy:?}: connections opened and reused for {what}");
+        };
         let refused = |what: &str, sql: &str, why: &Error| {
+            if is_refusal(why) {
+                return;
+            }
             // Inside a transaction SQLite may fail a statement before it
             // asks: one that cannot run in a transaction, one about
             // something temporary that cannot exist here. Then the stock
-            // database fails it too.
+            // database fails it too, and with the same error.
             let stock = copy_of(&twin);
             stock.execute_batch("BEGIN").unwrap();
+            let there = stock.execute_batch(sql).err().map(|why| said_by_sqlite(&why));
+            let here = match why {
+                Error::Sqlite(why) => Some(said_by_sqlite(why)),
+                _ => None,
+            };
             assert!(
-                is_refusal(why) || stock.execute_batch(sql).is_err(),
-                "{policy:?}: `{sql}` {what}: {why}"
+                here.is_some() && here == there,
+                "{policy:?}: `{sql}` {what}: {why}, and on stock SQLite: {there:?}"
             );
         };
 
         for (sql, least) in &lines {
             let allowed = allows(policy, *least);
 
-            let closed = db.stats().pool_discarded;
-            let _ = base.read(|conn| conn.execute_batch(sql));
-            unchanged(&format!("a read of `{sql}`"));
             // A `read` has no transaction of the library's around it. One
             // that changed the schema, or left a transaction of its own
             // open, which a savepoint does, costs its connection: it is
@@ -729,22 +771,29 @@ fn a_statement_keeps_what_its_call_keeps_and_nothing_else() {
             let closes = allowed
                 && stock.execute_batch(sql).is_ok()
                 && (!stock.is_autocommit() || cookie(&stock) != before);
+
+            let closed = db.stats().pool_discarded;
+            let _ = base.read(|conn| conn.execute_batch(sql));
+            unchanged(&format!("a read of `{sql}`"), !closes);
             let closed_by_read = db.stats().pool_discarded - closed;
             assert_eq!(closed_by_read, u64::from(closes), "{policy:?}: a read of `{sql}`");
 
-            match base.apply(|tx| tx.execute_batch(sql)) {
+            let same_schema = match base.apply(|tx| tx.execute_batch(sql)) {
                 Ok(((), next)) => {
                     assert!(allowed, "{policy:?}: `{sql}` ran in apply");
                     let expected = copy_of(&twin);
                     expected.execute_batch(&format!("BEGIN; {sql}; COMMIT")).unwrap();
                     same(&format!("apply of `{sql}`"), &next, &expected);
+                    kept(&format!("apply of `{sql}`"), &next, &expected);
+                    cookie(&expected) == before
                 }
                 Err(why) => {
                     assert!(!allowed, "{policy:?}: `{sql}` in apply: {why}");
                     refused("in apply", sql, &why);
+                    true
                 }
-            }
-            unchanged(&format!("an apply of `{sql}`"));
+            };
+            unchanged(&format!("an apply of `{sql}`"), same_schema);
 
             for end in ["commit", "rollback", "drop"] {
                 let mut open = base.begin().unwrap();
@@ -773,15 +822,25 @@ fn a_statement_keeps_what_its_call_keeps_and_nothing_else() {
                 if writes {
                     both(AFTER);
                 }
-                match end {
+                // A transaction that is rolled back or dropped leaves its
+                // connection with the schema it had.
+                let same_schema = match end {
                     "commit" => {
                         let next = open.commit().unwrap();
                         same(&format!("a transaction with `{sql}`"), &next, &expected);
+                        kept(&format!("a transaction with `{sql}`"), &next, &expected);
+                        cookie(&expected) == before
                     }
-                    "rollback" => open.rollback(),
-                    _ => drop(open),
-                }
-                unchanged(&format!("a transaction with `{sql}`, then {end}"));
+                    "rollback" => {
+                        open.rollback();
+                        true
+                    }
+                    _ => {
+                        drop(open);
+                        true
+                    }
+                };
+                unchanged(&format!("a transaction with `{sql}`, then {end}"), same_schema);
             }
             assert_eq!(
                 db.stats().pool_discarded,

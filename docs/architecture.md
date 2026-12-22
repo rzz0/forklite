@@ -269,8 +269,8 @@ one, and what the tests answer to each.
   (`SQLITE_AUTH`, or "not authorized to use function") exactly where its
   line says (`sandbox.rs`). The same lines run through `apply` and on a
   transaction from `begin`: one that is not allowed fails there with the
-  refusal, or with an error stock SQLite gives the same statement inside a
-  transaction, as it does to `VACUUM`. Every function and every pragma of
+  refusal, or with the error, code and words, that stock SQLite gives the
+  same statement inside a transaction, as it does to `VACUUM`. Every function and every pragma of
   the engine is compiled under each preset and is allowed or refused as its
   list says. The ways SQL has to a file or to code are refused by name in
   `read`, fail in `apply` and `begin`, and reach nothing (`escape.rs`).
@@ -295,10 +295,14 @@ one, and what the tests answer to each.
 
 **What becomes of the connection?**
 
-- Held: the pooled read that follows each call, on the connection the call
-  gave back, shows the three plain tables of the fixture as the stock
-  database has them, which is where a transaction left open or a page left
-  in a cache would show. A refusal in `read`, `apply` or `begin`, a
+- Held: the pooled read that follows each call shows the three plain
+  tables of the fixture as the stock database has them. After a call that
+  left the schema as it was, that read is on the connection the call gave
+  back, which is where a transaction left open or a page left in a cache
+  would show: the counters of the pool say it opened none and reused one. A
+  call that changed the schema gives its connection back for the snapshot
+  it made. That snapshot is then read through the pool, on that connection
+  by the same counters, and holds what the stock database holds. A refusal in `read`, `apply` or `begin`, a
   transaction rolled back or dropped, and a statement stopped by the
   deadline cost no connection: the counters of the pool say one was opened
   and none closed. With a transaction that is abandoned and not rolled
