@@ -908,6 +908,30 @@ mod tests {
         assert_eq!(read_all(&b), vec![5u8; PAGE_SIZE + 10]);
     }
 
+    #[test]
+    fn an_offset_is_a_granule_and_a_place_inside_it() {
+        // Found by cargo-mutants: with `+` for `%` in `ByteOffset::within`
+        // the place is past the end of the granule, and a read or a write
+        // that started there copied nothing and never ended. Their loops
+        // now end whatever the place is; this says what it is.
+        let cases = [
+            (0, 0, 0),
+            (1, 0, 1),
+            (P - 1, 0, PAGE_SIZE - 1),
+            (P, 1, 0),
+            (P + 1, 1, 1),
+            (20_000 * P + 4_000, 20_000, 4_000),
+            (MAX_PAGES * P - 1, MAX_PAGES - 1, PAGE_SIZE - 1),
+            (u64::MAX, u64::MAX / P, PAGE_SIZE - 1),
+        ];
+        for (offset, granule, within) in cases {
+            let at = ByteOffset(offset);
+            assert_eq!((at.granule().0, at.within()), (granule, within), "offset {offset}");
+        }
+        assert_eq!(Granule(31).next().0, 32);
+        assert_eq!(Granule(u64::MAX).next().0, u64::MAX, "the last index has none after it");
+    }
+
     /// What `changed_pages` answers, and how many nodes it looked into to
     /// find it.
     fn changed(a: &PageTable, b: &PageTable) -> (Vec<u64>, usize) {
