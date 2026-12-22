@@ -191,6 +191,15 @@ schema off, nothing attachable (`SQLITE_LIMIT_ATTACHED` 0 and the two attach
 switches off), extension loading off, no worker threads, one value of at most
 64 MiB, and `query_only` under `ReadOnly`.
 
+A policy answers for `main` alone. The SQL of a call can attach nothing and
+make nothing temporary, and the rule for reads counts on there being neither,
+because SQLite does not always say which database a table it asks about is
+in. `on_connect` runs before the policy is in force, so when a connection is
+opened for a pooled call under a policy the library looks at what the hook
+left on it. With a database attached, or a temporary table, view or trigger,
+the call fails with `SQLITE_MISUSE` and the connection is closed. A fork
+carries no policy and is opened as the hook leaves it.
+
 A policy does not bound how long a statement runs. `Options::deadline`,
 hidden as well and independent of the policy, does: the time the SQL of one
 `apply` or `read` may take, and the SQL of a transaction from `begin` from

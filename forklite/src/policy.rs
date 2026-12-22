@@ -404,8 +404,9 @@ fn needs(asked: &AuthContext<'_>) -> Needs {
         AuthAction::Select | AuthAction::Recursive => Needs::Read,
         // Which database a table is in SQLite does not always say. It does
         // not have to: nothing can be attached and no temporary table can
-        // be made, so what is read is `main`, or the schema of `temp`,
-        // which is empty.
+        // be made, and a connection whose `on_connect` left either is not
+        // handed to a call (`refuse_what_the_hook_left` in `db.rs`). So
+        // what is read is `main`, or the schema of `temp`, which is empty.
         AuthAction::Read { table_name, .. } => {
             if among(PAGE_TABLES, table_name)
                 || (is_system(table_name) && !among(SYSTEM_TABLES, table_name))

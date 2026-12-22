@@ -898,6 +898,99 @@ fn a_connection_under_a_policy_is_set_against_sql_that_is_not_trusted() {
     assert_eq!(say(&trusted, "DELETE FROM f_data"), Said::Ran);
 }
 
+fn is_misuse_of_the_hook(why: &Error) -> bool {
+    matches!(why, Error::Sqlite(why)
+        if why.sqlite_error_code() == Some(ErrorCode::ApiMisuse)
+            && why.to_string().contains("`Options::on_connect` left"))
+}
+
+/// A policy answers for `main` alone, and the rule for reads counts on
+/// there being nothing else: SQLite does not always say which database a
+/// table it asks about is in. The SQL of a call can attach nothing and make
+/// nothing temporary, but the caller's `on_connect` runs before the policy
+/// is in force. A connection it left either on is not handed to a call.
+#[test]
+fn a_connection_the_hook_left_something_on_is_not_handed_out_under_a_policy() {
+    // What the hook leaves, and a statement that reads it.
+    let left: [(&str, &str, Option<&str>); 4] = [
+        (
+            "an attached database",
+            "ATTACH ':memory:' AS aux; CREATE TABLE aux.secret(x); \
+             INSERT INTO aux.secret VALUES ('kept')",
+            Some("SELECT x FROM aux.secret"),
+        ),
+        (
+            "a temporary table",
+            "CREATE TEMP TABLE secret(x); INSERT INTO secret VALUES ('kept')",
+            Some("SELECT x FROM secret"),
+        ),
+        (
+            "a temporary view",
+            "CREATE TEMP VIEW secret AS SELECT 'kept' AS x",
+            Some("SELECT x FROM secret"),
+        ),
+        (
+            "a temporary trigger",
+            "CREATE TEMP TRIGGER secret AFTER INSERT ON u BEGIN SELECT 1; END",
+            None,
+        ),
+    ];
+    let image = fixture(Options::default()).export_bytes();
+    let opened = |policy, setup: &'static str| {
+        let on_connect: forklite::ConnectHook = Arc::new(move |conn| conn.execute_batch(setup));
+        let db = Db::import_bytes(
+            &image,
+            Options { policy, on_connect: Some(on_connect), ..Options::default() },
+        )
+        .unwrap();
+        (db.head(), db)
+    };
+    let text = |sql: &'static str| {
+        move |conn: &Connection| conn.query_row(sql, [], |row| row.get::<_, String>(0))
+    };
+    for (what, setup, read) in left {
+        for policy in PRESETS {
+            let (base, db) = opened(policy, setup);
+            let said = base.read(count).unwrap_err();
+            assert!(is_misuse_of_the_hook(&said), "{policy:?}, {what}, read: {said}");
+            let said = base.apply(|tx| count(tx)).map(|(rows, _)| rows).unwrap_err();
+            assert!(is_misuse_of_the_hook(&said), "{policy:?}, {what}, apply: {said}");
+            let said = base.begin().unwrap_err();
+            assert!(is_misuse_of_the_hook(&said), "{policy:?}, {what}, begin: {said}");
+            if let Some(read) = read {
+                let said = base.read(text(read)).unwrap_err();
+                assert!(is_misuse_of_the_hook(&said), "{policy:?}, {what}: {said}");
+            }
+            // No connection was kept, and none was counted as opened.
+            let stats = db.stats();
+            assert_eq!((stats.pool_opened, stats.pooled_connections), (0, 0), "{policy:?}, {what}");
+            // A fork carries no policy: it is where the hook's own things
+            // are for the program that put them there.
+            let fork = base.fork().unwrap();
+            if let Some(read) = read {
+                assert_eq!(text(read)(fork.conn()).unwrap(), "kept", "{policy:?}, {what}");
+            }
+        }
+        // Without a policy the SQL is the caller's own, and reads what the
+        // caller's hook left, as it did before there were policies.
+        let (base, _db) = opened(Policy::Trusted, setup);
+        assert_eq!(base.read(count).unwrap(), 2, "{what}");
+        if let Some(read) = read {
+            assert_eq!(base.read(text(read)).unwrap(), "kept", "{what}");
+        }
+    }
+    // A hook that takes away what it made leaves nothing.
+    let tidy = "ATTACH ':memory:' AS aux; CREATE TEMP TABLE scratch(x); DROP TABLE scratch; \
+                DETACH aux";
+    for policy in PRESETS {
+        let (base, db) = opened(policy, tidy);
+        assert_eq!(base.read(count).unwrap(), 2, "{policy:?}");
+        assert_eq!(base.read(count).unwrap(), 2, "{policy:?}");
+        let stats = db.stats();
+        assert_eq!((stats.pool_opened, stats.pool_reused), (1, 1), "{policy:?}");
+    }
+}
+
 // ---------------------------------------------------------------------
 // Functions.
 

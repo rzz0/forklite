@@ -243,6 +243,12 @@ impl Fault {
 }
 
 /// What `OpenTransaction::commit` says of a transaction that has ended.
+/// What a pooled call says when the connection opened for it cannot carry
+/// the policy of its database.
+const HOOK_LEFT_STATE: &str = "`Options::on_connect` left an attached database or a temporary \
+    table, view or trigger on the connection, and a policy answers for `main` alone; a pooled \
+    connection under a policy can have neither";
+
 const TRANSACTION_ENDED: &str =
     "the transaction has ended: it was committed or rolled back before this call";
 
@@ -353,6 +359,12 @@ pub struct Options {
     /// [`Snapshot::begin`] may do; see [`Policy`]. The default asks
     /// nothing. `on_connect` runs before the policy is in force, and a
     /// [`Fork`] carries none.
+    ///
+    /// A policy answers for the database alone. Under one that asks,
+    /// `on_connect` must leave no database attached and no temporary
+    /// table, view or trigger: the SQL of every call would read them. A
+    /// pooled call on a connection that has either fails with SQLite's
+    /// `SQLITE_MISUSE`.
     ///
     /// Not part of the stable API.
     #[doc(hidden)]
@@ -774,13 +786,33 @@ impl Lease {
             return false;
         }
         // Temporary tables, views and triggers live in the connection.
-        let has_temp_objects = self.own.speak(|| {
-            self.conn
-                .prepare_cached("SELECT 1 FROM sqlite_temp_schema LIMIT 1")
-                .and_then(|mut stmt| stmt.exists([]))
-        });
-        matches!(has_temp_objects, Ok(false))
+        matches!(self.own.speak(|| has_temp_objects(&self.conn)), Ok(false))
     }
+}
+
+/// Whether `conn` has a temporary table, view or trigger.
+fn has_temp_objects(conn: &Connection) -> rusqlite::Result<bool> {
+    conn.prepare_cached("SELECT 1 FROM sqlite_temp_schema LIMIT 1")
+        .and_then(|mut stmt| stmt.exists([]))
+}
+
+/// Refuses a connection that is to carry a policy when the caller's
+/// `on_connect` left a database attached to it, or a temporary table, view
+/// or trigger on it.
+///
+/// A policy answers for `main` alone. The SQL of a call can attach nothing
+/// and make nothing temporary, and the rule for reads counts on there being
+/// neither: SQLite does not always say which database a table it asks about
+/// is in. What the hook put there the SQL of every call would read. Such a
+/// connection would not be kept by the pool either.
+fn refuse_what_the_hook_left(conn: &Connection) -> Result<(), Error> {
+    if raw::has_attached_database(conn) || has_temp_objects(conn)? {
+        return Err(Error::Sqlite(rusqlite::Error::SqliteFailure(
+            ffi::Error::new(ffi::SQLITE_MISUSE),
+            Some(HOOK_LEFT_STATE.to_owned()),
+        )));
+    }
+    Ok(())
 }
 
 struct Pool {
@@ -889,6 +921,9 @@ impl Shared {
         // included, was not asked about.
         let own = Own::default();
         let policy = self.opts.policy;
+        if policy.asks() {
+            refuse_what_the_hook_left(&conn)?;
+        }
         policy.harden(&conn)?;
         if policy.asks() && !self.opts.has(Fault::NoAuthorizer) {
             conn.authorizer(Some(policy.authorizer(own.clone())))?;
