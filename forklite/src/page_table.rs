@@ -166,6 +166,20 @@ impl Page {
 
 type Slot = Option<Arc<Page>>;
 
+#[cfg(test)]
+thread_local! {
+    /// Nodes that `Level::changed` looked into on this thread. The unit
+    /// tests read it to hold `PageTable::changed_pages` to what it says of
+    /// its cost, which no answer of it shows.
+    static VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts one node looked into, in the unit tests and nowhere else.
+fn visit() {
+    #[cfg(test)]
+    VISITED.with(|visited| visited.set(visited.get().saturating_add(1)));
+}
+
 /// One level of the radix tree. `BITS` is the number of page-index bits the
 /// whole node covers.
 trait Level: Clone {
@@ -182,6 +196,12 @@ trait Level: Clone {
     fn truncate(&mut self, keep: u64);
     /// Adds what this node owns exclusively. Only called on unshared nodes.
     fn collect(&self, stats: &mut TableStats);
+    /// Appends, in ascending order, the index of every granule that is not
+    /// one and the same granule here and in `other`, a node of another tree
+    /// at the same place. `first` is the index of the first granule this
+    /// node covers. With no `other`, that is every granule there is here.
+    /// A child both nodes share is not looked into.
+    fn changed(&self, other: Option<&Self>, first: u64, out: &mut Vec<u64>);
 }
 
 #[derive(Clone)]
@@ -217,6 +237,18 @@ impl Level for Leaf {
             if Arc::strong_count(page) == 1 {
                 // A count of granules in memory: it cannot reach usize::MAX.
                 stats.unique_pages = stats.unique_pages.saturating_add(1);
+            }
+        }
+    }
+
+    fn changed(&self, other: Option<&Self>, first: u64, out: &mut Vec<u64>) {
+        visit();
+        for (at, (mine, index)) in self.pages.iter().zip(first..).enumerate() {
+            let theirs = other.and_then(|other| other.pages[at].as_ref());
+            match (mine, theirs) {
+                (None, None) => {}
+                (Some(mine), Some(theirs)) if Arc::ptr_eq(mine, theirs) => {}
+                _ => out.push(index),
             }
         }
     }
@@ -279,6 +311,22 @@ impl<T: Level> Level for Inner<T> {
                 // A count of nodes in memory: it cannot reach usize::MAX.
                 stats.unique_nodes = stats.unique_nodes.saturating_add(1);
                 child.collect(stats);
+            }
+        }
+    }
+
+    fn changed(&self, other: Option<&Self>, first: u64, out: &mut Vec<u64>) {
+        visit();
+        // The index of the first granule of each child: they are as far
+        // apart as a child is wide.
+        let firsts = (first..).step_by(1 << T::BITS);
+        for (at, (mine, first)) in self.children.iter().zip(firsts).enumerate() {
+            let theirs = other.and_then(|other| other.children[at].as_ref());
+            match (mine, theirs) {
+                (None, None) => {}
+                (Some(mine), Some(theirs)) if Arc::ptr_eq(mine, theirs) => {}
+                (Some(mine), theirs) => mine.changed(theirs.map(Arc::as_ref), first, out),
+                (None, Some(theirs)) => theirs.changed(None, first, out),
             }
         }
     }
@@ -391,6 +439,28 @@ impl Root {
 
     fn ptr_eq(&self, other: &Root) -> bool {
         self.addr() == other.addr()
+    }
+
+    /// This tree under a root of the tallest kind, so that two trees of any
+    /// two heights can be walked side by side. A lower tree is the first
+    /// child of each level above it, which is also how `grow` makes a tree
+    /// taller: where one tree grew out of the other, the walk meets the
+    /// node they share.
+    ///
+    /// The result holds this root once more for as long as it lives.
+    fn tallest(&self) -> Arc<N7> {
+        fn over<T: Level>(node: Arc<T>) -> Arc<Inner<T>> {
+            Arc::new(Inner::with_first(node))
+        }
+        match self {
+            Root::L1(n) => over(over(over(over(over(over(n.clone())))))),
+            Root::L2(n) => over(over(over(over(over(n.clone()))))),
+            Root::L3(n) => over(over(over(over(n.clone())))),
+            Root::L4(n) => over(over(over(n.clone()))),
+            Root::L5(n) => over(over(n.clone())),
+            Root::L6(n) => over(n.clone()),
+            Root::L7(n) => n.clone(),
+        }
     }
 }
 
@@ -530,6 +600,33 @@ impl PageTable {
         }
         self.size = new_size;
         Ok(())
+    }
+
+    /// The indexes of the granules that are not one and the same granule in
+    /// both tables, in ascending order. An index is left out when the two
+    /// tables share the granule there, and when neither has one.
+    ///
+    /// Every granule whose bytes differ between the two files is in the
+    /// list. So is every granule written on either side since the two
+    /// tables last had it in common, whatever was written: a write that put
+    /// back the bytes that were there is still a write. The walk does not
+    /// look into a subtree the two tables share, so what it costs follows
+    /// what was written, not the size of the files.
+    ///
+    /// The sizes are not compared. A file that [`PageTable::truncate`] made
+    /// longer has no granule in the part it gained, and nothing is listed
+    /// for it.
+    ///
+    /// While the walk lasts, each of the two roots has one more holder: a
+    /// [`PageTable::stats`] taken on another thread in that time may count
+    /// less as held by one of these tables alone.
+    pub fn changed_pages(&self, other: &PageTable) -> Vec<u64> {
+        let mut changed = Vec::new();
+        if !self.root.ptr_eq(&other.root) {
+            let (ours, theirs) = (self.root.tallest(), other.root.tallest());
+            ours.changed(Some(&theirs), 0, &mut changed);
+        }
+        changed
     }
 
     /// Counts what this table owns exclusively. Walks only unshared nodes.
@@ -768,6 +865,145 @@ mod tests {
         assert_eq!(read_all(&b), vec![5u8; PAGE_SIZE + 10]);
     }
 
+    /// What `changed_pages` answers, and how many nodes it looked into to
+    /// find it.
+    fn changed(a: &PageTable, b: &PageTable) -> (Vec<u64>, usize) {
+        VISITED.with(|visited| visited.set(0));
+        let changed = a.changed_pages(b);
+        (changed, VISITED.with(std::cell::Cell::get))
+    }
+
+    /// The levels above a tree of `levels` levels that the walk passes
+    /// through on its way down from the tallest kind of root.
+    fn above(levels: usize) -> usize {
+        7 - levels
+    }
+
+    /// The nodes the walk looks into when one tree is a single leaf and the
+    /// other grew out of it to `levels` levels and then wrote one page far
+    /// from that leaf: one at each level above the leaf, where the two
+    /// trees have a node each, and the path from the root down to the page.
+    fn grown_from_a_leaf(levels: usize) -> usize {
+        6 + (levels - 1)
+    }
+
+    #[test]
+    fn tables_with_one_root_have_no_changed_page_and_nothing_is_walked() {
+        let mut a = PageTable::new();
+        assert_eq!(changed(&a, &a), (vec![], 0));
+        a.write_at(0, &vec![1u8; PAGE_SIZE * 600]).unwrap();
+        let mut b = a.clone();
+        assert_eq!(changed(&a, &b), (vec![], 0));
+        assert_eq!(changed(&b, &a), (vec![], 0));
+        // Longer by a hole, and still the same tree: sizes are not compared.
+        b.truncate(700 * P).unwrap();
+        assert!(!a.ptr_eq(&b));
+        assert_eq!(changed(&a, &b), (vec![], 0));
+    }
+
+    #[test]
+    fn a_written_page_is_the_one_reported_and_only_its_path_is_walked() {
+        // 2,000 pages: a root over two nodes over 63 leaves, three levels.
+        let mut a = PageTable::new();
+        a.write_at(0, &vec![1u8; PAGE_SIZE * 2_000]).unwrap();
+        let mut b = a.clone();
+        b.write_at(1_234 * P + 7, &[2]).unwrap();
+        let path = above(3) + 3;
+        assert_eq!(changed(&a, &b), (vec![1_234], path));
+        assert_eq!(changed(&b, &a), (vec![1_234], path));
+
+        // Three more, two of them in one leaf: two more leaves and one more
+        // node of the middle level are on the way.
+        for page in [3, 5, 1_999] {
+            b.write_at(page * P, &[2u8; PAGE_SIZE]).unwrap();
+        }
+        assert_eq!(changed(&a, &b), (vec![3, 5, 1_234, 1_999], path + 3));
+        assert_eq!(changed(&b, &a), (vec![3, 5, 1_234, 1_999], path + 3));
+    }
+
+    #[test]
+    fn a_write_of_the_bytes_that_were_there_is_reported() {
+        let mut a = PageTable::new();
+        a.write_at(0, &vec![1u8; PAGE_SIZE * 3]).unwrap();
+        let mut b = a.clone();
+        b.write_at(P, &[1u8; PAGE_SIZE]).unwrap();
+        b.write_at(2 * P + 9, &[1]).unwrap();
+        assert_eq!(read_all(&a), read_all(&b));
+        assert_eq!(changed(&a, &b).0, vec![1, 2]);
+    }
+
+    #[test]
+    fn trees_of_two_heights_meet_at_the_node_one_grew_from() {
+        // One leaf, and a clone of it that grows by two levels.
+        let mut low = PageTable::new();
+        low.write_at(0, &vec![1u8; PAGE_SIZE * 3]).unwrap();
+        let mut tall = low.clone();
+        let far = 20_000;
+        tall.write_at(far * P, &[2]).unwrap();
+        // No look into the leaf the two share.
+        assert_eq!(changed(&low, &tall), (vec![far], grown_from_a_leaf(3)));
+        assert_eq!(changed(&tall, &low), (vec![far], grown_from_a_leaf(3)));
+
+        // A write below the old end reaches into the shared leaf.
+        tall.write_at(2 * P, &[3]).unwrap();
+        assert_eq!(changed(&low, &tall).0, vec![2, far]);
+        assert_eq!(changed(&tall, &low).0, vec![2, far]);
+
+        // Cut back to the size it had: the page past it is gone, and the
+        // tree stays tall.
+        tall.truncate(3 * P).unwrap();
+        assert_eq!(changed(&low, &tall).0, vec![2]);
+        assert_eq!(changed(&tall, &low).0, vec![2]);
+    }
+
+    #[test]
+    fn a_page_only_one_table_has_is_reported_and_a_hole_is_not() {
+        let empty = PageTable::new();
+        let mut sparse = PageTable::new();
+        for page in [0, 1, 40, 5_000] {
+            sparse.write_at(page * P, &[9]).unwrap();
+        }
+        assert_eq!(changed(&empty, &sparse).0, vec![0, 1, 40, 5_000]);
+        assert_eq!(changed(&sparse, &empty).0, vec![0, 1, 40, 5_000]);
+
+        // Two tables that never had anything in common share no page, even
+        // where they hold the same bytes; where both have a hole there is
+        // nothing to report.
+        let mut other = PageTable::new();
+        for page in [1, 2, 5_000] {
+            other.write_at(page * P, &[9]).unwrap();
+        }
+        assert_eq!(changed(&sparse, &other).0, vec![0, 1, 2, 40, 5_000]);
+        assert_eq!(changed(&other, &sparse).0, vec![0, 1, 2, 40, 5_000]);
+    }
+
+    #[test]
+    fn a_cut_is_reported_page_by_page() {
+        let mut a = PageTable::new();
+        a.write_at(0, &vec![1u8; PAGE_SIZE * 70]).unwrap();
+        let mut b = a.clone();
+        // Inside page 66: its tail is zeroed on a copy, and three are gone.
+        b.truncate(66 * P + 10).unwrap();
+        assert_eq!(changed(&a, &b).0, vec![66, 67, 68, 69]);
+        assert_eq!(changed(&b, &a).0, vec![66, 67, 68, 69]);
+        // At the end of a page nothing is zeroed.
+        let mut c = a.clone();
+        c.truncate(68 * P).unwrap();
+        assert_eq!(changed(&a, &c).0, vec![68, 69]);
+        assert_eq!(changed(&b, &c).0, vec![66, 67]);
+    }
+
+    #[test]
+    fn the_last_page_of_the_largest_file_has_its_own_index() {
+        let mut a = PageTable::new();
+        a.write_at(0, &[1]).unwrap();
+        let mut b = a.clone();
+        b.write_at(MAX_PAGES * P - 1, &[1]).unwrap();
+        // Six levels reach the limit.
+        assert_eq!(changed(&a, &b), (vec![MAX_PAGES - 1], grown_from_a_leaf(6)));
+        assert_eq!(changed(&b, &a), (vec![MAX_PAGES - 1], grown_from_a_leaf(6)));
+    }
+
     #[derive(Debug, Clone)]
     enum Op {
         Write { table: usize, offset: u64, data: Vec<u8> },
@@ -826,6 +1062,16 @@ mod tests {
         model[offset as usize..end].copy_from_slice(data);
     }
 
+    /// The bytes of a page of a file as `changed_pages` compares them: what
+    /// the file holds there, and zeros from its end to the end of the page.
+    fn model_page(model: &[u8], page: usize) -> [u8; PAGE_SIZE] {
+        let from = (page * PAGE_SIZE).min(model.len());
+        let to = (from + PAGE_SIZE).min(model.len());
+        let mut bytes = [0; PAGE_SIZE];
+        bytes[..to - from].copy_from_slice(&model[from..to]);
+        bytes
+    }
+
     /// Under Miri: a few cases, and no file of earlier failures, which Miri
     /// does not let a test open.
     fn config() -> ProptestConfig {
@@ -846,27 +1092,49 @@ mod tests {
             let mut tables: Vec<PageTable> = (0..TABLES).map(|_| PageTable::new()).collect();
             let mut models: Vec<Vec<u8>> = vec![Vec::new(); TABLES];
             for op in ops {
-                match op {
+                let touched = match op {
                     Op::Write { table, offset, data } => {
                         tables[table].write_at(offset, &data).unwrap();
                         model_write(&mut models[table], offset, &data);
+                        table
                     }
                     Op::Truncate { table, size } => {
                         tables[table].truncate(size).unwrap();
                         models[table].resize(size as usize, 0);
+                        table
                     }
                     Op::Fork { src, dst } => {
                         tables[dst] = tables[src].clone();
                         models[dst] = models[src].clone();
+                        dst
                     }
                     Op::Reset { table } => {
                         tables[table] = PageTable::new();
                         models[table] = Vec::new();
+                        table
                     }
-                }
+                };
                 for (table, model) in tables.iter().zip(&models) {
                     prop_assert_eq!(table.size(), model.len() as u64);
                     prop_assert!(table.to_bytes() == *model, "contents diverged from model");
+                }
+                // A page whose bytes differ in two files is one that
+                // `changed_pages` reports, and it reports each page once,
+                // in order, whichever table is asked. Checked for the table
+                // the operation changed against each of the others.
+                let (a, model_a) = (&tables[touched], &models[touched]);
+                for (b, model_b) in tables.iter().zip(&models) {
+                    let changed = a.changed_pages(b);
+                    prop_assert!(changed.windows(2).all(|pair| pair[0] < pair[1]));
+                    prop_assert_eq!(&changed, &b.changed_pages(a));
+                    let pages = model_a.len().max(model_b.len()).div_ceil(PAGE_SIZE);
+                    for page in 0..pages {
+                        prop_assert!(
+                            model_page(model_a, page) == model_page(model_b, page)
+                                || changed.binary_search(&(page as u64)).is_ok(),
+                            "page {} differs and is not reported", page
+                        );
+                    }
                 }
             }
         }

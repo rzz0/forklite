@@ -17,6 +17,10 @@
 //!   nodes must fall by exactly what its `stats` said.
 //! - `ptr_eq`: true for a table and its clone, and never true of two tables
 //!   that differ.
+//! - `changed_pages`: for every two tables, exactly the pages that are not
+//!   one page in the two models. That is every page whose bytes differ, no
+//!   page that neither side wrote since the two were one, and none at all
+//!   for a table and its clone.
 //! - Reads into a buffer that is not zero, so that a hole has to be written
 //!   as zeros and bytes past the end have to be left alone.
 //!
@@ -118,6 +122,25 @@ impl Model {
     /// Pages no other model holds.
     fn unique_pages(&self) -> usize {
         self.pages.values().filter(|page| Rc::strong_count(page) == 1).count()
+    }
+
+    /// The pages that are not one and the same page here and in `other`:
+    /// one model has a page the other lacks, or each has its own.
+    fn changed_pages(&self, other: &Model) -> Vec<u64> {
+        let indexes: BTreeSet<u64> = self.pages.keys().chain(other.pages.keys()).copied().collect();
+        indexes
+            .into_iter()
+            .filter(|index| match (self.pages.get(index), other.pages.get(index)) {
+                (Some(ours), Some(theirs)) => !Rc::ptr_eq(ours, theirs),
+                _ => true,
+            })
+            .collect()
+    }
+
+    /// The bytes of a page as a file holds them: zeros where it has no
+    /// page.
+    fn bytes_of(&self, index: u64) -> [u8; PAGE_SIZE] {
+        self.pages.get(&index).map_or([0; PAGE_SIZE], |page| **page)
     }
 
     fn same_as(&self, other: &Model) -> bool {
@@ -307,7 +330,29 @@ impl World {
                 prop_assert_eq!(read(table, start, 9), model.read(start, 9), "at {}", start);
             }
             for (other_at, other) in self.tables.iter().enumerate() {
+                let other_model = &self.models[other_at];
+                let changed = table.changed_pages(other);
+                prop_assert_eq!(
+                    &changed,
+                    &model.changed_pages(other_model),
+                    "pages changed between tables {} and {}",
+                    at,
+                    other_at
+                );
+                // What the model's answer means for the bytes: a page that
+                // is not reported holds the same bytes in both files.
+                for index in model.pages.keys().chain(other_model.pages.keys()) {
+                    prop_assert!(
+                        changed.binary_search(index).is_ok()
+                            || model.bytes_of(*index) == other_model.bytes_of(*index),
+                        "page {} differs between tables {} and {} and is not reported",
+                        index,
+                        at,
+                        other_at
+                    );
+                }
                 if table.ptr_eq(other) {
+                    prop_assert!(changed.is_empty(), "a table and its clone have changed pages");
                     prop_assert!(
                         model.same_as(&self.models[other_at]),
                         "tables {} and {} are ptr_eq and differ",
