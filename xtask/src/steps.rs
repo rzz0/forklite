@@ -312,6 +312,8 @@ pub fn all() -> Vec<Step> {
                     "--test",
                     "policy",
                     "--test",
+                    "sandbox",
+                    "--test",
                     "model",
                     "--test",
                     "model_concurrent",
