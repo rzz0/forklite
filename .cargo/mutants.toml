@@ -1,0 +1,17 @@
+# cargo-mutants, as `cargo xtask mutants` runs it on the page table.
+#
+# A mutant matched here is not run. The run fails for a mutant that no test
+# notices and for one whose tests do not end, so this list is where a change
+# that cannot be told apart by a test is written down, with the reason. A
+# line is added only for that: a mutant a test could catch gets the test.
+exclude_re = [
+    # `Root::cover` asks `grow` for one more level until the tree is tall
+    # enough. A `grow` that says it added a level and added none is asked
+    # for ever: every test that writes hangs, which is noticed, and which
+    # the tool counts as a timeout and not as a caught mutant.
+    "replace Root::grow -> bool with true",
+    # `read_at` copies while something is left to copy. With the condition
+    # negated a read copies nothing, which the tests catch, and a read of no
+    # bytes never returns, which hangs them before they can say so.
+    "delete ! in PageTable::read_at",
+]

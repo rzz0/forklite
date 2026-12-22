@@ -29,6 +29,14 @@ macro_rules! cargo_deny {
     };
 }
 
+/// The version of cargo-mutants that `mutants` runs, named here and nowhere
+/// else. The command installs it when it is not there.
+macro_rules! cargo_mutants {
+    () => {
+        "27.1.0"
+    };
+}
+
 #[cfg(test)]
 pub const MSRV: &str = msrv!();
 const SANITIZER_TARGET: &str = "x86_64-unknown-linux-gnu";
@@ -56,12 +64,23 @@ pub enum Mode {
     /// where a crate comes from, and two versions of one crate. It reads the
     /// advisory database from the network.
     Deny,
+    /// Every change cargo-mutants can make to the page table, each against
+    /// the tests of the page table. One that no test notices fails the run.
+    Mutants,
 }
 
 impl Mode {
     #[cfg(test)]
-    pub const ALL: [Mode; 7] =
-        [Mode::Fast, Mode::Full, Mode::Msrv, Mode::Miri, Mode::Asan, Mode::Tsan, Mode::Deny];
+    pub const ALL: [Mode; 8] = [
+        Mode::Fast,
+        Mode::Full,
+        Mode::Msrv,
+        Mode::Miri,
+        Mode::Asan,
+        Mode::Tsan,
+        Mode::Deny,
+        Mode::Mutants,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -72,6 +91,7 @@ impl Mode {
             Mode::Asan => "asan",
             Mode::Tsan => "tsan",
             Mode::Deny => "deny",
+            Mode::Mutants => "mutants",
         }
     }
 
@@ -403,6 +423,50 @@ pub fn all() -> Vec<Step> {
             ]),
             modes: &[Mode::Deny],
         },
+        Step {
+            // Does nothing when this version is already installed. A first
+            // install compiles the tool, which takes minutes.
+            name: "mutants-tool",
+            action: command(&[
+                "cargo",
+                "install",
+                "cargo-mutants",
+                "--locked",
+                "--version",
+                cargo_mutants!(),
+            ]),
+            modes: &[Mode::Mutants],
+        },
+        Step {
+            // The page table is the one file where every mutant is asked
+            // for: it is safe Rust with a model beside it, and its tests run
+            // in seconds. The tests after `--` are its unit tests and the
+            // model; `.cargo/mutants.toml` lists the mutants left out and
+            // says why each changes nothing a test could see. The tool exits
+            // with 0 only when no mutant was missed and none timed out.
+            name: "mutants-page-table",
+            action: command(&[
+                "cargo",
+                "mutants",
+                "--package",
+                "forklite",
+                "--file",
+                "forklite/src/page_table.rs",
+                "--output",
+                "target",
+                "--no-shuffle",
+                "--jobs",
+                "2",
+                "--colors",
+                "never",
+                "--",
+                "--locked",
+                "--lib",
+                "--test",
+                "page_table_model",
+            ]),
+            modes: &[Mode::Mutants],
+        },
     ]
 }
 
@@ -493,7 +557,7 @@ mod tests {
                 assert!(why.contains(mode.name()) && why.contains(os), "{why}");
             }
         }
-        for mode in [Mode::Fast, Mode::Full, Mode::Msrv, Mode::Miri, Mode::Deny] {
+        for mode in [Mode::Fast, Mode::Full, Mode::Msrv, Mode::Miri, Mode::Deny, Mode::Mutants] {
             assert!(mode.unsupported("windows", "x86_64").is_none(), "{}", mode.name());
         }
     }
