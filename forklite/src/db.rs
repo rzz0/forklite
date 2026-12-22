@@ -249,6 +249,10 @@ const HOOK_LEFT_STATE: &str = "`Options::on_connect` left an attached database o
     table, view or trigger on the connection, and a policy answers for `main` alone; a pooled \
     connection under a policy can have neither";
 
+/// What a pooled call says when the connection opened for it does not keep
+/// what is temporary where the quota of its database counts it.
+const HOOK_MOVED_TEMP: &str = "`Options::on_connect` changed `temp_store`, and with     `Options::quota_pages` a pooled connection keeps what is temporary in files, where it is     counted";
+
 const TRANSACTION_ENDED: &str =
     "the transaction has ended: it was committed or rolled back before this call";
 
@@ -435,6 +439,10 @@ pub struct Options {
     /// - `SAVEPOINT` is refused with SQLite's `SQLITE_AUTH`, under every
     ///   [`Policy`]. Each open savepoint keeps in SQLite's memory the pages
     ///   changed since it, and nothing bounds how many are nested.
+    /// - [`Options::on_connect`] runs within the count of the call a
+    ///   connection is opened for: a hook that allocates more than the
+    ///   limit fails that call with `SQLITE_FULL`. A hook that changes
+    ///   `temp_store` fails it with `SQLITE_MISUSE`.
     ///
     /// This bounds the pages the library keeps for a call. It does not
     /// bound the memory of the process. SQLite's own memory is not counted:
@@ -445,7 +453,8 @@ pub struct Options {
     /// each. A file whose pages are smaller than 4 KiB can pass the limit
     /// by one page when it is cut. Under [`Policy::Trusted`] the SQL of a
     /// call can set `temp_store` back, and what is temporary then leaves
-    /// the count.
+    /// the count for the rest of that call; its connection is closed and
+    /// serves no other.
     ///
     /// Not part of the stable API.
     #[doc(hidden)]
@@ -804,8 +813,24 @@ fn open_connection(
     ))?;
     if let Some(hook) = &opts.on_connect {
         hook(&conn)?;
+        // The hook is the caller's, and so is the setting, but for a
+        // connection with a quota: what is temporary would leave the count.
+        if slot.is_some() && !temp_is_in_files(&conn)? {
+            return Err(Error::Sqlite(rusqlite::Error::SqliteFailure(
+                ffi::Error::new(ffi::SQLITE_MISUSE),
+                Some(HOOK_MOVED_TEMP.to_owned()),
+            )));
+        }
     }
     Ok((conn, file, id))
+}
+
+/// Whether `conn` keeps what is temporary in files (`PRAGMA temp_store`
+/// says 1), which for a pooled connection are files of the library.
+fn temp_is_in_files(conn: &Connection) -> rusqlite::Result<bool> {
+    conn.prepare_cached("PRAGMA temp_store")
+        .and_then(|mut stmt| stmt.query_row([], |row| row.get::<_, i64>(0)))
+        .map(|setting| setting == 1)
 }
 
 /// A connection borrowed from the pool for one `apply` or `read`.
@@ -894,7 +919,13 @@ impl Lease {
             return false;
         }
         // Temporary tables, views and triggers live in the connection.
-        matches!(self.own.speak(|| has_temp_objects(&self.conn)), Ok(false))
+        if !matches!(self.own.speak(|| has_temp_objects(&self.conn)), Ok(false)) {
+            return false;
+        }
+        // And so does the setting a quota counts on, which a trusted call
+        // can change: the call after it would have nothing temporary
+        // counted.
+        self.slot.is_none() || matches!(self.own.speak(|| temp_is_in_files(&self.conn)), Ok(true))
     }
 }
 
@@ -1036,16 +1067,53 @@ impl Shared {
         // Before the connection, so that it is dropped after it on every
         // way out of this function.
         let slot = match self.opts.quota_pages {
-            Some(_) => Some(vfs::Slot::take().map_err(|rc| {
-                Error::Sqlite(rusqlite::Error::SqliteFailure(
-                    ffi::Error::new(rc),
-                    Some("could not register a forklite VFS for a connection".to_owned()),
-                ))
-            })?),
+            Some(quota) => {
+                let slot = vfs::Slot::take().map_err(|rc| {
+                    Error::Sqlite(rusqlite::Error::SqliteFailure(
+                        ffi::Error::new(rc),
+                        Some("could not register a forklite VFS for a connection".to_owned()),
+                    ))
+                })?;
+                // The count of the call starts before its connection is
+                // opened. The caller's `on_connect` runs in the opening,
+                // and what it allocates is the call's: a VFS that served
+                // another connection comes with that one's limit, and a new
+                // one with none.
+                slot.budget().begin(quota);
+                Some(slot)
+            }
             None => None,
         };
-        let (mut conn, file, _) =
-            open_connection(snapshot.table.clone(), &self.opts, slot.as_ref())?;
+        let (conn, file, own, clock) = match self.connect(snapshot, slot.as_ref()) {
+            Ok(connected) => connected,
+            Err(e) => {
+                // The call ends here, with no connection. It had a quota
+                // all the same, and may have met it in `on_connect`.
+                self.account(slot.as_ref());
+                return Err(e);
+            }
+        };
+        self.pool.opened.fetch_add(1, Ordering::Relaxed);
+        Ok(Lease {
+            conn,
+            file,
+            schema_id: Some(snapshot.schema_id),
+            cookie: schema_cookie(&snapshot.table),
+            own,
+            clock,
+            slot,
+        })
+    }
+
+    /// Opens a connection on `snapshot` for a pooled call, and puts on it
+    /// what a pooled connection carries: the policy, and the clock of the
+    /// deadline.
+    fn connect(
+        &self,
+        snapshot: &Snapshot,
+        slot: Option<&vfs::Slot>,
+    ) -> Result<(Connection, Arc<ForkFile>, Own, Clock), Error> {
+        let (mut conn, file, _) = open_connection(snapshot.table.clone(), &self.opts, slot)?;
         // From here on SQLite asks the policy about every statement it
         // compiles on this connection, but for those the library says are
         // its own. What `open_connection` ran, the caller's `on_connect`
@@ -1077,24 +1145,15 @@ impl Shared {
             )?;
             clock.set(budget);
         }
-        self.pool.opened.fetch_add(1, Ordering::Relaxed);
-        let lease = Lease {
-            conn,
-            file,
-            schema_id: Some(snapshot.schema_id),
-            cookie: schema_cookie(&snapshot.table),
-            own,
-            clock,
-            slot,
-        };
-        lease.count_from_here(self.opts.quota_pages);
-        Ok(lease)
+        Ok((conn, file, own, clock))
     }
 
-    /// Adds what the call a lease served did with its page quota to what
-    /// `Stats` reports. Once for each call, when the call is over.
-    fn account(&self, lease: &Lease) {
-        let Some(slot) = &lease.slot else {
+    /// Adds what a call did with its page quota to what `Stats` reports.
+    /// Once for each call, when the call is over, with the VFS its
+    /// connection was opened on: the budget is read before another
+    /// connection can be given it.
+    fn account(&self, slot: Option<&vfs::Slot>) {
+        let Some(slot) = slot else {
             return;
         };
         let spent = slot.budget().spent();
@@ -1108,7 +1167,7 @@ impl Shared {
     /// Returns a connection for reuse, or closes it if it is not clean.
     fn checkin(&self, lease: Lease) {
         let _probe = probe::span(Phase::Checkin);
-        self.account(&lease);
+        self.account(lease.slot.as_ref());
         if self.pool.capacity == 0 {
             return;
         }
@@ -1157,7 +1216,7 @@ impl Shared {
             // lease, which closes the connection, and that ends the
             // transaction and keeps nothing of it.
             Err(_) => {
-                self.account(&lease);
+                self.account(lease.slot.as_ref());
                 if self.pool.capacity > 0 {
                     self.pool.discarded.fetch_add(1, Ordering::Relaxed);
                 }

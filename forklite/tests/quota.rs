@@ -20,12 +20,16 @@
 //!   from its start to its end, and the next call has all of its own.
 //! - **What is temporary is counted,** and only under a quota is it in
 //!   files; and savepoints are refused only under a quota.
+//! - **Nothing of a connection is outside the count:** not what
+//!   `on_connect` allocates as it is opened, not the files SQLite's worker
+//!   threads write, and not a connection that a hook or a call before told
+//!   to keep what is temporary in memory.
 //!
 //! The counters are process-wide, so the tests of this file run one at a
 //! time.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use forklite::page_table::live_pages;
 use forklite::rusqlite::backup::Backup;
@@ -581,6 +585,133 @@ fn a_sort_on_worker_threads_stays_within_the_quota() {
         let (_db, head) = open(&image, options(Some(64), 8, policy));
         let asked = head.read(|conn| conn.execute_batch("PRAGMA threads=4"));
         assert!(asked.is_err_and(|e| is_denied(&e)), "{policy:?} lets a call ask for threads");
+    }
+}
+
+/// The options of `options`, with a hook that runs `sql` on every
+/// connection the database opens for a pooled call.
+fn with_hook(quota: Option<u64>, policy: Policy, sql: &'static str) -> Options {
+    Options {
+        on_connect: Some(Arc::new(move |conn| conn.execute_batch(sql))),
+        ..options(quota, 8, policy)
+    }
+}
+
+fn is_misuse(e: &Error) -> bool {
+    matches!(
+        e,
+        Error::Sqlite(rusqlite::Error::SqliteFailure(f, _)) if f.code == ErrorCode::ApiMisuse
+    )
+}
+
+/// `Options::on_connect` runs when a connection is opened, which is inside
+/// the call the connection is opened for. What it allocates is that
+/// call's: a connection is not opened with room the call does not have.
+#[test]
+fn what_on_connect_allocates_is_within_the_quota_of_the_call() {
+    let _alone = alone();
+    let image = image();
+    let seeded = held(&twin());
+    // A connection with a quota far above what follows is opened and
+    // closed first, so that the next one is given what this one used and
+    // not something new.
+    let (wide, head) = open(&image, options(Some(1 << 20), 8, Policy::Trusted));
+    head.read(|conn| conn.execute_batch(BIG_TEMP)).unwrap();
+    drop((head, wide));
+
+    // A hook that makes a temporary table of some 1,300 pages.
+    let (db, head) = open(&image, with_hook(Some(64), Policy::Trusted, BIG_TEMP));
+    let before = live_pages();
+    for call in 1..=3_u64 {
+        let (seen, most) = watching(|| head.read(|conn| rows_of(conn, SEEN)));
+        let what = format!("call {call}");
+        assert!(seen.is_err_and(full), "{what}: the hook does not fit in the quota");
+        let over = u64::try_from(most.saturating_sub(before)).unwrap();
+        assert!(over <= 64, "{what}: {over} pages alive beyond the snapshot");
+        assert_eq!(live_pages(), before, "{what}: the connection is closed");
+        // Each call that had no connection is a call that was refused.
+        let stats = db.stats();
+        assert_eq!((stats.quota_peak_pages, stats.quota_refused), (64, call), "{what}");
+        assert_eq!((stats.pool_opened, stats.pooled_connections), (0, 0), "{what}");
+    }
+    assert_eq!(held_by(&head), seeded);
+
+    // With room for the hook, the call has what the hook left of its
+    // quota: one such table is some 1,300 pages, and two are some 2,000.
+    let (db, head) = open(&image, with_hook(Some(1536), Policy::Trusted, BIG_TEMP));
+    let before = live_pages();
+    let (seen, most) = watching(|| {
+        head.read(|conn| {
+            let made: i64 = conn.query_row("SELECT count(*) FROM temp.x", [], |r| r.get(0))?;
+            assert_eq!(made, 4000);
+            conn.execute_batch("CREATE TEMP TABLE y AS SELECT * FROM temp.x")
+        })
+    });
+    assert!(seen.is_err_and(full), "two such tables do not fit in 1,536 pages");
+    let over = u64::try_from(most.saturating_sub(before)).unwrap();
+    assert!(over <= 1536, "{over} pages alive beyond the snapshot");
+    let stats = db.stats();
+    assert_eq!((stats.quota_peak_pages, stats.quota_refused), (1536, 1));
+    // What the hook wrote is in the count of the call: every page the
+    // call held was written at least once.
+    assert!(stats.quota_written_pages >= 1536, "{stats:?}");
+    assert_eq!((stats.pool_opened, stats.pool_discarded), (1, 1), "{stats:?}");
+    assert_eq!(live_pages(), before);
+    assert_eq!(held_by(&head), seeded);
+}
+
+/// A quota counts what is temporary because it is in files. A hook that
+/// sends it back to memory is refused, and so is every call that would
+/// have run on its connection; a call that does it loses the connection.
+#[test]
+fn what_is_temporary_stays_in_files_under_a_quota() {
+    let _alone = alone();
+    let image = image();
+    const TO_MEMORY: &str = "PRAGMA temp_store=MEMORY";
+    for policy in [Policy::Trusted, Policy::ReadOnly, Policy::Dml, Policy::DmlDdl] {
+        let (db, head) = open(&image, with_hook(Some(64), policy, TO_MEMORY));
+        let before = live_pages();
+        for _ in 0..2 {
+            let sorted = head.read(|conn| conn.execute_batch(BIG_SORT));
+            let e = sorted.expect_err("a sort ran on a connection that counts nothing temporary");
+            assert!(is_misuse(&e), "{policy:?}: {e}");
+            assert!(e.to_string().contains("temp_store"), "{policy:?}: {e}");
+        }
+        let stats = db.stats();
+        assert_eq!((stats.pool_opened, stats.pooled_connections), (0, 0), "{policy:?}");
+        assert_eq!(live_pages(), before, "{policy:?}");
+        // Without a quota the setting is the caller's to make.
+        let (_db, head) = open(&image, with_hook(None, policy, TO_MEMORY));
+        head.read(|conn| conn.execute_batch(BIG_SORT)).unwrap();
+        // And a hook that names the setting a quota needs changes nothing.
+        let (_db, head) = open(&image, with_hook(Some(64), policy, "PRAGMA temp_store=FILE"));
+        assert!(head.read(|conn| conn.execute_batch(BIG_SORT)).is_err_and(full), "{policy:?}");
+    }
+
+    // A trusted call can make the setting too. What it runs afterwards is
+    // its own affair, and the call after it is not served by a connection
+    // that counts nothing temporary.
+    let (db, head) = open(&image, options(Some(64), 8, Policy::Trusted));
+    let before = db.stats();
+    head.read(|conn| conn.execute_batch(TO_MEMORY)).unwrap();
+    let after = db.stats();
+    assert_eq!(after.pool_discarded - before.pool_discarded, 1, "the connection was kept");
+    assert_eq!(after.pooled_connections, 0);
+    let (setting, sorted) = head
+        .read(|conn| {
+            let setting: i64 = conn.query_row("PRAGMA temp_store", [], |row| row.get(0))?;
+            Ok((setting, conn.execute_batch(BIG_SORT).is_err_and(|e| is_full(&e))))
+        })
+        .unwrap();
+    assert_eq!((setting, sorted), (1, true), "FILE, and a sort that is counted");
+    // A policy refuses the pragma, so there the call cannot.
+    for policy in [Policy::ReadOnly, Policy::Dml, Policy::DmlDdl] {
+        let (_db, head) = open(&image, options(Some(64), 8, policy));
+        let asked = head.read(|conn| conn.execute_batch(TO_MEMORY));
+        assert!(
+            asked.is_err_and(|e| is_denied(&e)),
+            "{policy:?} lets a call move what is temporary"
+        );
     }
 }
 
