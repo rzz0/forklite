@@ -5,10 +5,12 @@ use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::Duration;
 
 use parking_lot::Mutex;
 use rusqlite::{Connection, OpenFlags, TransactionState, ffi};
 
+use crate::deadline::{self, Clock};
 use crate::diff::{self, Diff};
 use crate::ffi::conn as raw;
 use crate::ffi::vfs::{self, ForkFile};
@@ -355,6 +357,19 @@ pub struct Options {
     /// Not part of the stable API.
     #[doc(hidden)]
     pub policy: Policy,
+    /// How long the SQL of one [`Snapshot::apply`] or [`Snapshot::read`]
+    /// may run, and the SQL of one transaction from [`Snapshot::begin`]
+    /// from the moment it is handed out. The statement that is running
+    /// when the time is up fails with SQLite's `SQLITE_INTERRUPT`, and so
+    /// does each statement the call runs after it; the call then ends as it
+    /// does on any other error of its SQL. The time the library takes to
+    /// commit or to roll back is not counted, and neither is time the
+    /// caller's own code spends outside SQLite, which nothing here can
+    /// stop. `None`, the default, is no deadline. A [`Fork`] has none.
+    ///
+    /// Not part of the stable API.
+    #[doc(hidden)]
+    pub deadline: Option<Duration>,
     /// Experiment switches; leave at the default. Present only with the
     /// cargo feature `experimental`.
     #[cfg(feature = "experimental")]
@@ -429,6 +444,7 @@ impl Default for Options {
             pool_size: 16,
             on_connect: None,
             policy: Policy::Trusted,
+            deadline: None,
             #[cfg(feature = "experimental")]
             experiment: Experiment::default(),
             #[cfg(feature = "experimental")]
@@ -450,6 +466,7 @@ impl fmt::Debug for Options {
             .field("pool_size", &self.pool_size)
             .field("on_connect", &self.on_connect.as_ref().map(|_| "set"))
             .field("policy", &self.policy)
+            .field("deadline", &self.deadline)
             .field("experiment", &self.experiment())
             .field("fault", &self.fault())
             .field("sqlite_version", &self.sqlite_version())
@@ -697,6 +714,9 @@ struct Lease {
     /// Says to the authorizer of `conn`, when it has one, that a statement
     /// is the library's own.
     own: Own,
+    /// Says to the progress handler of `conn`, when it has one, when the
+    /// call this lease serves runs out of time.
+    clock: Clock,
 }
 
 impl Lease {
@@ -856,6 +876,10 @@ impl Shared {
                 raw::clear_last_insert_rowid(&lease.conn);
             }
             self.pool.reused.fetch_add(1, Ordering::Relaxed);
+            // The time of the call starts here, when the connection is its.
+            if let Some(budget) = self.opts.deadline {
+                lease.clock.set(budget);
+            }
             return Ok(lease);
         }
         let (mut conn, file, _) = open_connection(snapshot.table.clone(), &self.opts)?;
@@ -869,6 +893,21 @@ impl Shared {
         if policy.asks() && !self.opts.has(Fault::NoAuthorizer) {
             conn.authorizer(Some(policy.authorizer(own.clone())))?;
         }
+        // SQLite asks the clock as a statement runs, and stops the
+        // statement when the clock says the time of its call is up. The
+        // time is for the SQL of the call. A statement of the library's own
+        // is never stopped: a commit or a rollback that was would leave
+        // the transaction open, and the look at `sqlite_temp_schema` would
+        // cost the pool the connection.
+        let clock = Clock::new();
+        if let Some(budget) = self.opts.deadline {
+            let (speaker, handlers) = (own.clone(), clock.clone());
+            conn.progress_handler(
+                deadline::EVERY,
+                Some(move || !speaker.is_speaking() && handlers.is_up()),
+            )?;
+            clock.set(budget);
+        }
         self.pool.opened.fetch_add(1, Ordering::Relaxed);
         Ok(Lease {
             conn,
@@ -876,6 +915,7 @@ impl Shared {
             schema_id: Some(snapshot.schema_id),
             cookie: schema_cookie(&snapshot.table),
             own,
+            clock,
         })
     }
 
