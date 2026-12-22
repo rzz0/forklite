@@ -370,6 +370,72 @@ fn a_database_is_copied_into_a_fork_with_the_backup_api() -> Result<(), Error> {
     Ok(())
 }
 
+/// A file of the disk as SQLite takes it in a URI, with the VFS of the
+/// operating system named: a statement on a fork opens files with the
+/// fork's VFS unless told otherwise.
+fn uri_on_disk(path: &std::path::Path) -> String {
+    let path = path.to_str().expect("a temporary path that is text").replace('\\', "/");
+    let path = path.replace('%', "%25").replace(' ', "%20").replace('#', "%23").replace('?', "%3f");
+    let vfs = if cfg!(windows) { "win32" } else { "unix" };
+    format!("file:///{}?vfs={vfs}", path.trim_start_matches('/'))
+}
+
+fn cannot_open<T>(result: rusqlite::Result<T>) -> bool {
+    matches!(
+        result,
+        Err(rusqlite::Error::SqliteFailure(e, _)) if e.code == rusqlite::ErrorCode::CannotOpen
+    )
+}
+
+/// What the README says of `ATTACH` and `VACUUM INTO`, held to it.
+#[test]
+fn a_file_of_the_disk_is_reached_by_a_uri_and_not_by_a_plain_path() -> Result<(), Error> {
+    let dir = std::env::temp_dir();
+    let other = dir.join(format!("forklite-attach-{}.db", std::process::id()));
+    let copy = dir.join(format!("forklite-vacuum-{}.db", std::process::id()));
+    std::fs::remove_file(&other).ok();
+    std::fs::remove_file(&copy).ok();
+    Connection::open(&other)?.execute_batch("CREATE TABLE h(x); INSERT INTO h VALUES (7);")?;
+    let plain = |path: &std::path::Path| path.to_str().expect("a path that is text").to_owned();
+
+    let (_db, base) = seeded(10)?;
+    let fork = base.fork()?;
+    let conn = fork.conn();
+
+    // A plain path is opened with the VFS of the fork, which has no such
+    // file: on a fork, and on a pooled connection.
+    assert!(cannot_open(conn.execute("ATTACH DATABASE ?1 AS other", [plain(&other)])));
+    assert!(cannot_open(conn.execute("VACUUM INTO ?1", [plain(&copy)])));
+    assert!(!copy.exists());
+    let pooled = base.read(|conn| conn.execute("ATTACH DATABASE ?1 AS other", [plain(&other)]));
+    let Err(Error::Sqlite(refused)) = pooled else { panic!("a plain path was attached") };
+    assert!(cannot_open::<()>(Err(refused)));
+
+    // What holds no file attaches as in any SQLite.
+    conn.execute_batch(
+        "ATTACH ':memory:' AS mem; DETACH mem; ATTACH '' AS scratch; DETACH scratch;",
+    )?;
+
+    // The URI names the operating system's VFS, and the file is read and
+    // written.
+    conn.execute("ATTACH DATABASE ?1 AS other", [uri_on_disk(&other)])?;
+    assert_eq!(conn.query_row("SELECT x FROM other.h", [], |row| row.get::<_, i64>(0))?, 7);
+    conn.execute_batch("INSERT INTO other.h SELECT COUNT(*) FROM t; DETACH other;")?;
+    conn.execute("VACUUM INTO ?1", [uri_on_disk(&copy)])?;
+    drop(fork);
+
+    let sum = |path: &std::path::Path, sql: &str| -> rusqlite::Result<i64> {
+        Connection::open(path)?.query_row(sql, [], |row| row.get(0))
+    };
+    let written = sum(&other, "SELECT SUM(x) FROM h");
+    let copied = sum(&copy, "SELECT COUNT(*) FROM t");
+    std::fs::remove_file(&other).ok();
+    std::fs::remove_file(&copy).ok();
+    assert_eq!(written?, 17);
+    assert_eq!(copied?, 10);
+    Ok(())
+}
+
 #[test]
 fn json_and_fts5_work_through_the_vfs() -> Result<(), Error> {
     let db = Db::new(Options::default())?;
