@@ -174,27 +174,45 @@ class Harness:
         self.nodes.append((snapshot, twin))
         self.verify(len(self.nodes) - 1)
 
-    def whole_script(self, parent, rng):
-        """A script in one call. SQLite stops a script at its first error
-        and the call then keeps nothing, so it must fail exactly when some
-        statement failed on the twin."""
+    def one_transaction(self, parent, rng):
+        """A script in one transaction on a pooled connection, in each of
+        its three forms."""
         work = script(rng)
         snapshot, parent_twin = self.nodes[parent]
         twin = deep_copy(parent_twin)
         twin.execute("BEGIN")
         expected = [ran(twin.execute, sql, sqlite3.Error) for sql in work]
         twin.execute("COMMIT")
-        try:
-            child = snapshot.executescript(";".join(work))
-        except forklite.SqliteError:
-            child = None
-        if (child is not None) != all(expected):
-            said = "succeeded" if child else "failed"
-            self.fail(f"executescript {said}, the twin did not: {work}")
-        if child is None:
-            self.verify(parent)
+        form = self.step % 3
+        if form == 0:
+            with snapshot.begin() as tx:
+                outcome = [ran(tx.execute, sql, forklite.SqliteError) for sql in work]
+            child = tx.snapshot
+        elif form == 1:
+            tx = snapshot.begin()
+            outcome = [ran(tx.execute, sql, forklite.SqliteError) for sql in work]
+            child = tx.commit()
         else:
-            self.add(child, twin)
+            # The whole script in one call. SQLite stops a script at its
+            # first error and the call then keeps nothing, so it must fail
+            # exactly when some statement failed on the twin, and only a
+            # script that ran to its end has a child to compare.
+            try:
+                child = snapshot.executescript(";".join(work))
+            except forklite.SqliteError:
+                child = None
+            if (child is not None) != all(expected):
+                said = "succeeded" if child else "failed"
+                self.fail(f"executescript {said}, the twin did not: {work}")
+            if child is None:
+                self.verify(parent)
+                return
+            outcome = expected
+        for sql, ours, theirs in zip(work, outcome, expected):
+            if ours != theirs:
+                said = "succeeded" if ours else "failed"
+                self.fail(f"`{sql}` {said} here but not on the twin")
+        self.add(child, twin)
 
     def one_by_one(self, parent, rng):
         """Each statement in a call and a transaction of its own. One that
@@ -244,10 +262,29 @@ class Harness:
             self.add(child, twin)
 
     def discarded_work(self, parent, rng):
-        """A read discards what it writes, and so leaves its snapshot."""
+        """Work that is thrown away leaves its snapshot as it was."""
+        work = script(rng)
         snapshot, _ = self.nodes[parent]
-        for sql in script(rng):
-            ran(snapshot.query, sql, forklite.SqliteError)
+        form = self.step % 4
+        if form == 0:
+            tx = snapshot.begin()
+            for sql in work:
+                ran(tx.execute, sql, forklite.SqliteError)
+            tx.rollback()
+        elif form == 1:
+            with pytest.raises(ZeroDivisionError):
+                with snapshot.begin() as tx:
+                    for sql in work:
+                        ran(tx.execute, sql, forklite.SqliteError)
+                    raise ZeroDivisionError
+        elif form == 2:
+            tx = snapshot.begin()
+            for sql in work:
+                ran(tx.execute, sql, forklite.SqliteError)
+            del tx  # dropped with neither a commit nor a rollback
+        else:
+            for sql in work:
+                ran(snapshot.query, sql, forklite.SqliteError)  # a read discards what it writes
         self.verify(parent)
 
     def reload(self, parent):
@@ -279,7 +316,9 @@ def explore(seed, rows, steps, max_nodes, **options):
     twin.execute("BEGIN")
     assert all(ran(twin.execute, sql, sqlite3.Error) for sql in setup)
     twin.execute("COMMIT")
-    old = db.promote(db.head.executescript(";".join(setup)))
+    with db.head.begin() as tx:
+        assert all(ran(tx.execute, sql, forklite.SqliteError) for sql in setup)
+    old = db.promote(tx.snapshot)
     assert old.query("SELECT count(*) FROM sqlite_schema") == [(0,)]
 
     h = Harness(seed, options, db.head, twin)
@@ -289,7 +328,7 @@ def explore(seed, rows, steps, max_nodes, **options):
         parent = rng.randrange(len(h.nodes))
         pick = rng.randrange(100)
         if pick < 30:
-            h.whole_script(parent, rng)
+            h.one_transaction(parent, rng)
         elif pick < 55:
             h.one_by_one(parent, rng)
         elif pick < 65:
@@ -355,6 +394,14 @@ def test_a_cached_statement_sees_columns_added_since_it_was_compiled():
     assert child.query(read) == [(1, 2, 7)]
     assert child.query_dicts(read) == [{"id": 1, "v": 2, "extra": 7}]
     assert child.query_dicts(read + " WHERE id = 0") == []
+    # And inside one transaction, where the statement is compiled before
+    # the schema changes and stepped after.
+    with base.begin() as tx:
+        assert tx.query(read) == [(1, 2)]
+        tx.execute("ALTER TABLE t ADD COLUMN other TEXT DEFAULT 'x'")
+        assert tx.query(read) == [(1, 2, "x")]
+        assert tx.query_dicts(read) == [{"id": 1, "v": 2, "other": "x"}]
+    assert tx.snapshot.query(read) == [(1, 2, "x")]
     # And back, on the same connection.
     assert base.query(read) == [(1, 2)]
     assert base.query_dicts(read) == [{"id": 1, "v": 2}]
