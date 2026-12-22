@@ -288,17 +288,33 @@ fn forks_match_deep_copies_on_a_multi_level_tree() {
 /// The long run: 64 seeds of 160 steps each, spread over all cores. Every
 /// step runs at least one random script against a fork and its twin.
 /// Run with `cargo test --test differential -- --ignored`.
+///
+/// The seeds are 1000 to 1063 unless `FORKLITE_FIRST_SEED` names another
+/// first one, which is how a scheduled run covers new ground. The run prints
+/// the seeds it takes, a failure names its own, and that number in
+/// `FORKLITE_FIRST_SEED` runs it again.
 #[test]
 #[ignore = "takes minutes; run explicitly"]
 fn ten_thousand_random_steps() {
-    let next = std::sync::atomic::AtomicU64::new(1_000);
+    let first = match std::env::var("FORKLITE_FIRST_SEED") {
+        Ok(text) => match text.parse::<u64>() {
+            Ok(first) => first,
+            Err(why) => panic!("FORKLITE_FIRST_SEED is `{text}`, which is not a seed: {why}"),
+        },
+        Err(_) => 1_000,
+    };
+    let Some(end) = first.checked_add(64) else {
+        panic!("FORKLITE_FIRST_SEED is {first}, which leaves no room for 64 seeds");
+    };
+    println!("seeds {first} to {}", end - 1);
+    let next = std::sync::atomic::AtomicU64::new(first);
     let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
     std::thread::scope(|scope| {
         for _ in 0..workers {
             scope.spawn(|| {
                 loop {
                     let seed = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if seed >= 1_064 {
+                    if seed >= end {
                         break;
                     }
                     let opts = Options {
