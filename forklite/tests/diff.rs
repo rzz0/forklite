@@ -12,10 +12,26 @@
 //! updated, no more and no fewer, and the keys of the first that the second
 //! has not must be its deleted keys.
 //!
-//! The random SQL is that of `common`, which makes tables of every shape
-//! the diff tells apart. The cases written by hand are for what a random
-//! script does not write: values that differ in type alone or in the eyes
-//! of a collation, names that need quoting, a column called `rowid`.
+//! The random SQL is that of `common`, which makes tables of three shapes:
+//! with a rowid, with an integer key and none, and with no key at all.
+//!
+//! **Keys read from the schema.** Those three are all told apart by an
+//! integer. A second kind of tree is of tables the diff has to read more of
+//! the schema for: a generated column that took a name of the rowid, a
+//! primary key whose collation is not that of its column, a key of two
+//! fields, of any type, of names that need quotes. For each, this file
+//! declares the fields of the key, their order and their collations, and
+//! asks SQLite for none of it. From the rows of the two twins and that
+//! declaration it works out, with no SQL, what the diff has to say, and it
+//! applies the diff to a stock copy of the first twin, finding each row
+//! under the declared collation, which must then hold what the second
+//! holds.
+//!
+//! The cases written by hand are for what a random script does not write,
+//! and say what is inserted, deleted and updated one row at a time: values
+//! that differ in type alone or in the eyes of a collation, a key that
+//! changed its case, names that need quoting, a column called `rowid`, two
+//! text encodings.
 
 mod common;
 mod seeds;
@@ -302,10 +318,391 @@ fn explore(seed: u64, rows: u64, steps: u64) {
     }
 }
 
+// ---------------------------------------------------------------------
+// Tables whose key has to be read from the schema.
+
+/// One field of a key: its name, and the collation the table tells two
+/// values of it apart by.
+struct Field {
+    name: &'static str,
+    collation: &'static str,
+}
+
+const fn field(name: &'static str, collation: &'static str) -> Field {
+    Field { name, collation }
+}
+
+/// A table the scripts of `common` do not make, and what this file says of
+/// it. Nothing here is asked of SQLite: an oracle that read the key from
+/// the schema would find it the way the diff does, and be wrong with it.
+struct Shape {
+    name: &'static str,
+    create: &'static str,
+    /// What tells one row from another, in the order of the key.
+    key: &'static [Field],
+    /// Whether that is the rowid, under the one name the columns left free.
+    by_rowid: bool,
+    /// The columns that are stored, in their order. The scripts write the
+    /// `values` to the first, and every table has an `n` and a `v`.
+    columns: &'static [&'static str],
+    values: &'static [&'static str],
+}
+
+/// Texts that are one key or several, as the collation has it.
+const TEXTS: &[&str] = &["'a'", "'A'", "'b'", "'B'", "'ab'", "'aB'", "'a '", "'A '", "''", "' '"];
+/// For a column without a type: 1 and 1.0 are one key, and neither is '1'
+/// or the blob of the same byte.
+const MIXED: &[&str] = &["1", "1.0", "'1'", "x'31'", "2", "'2'", "1.5", "'a'", "'A'", "0"];
+const REALS: &[&str] = &["1", "1.5", "2", "0", "-1", "1e300", "-7", "0.1", "3", "4"];
+
+const SHAPES: &[Shape] = &[
+    // A generated column, which `pragma_table_info` does not list, has
+    // taken the first name of the rowid.
+    Shape {
+        name: "g1",
+        create: "CREATE TABLE g1(k TEXT, n INTEGER, v TEXT, \
+                 rowid INT GENERATED ALWAYS AS (n % 3) VIRTUAL)",
+        key: &[field("_rowid_", "BINARY")],
+        by_rowid: true,
+        columns: &["k", "n", "v"],
+        values: TEXTS,
+    },
+    // A stored one has, and a column the second: one name is left.
+    Shape {
+        name: "g2",
+        create: "CREATE TABLE g2(k TEXT, n INTEGER, v TEXT, _rowid_ TEXT, \
+                 rowid INT GENERATED ALWAYS AS (n + 1) STORED)",
+        key: &[field("oid", "BINARY")],
+        by_rowid: true,
+        columns: &["k", "n", "v", "_rowid_"],
+        values: TEXTS,
+    },
+    // The column takes 'a' and 'A' for one text and the key does not.
+    Shape {
+        name: "c1",
+        create: "CREATE TABLE c1(k TEXT COLLATE NOCASE, n INTEGER, v TEXT, \
+                 PRIMARY KEY (k COLLATE BINARY)) WITHOUT ROWID",
+        key: &[field("k", "BINARY")],
+        by_rowid: false,
+        columns: &["k", "n", "v"],
+        values: TEXTS,
+    },
+    // The other way round, in the second field of the key, with a
+    // generated column that is no part of a row.
+    Shape {
+        name: "c2",
+        create: "CREATE TABLE c2(k TEXT, n INTEGER, v TEXT, \
+                 g INT GENERATED ALWAYS AS (n * 2) STORED, \
+                 PRIMARY KEY (n, k COLLATE NOCASE)) WITHOUT ROWID",
+        key: &[field("n", "BINARY"), field("k", "NOCASE")],
+        by_rowid: false,
+        columns: &["k", "n", "v"],
+        values: TEXTS,
+    },
+    // Two collations that are neither the binary one, and a key kept in
+    // descending order.
+    Shape {
+        name: "c3",
+        create: "CREATE TABLE c3(k TEXT COLLATE RTRIM, n INTEGER, v TEXT, \
+                 PRIMARY KEY (k COLLATE NOCASE DESC, n)) WITHOUT ROWID",
+        key: &[field("k", "NOCASE"), field("n", "BINARY")],
+        by_rowid: false,
+        columns: &["k", "n", "v"],
+        values: TEXTS,
+    },
+    // A key of any type.
+    Shape {
+        name: "m1",
+        create: "CREATE TABLE m1(k, n INTEGER, v TEXT, PRIMARY KEY (k)) WITHOUT ROWID",
+        key: &[field("k", "BINARY")],
+        by_rowid: false,
+        columns: &["k", "n", "v"],
+        values: MIXED,
+    },
+    Shape {
+        name: "r1",
+        create: "CREATE TABLE r1(k REAL, n INTEGER, v TEXT, PRIMARY KEY (k)) WITHOUT ROWID",
+        key: &[field("k", "BINARY")],
+        by_rowid: false,
+        columns: &["k", "n", "v"],
+        values: REALS,
+    },
+    // A primary key with a collation on a table that has a rowid: the rows
+    // are told apart by the rowid, and the key is a column like the others.
+    Shape {
+        name: "p1",
+        create: "CREATE TABLE p1(k TEXT COLLATE NOCASE PRIMARY KEY, n INTEGER, v TEXT)",
+        key: &[field("rowid", "BINARY")],
+        by_rowid: true,
+        columns: &["k", "n", "v"],
+        values: TEXTS,
+    },
+    // Names that need quotes.
+    Shape {
+        name: "we ird",
+        create: "CREATE TABLE \"we ird\"(\"k y\" TEXT COLLATE NOCASE, n INTEGER, v TEXT, \
+                 PRIMARY KEY (\"k y\" COLLATE BINARY, n)) WITHOUT ROWID",
+        key: &[field("k y", "BINARY"), field("n", "BINARY")],
+        by_rowid: false,
+        columns: &["k y", "n", "v"],
+        values: TEXTS,
+    },
+];
+
+/// One write to one of those tables.
+fn write_to_a_shape(rng: &mut Rng) -> String {
+    let shape = &SHAPES[rng.below(SHAPES.len() as u64) as usize];
+    let (t, k) = (quoted(shape.name), quoted(shape.columns[0]));
+    let value = shape.values[rng.below(shape.values.len() as u64) as usize];
+    let (n, m, r, v) = (rng.below(4), 2 + rng.below(3), rng.below(3), rng.below(1_000));
+    match rng.below(10) {
+        0..=3 => {
+            let verb = if rng.chance(33) { "REPLACE" } else { "INSERT OR IGNORE" };
+            format!("{verb} INTO {t}({k}, n, v) VALUES ({value}, {n}, 'v{v}')")
+        }
+        4 | 5 => format!("UPDATE {t} SET v = 'v{v}' WHERE n % {m} = {r}"),
+        6 => {
+            // The same key for one collation, and another for the next.
+            let other = match rng.below(5) {
+                0 => format!("upper({k})"),
+                1 => format!("lower({k})"),
+                2 => format!("{k} || ' '"),
+                3 => format!("trim({k})"),
+                _ => value.to_owned(),
+            };
+            format!("UPDATE OR IGNORE {t} SET {k} = {other} WHERE n % {m} = {r}")
+        }
+        7 => format!("UPDATE OR IGNORE {t} SET n = n + 1 WHERE {k} = {value}"),
+        8 => format!("DELETE FROM {t} WHERE n % {m} = {r}"),
+        _ => format!("DELETE FROM {t} WHERE {k} = {value}"),
+    }
+}
+
+/// A row of a stock database: the values of its key, and of its columns.
+type Row = (Vec<Value>, Vec<Value>);
+
+fn rows_of(conn: &Connection, shape: &Shape) -> Vec<Row> {
+    let key: Vec<String> = shape.key.iter().map(|field| quoted(field.name)).collect();
+    let columns: Vec<String> = shape.columns.iter().map(|column| quoted(column)).collect();
+    let sql =
+        format!("SELECT {}, {} FROM {}", key.join(", "), columns.join(", "), quoted(shape.name));
+    values(conn, &sql)
+        .into_iter()
+        .map(|mut key| {
+            let columns = key.split_off(shape.key.len());
+            (key, columns)
+        })
+        .collect()
+}
+
+/// Whether a key takes two values of one of its fields for one. Written
+/// here and not asked of SQLite: numbers by their value, texts by the
+/// collation, and nothing of one type is something of another.
+fn one_value(a: &Value, b: &Value, collation: &str) -> bool {
+    match (a, b) {
+        (Value::Text(a), Value::Text(b)) => match collation {
+            "BINARY" => a == b,
+            "NOCASE" => a.eq_ignore_ascii_case(b),
+            "RTRIM" => a.trim_end_matches(' ') == b.trim_end_matches(' '),
+            other => panic!("no collation {other} in these tables"),
+        },
+        (Value::Integer(a), Value::Integer(b)) => a == b,
+        (Value::Real(a), Value::Real(b)) => a == b,
+        (Value::Integer(i), Value::Real(r)) | (Value::Real(r), Value::Integer(i)) => {
+            *i as f64 == *r
+        }
+        (Value::Blob(a), Value::Blob(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn one_key(shape: &Shape, a: &[Value], b: &[Value]) -> bool {
+    shape.key.iter().zip(a.iter().zip(b)).all(|(field, (a, b))| one_value(a, b, field.collation))
+}
+
+/// What a diff says of one table: the keys that are gone, and the rows that
+/// are new and that changed, each with its key.
+#[derive(Debug, Default, PartialEq)]
+struct Changes {
+    deleted: BTreeSet<String>,
+    inserted: BTreeSet<String>,
+    updated: BTreeSet<String>,
+}
+
+fn shown(key: &[Value], values: &[Value]) -> String {
+    format!("{key:?} {values:?}")
+}
+
+/// What the diff has to say of a table, from the rows of the two twins and
+/// the key this file declares, with no SQL.
+fn by_hand(shape: &Shape, before: &[Row], after: &[Row]) -> Changes {
+    let mut out = Changes::default();
+    for (key, values) in after {
+        let was: Vec<&Row> = before.iter().filter(|(old, _)| one_key(shape, old, key)).collect();
+        match was.as_slice() {
+            [] => {
+                out.inserted.insert(shown(key, values));
+            }
+            // Changed if a value is of another type or not the same to
+            // the byte, as the two print.
+            [(_, old)] => {
+                if format!("{old:?}") != format!("{values:?}") {
+                    out.updated.insert(shown(key, values));
+                }
+            }
+            _ => panic!("{}: {key:?} is the key of {} rows", shape.name, was.len()),
+        }
+    }
+    for (key, _) in before {
+        if !after.iter().any(|(new, _)| one_key(shape, key, new)) {
+            out.deleted.insert(format!("{key:?}"));
+        }
+    }
+    out
+}
+
+fn said(table: &TableDiff) -> Changes {
+    let rows = |rows: &[DiffRow]| rows.iter().map(|row| shown(&row.key, &row.values)).collect();
+    Changes {
+        deleted: table.deleted.iter().map(|key| format!("{key:?}")).collect(),
+        inserted: rows(&table.inserted),
+        updated: rows(&table.updated),
+    }
+}
+
+/// Makes a table of `conn`, a stock database that holds what the first
+/// snapshot held, hold what the second held. A row is found by the key as
+/// it is declared here, each field under its collation: the diff gives the
+/// names of the key, and how the key compares is the caller's to know.
+fn reapply(conn: &Connection, shape: &Shape, table: &TableDiff) {
+    let name = quoted(shape.name);
+    let found: Vec<String> = shape
+        .key
+        .iter()
+        .enumerate()
+        .map(|(i, field)| {
+            format!("{} = ?{} COLLATE {}", quoted(field.name), i + 1, field.collation)
+        })
+        .collect();
+    let mut delete =
+        conn.prepare(&format!("DELETE FROM {name} WHERE {}", found.join(" AND "))).unwrap();
+    for key in table.deleted.iter().chain(table.updated.iter().map(|row| &row.key)) {
+        assert_eq!(delete.execute(params_from_iter(key)).unwrap(), 1, "{name}: {key:?}");
+    }
+    let mut into: Vec<String> = Vec::new();
+    if shape.by_rowid {
+        into.push(quoted(shape.key[0].name));
+    }
+    into.extend(shape.columns.iter().map(|column| quoted(column)));
+    let mut insert = conn
+        .prepare(&format!(
+            "INSERT INTO {name}({}) VALUES ({})",
+            into.join(", "),
+            vec!["?"; into.len()].join(", ")
+        ))
+        .unwrap();
+    for row in table.inserted.iter().chain(&table.updated) {
+        let key = if shape.by_rowid { &row.key[..] } else { &[][..] };
+        insert.execute(params_from_iter(key.iter().chain(&row.values))).unwrap();
+    }
+}
+
+fn sorted(rows: &[Row]) -> Vec<String> {
+    let mut out: Vec<String> = rows.iter().map(|(key, values)| shown(key, values)).collect();
+    out.sort();
+    out
+}
+
+/// Checks the diff from node `from` to node `to` of a tree of those tables.
+fn check_shapes(seed: u64, nodes: &[Node], from: usize, to: usize) {
+    let what = format!("seed {seed}, from node {from} to node {to}");
+    let (first, second) = (&nodes[from], &nodes[to]);
+    let diff = first.snapshot.diff(&second.snapshot).unwrap();
+    assert!(diff.schema_removed.is_empty() && diff.schema_added.is_empty(), "{what}: {diff:?}");
+
+    let copy = deep_copy(&first.twin);
+    let mut in_the_diff = 0;
+    for shape in SHAPES {
+        let what = format!("{what}, table {}", shape.name);
+        let (before, after) = (rows_of(&first.twin, shape), rows_of(&second.twin, shape));
+        let expected = by_hand(shape, &before, &after);
+        if let Some(table) = diff.tables.iter().find(|table| table.name == shape.name) {
+            in_the_diff += 1;
+            let key: Vec<&str> = shape.key.iter().map(|field| field.name).collect();
+            assert_eq!(table.key, key, "{what}");
+            assert_eq!(table.columns, shape.columns, "{what}");
+            let listed = table.deleted.len() + table.inserted.len() + table.updated.len();
+            let distinct =
+                expected.deleted.len() + expected.inserted.len() + expected.updated.len();
+            assert_eq!(said(table), expected, "{what}");
+            assert_eq!(listed, distinct, "{what}: a row is told twice");
+            assert!(listed > 0, "{what}: a table with nothing to say");
+            reapply(&copy, shape, table);
+        } else {
+            assert_eq!(Changes::default(), expected, "{what}: not in the diff");
+        }
+        assert_eq!(sorted(&rows_of(&copy, shape)), sorted(&after), "{what}: after the diff");
+    }
+    assert_eq!(diff.tables.len(), in_the_diff, "{what}: {diff:?}");
+    assert_eq!(integrity(&copy).unwrap(), "ok", "{what}");
+}
+
+/// Grows a tree of snapshots of those tables, as `explore` does of the
+/// tables of `common`, and checks the diff of pairs of them.
+fn explore_shapes(seed: u64, steps: u64) {
+    let mut rng = Rng(seed);
+    let db = Db::new(Options::default()).unwrap();
+    let twin = Connection::open_in_memory().unwrap();
+    let setup: Vec<String> = SHAPES.iter().map(|shape| shape.create.to_owned()).collect();
+    assert!(run(&twin, &setup).iter().all(|ok| *ok));
+    let (made, root) = db.head().apply(|tx| Ok(run(tx, &setup))).unwrap();
+    assert!(made.iter().all(|ok| *ok));
+
+    let mut nodes = vec![Node { snapshot: root, twin }];
+    for _ in 0..steps {
+        let parent = rng.below(nodes.len() as u64) as usize;
+        let twin = deep_copy(&nodes[parent].twin);
+        let work: Vec<String> = (0..1 + rng.below(8)).map(|_| write_to_a_shape(&mut rng)).collect();
+        let snapshot = if rng.chance(70) {
+            twin.execute_batch("BEGIN").unwrap();
+            let expected = run(&twin, &work);
+            twin.execute_batch("COMMIT").unwrap();
+            let (outcome, snapshot) =
+                nodes[parent].snapshot.apply(|tx| Ok(run(tx, &work))).unwrap();
+            assert_eq!(outcome, expected, "seed {seed}");
+            snapshot
+        } else {
+            // On a fork, and now and then with a VACUUM, which gives the
+            // tables that have no key of their own new rowids.
+            let fork = nodes[parent].snapshot.fork().unwrap();
+            assert_eq!(run(fork.conn(), &work), run(&twin, &work), "seed {seed}");
+            if rng.chance(30) {
+                fork.conn().execute_batch("VACUUM").unwrap();
+                twin.execute_batch("VACUUM").unwrap();
+            }
+            fork.into_snapshot().unwrap()
+        };
+        nodes.push(Node { snapshot, twin });
+        let child = nodes.len() - 1;
+        check_shapes(seed, &nodes, parent, child);
+        check_shapes(seed, &nodes, child, parent);
+        let (one, other) =
+            (rng.below(nodes.len() as u64) as usize, rng.below(nodes.len() as u64) as usize);
+        check_shapes(seed, &nodes, one, other);
+    }
+}
+
 #[test]
 fn a_diff_applied_to_the_first_gives_the_second_and_agrees_with_except() {
     for seed in 1..=12 {
         explore(seed, 150, 40);
+    }
+}
+
+#[test]
+fn a_diff_of_tables_of_more_shapes_is_what_their_declared_keys_say() {
+    for seed in 1..=20 {
+        explore_shapes(seed, 40);
     }
 }
 
@@ -320,7 +717,10 @@ fn the_same_on_tables_of_several_levels() {
 #[ignore = "takes a minute; run explicitly"]
 fn many_trees() {
     let first = seeds::first_seed(2_000);
-    seeds::on_each_seed(first, |seed| explore(seed, 150, 60));
+    seeds::on_each_seed(first, |seed| {
+        explore(seed, 150, 60);
+        explore_shapes(seed, 60);
+    });
 }
 
 // ---------------------------------------------------------------------
