@@ -80,8 +80,10 @@ fn line(fault: Fault) -> (usize, Catcher) {
 /// The library with something taken away that the model has to notice: a
 /// name, the settings that take it away, and the cases it may survive.
 fn broken() -> Vec<(String, Options, u32)> {
-    let sound =
-        Experiment { cache_reset: CacheReset::Counter, schema_identity: SchemaIdentity::Lineage };
+    let sound = Experiment {
+        cache_reset: CacheReset::FileControl,
+        schema_identity: SchemaIdentity::Lineage,
+    };
     let mode = |experiment| Options { experiment, ..Options::default() };
     let mut out = vec![
         (

@@ -182,7 +182,9 @@ compares, some of them incorrect on purpose, are behind the cargo feature
 
 ## Upgrading SQLite
 
-Cache invalidation depends on how SQLite's pager revalidates its cache. After
+Connection reuse depends in part on behaviour SQLite does not document: when
+it keeps a parsed schema and when it reads the file again
+([docs/correctness.md](docs/correctness.md), assumptions A1 to A3). After
 changing the `rusqlite` or `libsqlite3-sys` version, run every suite above.
 
 ## Benchmarks

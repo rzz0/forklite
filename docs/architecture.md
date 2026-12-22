@@ -89,11 +89,14 @@ flowchart TD
 file holds no lock, it is in autocommit mode, no statement is running, and it
 has no attached database and no temporary objects. Otherwise it is closed.
 
-**Page cache.** SQLite revalidates its page cache when a connection goes from
-no lock to a shared lock, by reading 16 bytes at offset 24 of the file. After
-a connection is re-pointed, the VFS answers the next such read with a value
-that cannot match, and SQLite drops its cache. The official
-`SQLITE_FCNTL_RESET_CACHE` does the same at the same speed.
+**Page cache.** After a connection is re-pointed, the library purges its
+page cache with `SQLITE_FCNTL_RESET_CACHE`, the file control SQLite documents
+for that. Up to 0.1.1 the library used another way, which passes the same
+tests at the same speed: SQLite revalidates its page cache when a connection
+goes from no lock to a shared lock, by reading 16 bytes at offset 24 of the
+file, and the VFS answered the next such read with a value that cannot match.
+That way rests on how the pager is written and not on anything SQLite
+documents, so it is now only one of the variants the test matrix compares.
 
 **Schema.** Dropping the page cache does not make SQLite parse the schema
 again; it keeps the schema it parsed until it sees another schema cookie, and
