@@ -97,6 +97,11 @@ pub enum CacheReset {
 /// without the feature `experimental`.
 const DEFAULT_CACHE_RESET: CacheReset = CacheReset::FileControl;
 
+/// The message of the error a call gets when SQLite did not purge the cache
+/// of the connection it was about to reuse.
+const PURGE_REFUSED: &str = "SQLite did not purge the page cache of a reused connection \
+     (SQLITE_FCNTL_RESET_CACHE); the connection was closed";
+
 /// How a reused connection is kept from using a schema it parsed from a
 /// different snapshot. Experiment switch, not part of the API.
 #[doc(hidden)]
@@ -198,13 +203,18 @@ pub enum Fault {
     /// `apply` and `read` open a connection every time and never take one
     /// from the pool. The answers stay right; only the cost changes.
     OpenEveryTime,
+    /// The purge of a reused connection's cache is answered as a SQLite
+    /// that does not know `SQLITE_FCNTL_RESET_CACHE` answers it. Nothing is
+    /// taken away here: the library has to refuse the connection, so every
+    /// reuse fails with an error and no stale page is served.
+    PurgeRefused,
 }
 
 #[cfg(feature = "experimental")]
 impl Fault {
     /// Every variant, in the order of the declaration. `tests/faults.rs`
     /// fails when one is missing.
-    pub const ALL: [Fault; 9] = [
+    pub const ALL: [Fault; 10] = [
         Fault::None,
         Fault::DirtyConnection,
         Fault::StaleRowid,
@@ -214,6 +224,7 @@ impl Fault {
         Fault::ForkKeepsSchemaId,
         Fault::FreezeInTransaction,
         Fault::OpenEveryTime,
+        Fault::PurgeRefused,
     ];
 }
 
@@ -627,8 +638,20 @@ impl Shared {
                 let _probe = probe::span(Phase::CacheReset);
                 // The lease is idle, so no transaction is open and SQLite
                 // does purge the cache.
-                let rc = raw::reset_page_cache(&lease.conn);
-                debug_assert_eq!(rc, ffi::SQLITE_OK);
+                let rc = if self.opts.has(Fault::PurgeRefused) {
+                    ffi::SQLITE_NOTFOUND
+                } else {
+                    raw::reset_page_cache(&lease.conn)
+                };
+                if rc != ffi::SQLITE_OK {
+                    // The cache may still hold pages of the snapshot this
+                    // connection served before. Returning here drops the
+                    // lease, which closes the connection.
+                    return Err(Error::Sqlite(rusqlite::Error::SqliteFailure(
+                        ffi::Error::new(rc),
+                        Some(PURGE_REFUSED.to_owned()),
+                    )));
+                }
             }
             let reload = match experiment.schema_identity {
                 SchemaIdentity::AlwaysReload => true,

@@ -9,7 +9,8 @@ moving to a new major version of `rusqlite` counts as a breaking change.
 - The page cache of a reused connection is purged with
   `SQLITE_FCNTL_RESET_CACHE`, which SQLite documents, in place of a forged
   read of the file's change counter, which relied on how the pager is
-  written. Both pass the same tests.
+  written. Both pass the same tests. If SQLite does not answer the call
+  with `SQLITE_OK`, the connection is closed and the caller gets the error.
 
 ## 0.1.1
 
