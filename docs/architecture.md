@@ -141,5 +141,5 @@ VFS. Miri cannot run SQLite, so what it sees of the `unsafe` code is those
 callbacks called directly; the two wrappers in `ffi/conn.rs` and the
 registration of the VFS call into SQLite and are left to AddressSanitizer.
 The sanitizers cover the Rust side only: SQLite is C and is not instrumented. The variant matrix of
-[correctness.md](correctness.md) and the benchmarks are not part of CI; they
-were run on Windows and on Linux.
+[correctness.md](correctness.md) is compared with its record by the test suite, in CI as
+anywhere else. The benchmarks are not part of CI; they were run on Windows and on Linux.

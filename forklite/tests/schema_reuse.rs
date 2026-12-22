@@ -7,8 +7,10 @@
 //! included), any table's contents or the integrity check.
 //!
 //! `default_mode_passes_every_scenario` is the regression test.
-//! `variant_matrix` (ignored) runs the scenarios under every experiment
-//! variant, including the deliberately unsafe ones, and prints a table:
+//! `variant_matrix_matches_the_record` runs the scenarios under every
+//! experiment variant, the deliberately unsafe ones included, and compares
+//! each outcome with the one recorded here. `variant_matrix` (ignored)
+//! prints the same runs as a table:
 //!
 //! ```text
 //! cargo test -p forklite --release --test schema_reuse -- --ignored --nocapture
@@ -19,7 +21,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use forklite::rusqlite::backup::Backup;
 use forklite::rusqlite::types::Value;
 use forklite::rusqlite::{self, Connection, MAIN_DB};
-use forklite::{CacheReset, Db, Experiment, Options, SchemaIdentity, Snapshot};
+use forklite::{CacheReset, Db, Experiment, Fault, Options, SchemaIdentity, Snapshot};
 
 type Rows = Result<Vec<Vec<Value>>, String>;
 /// `Err` describes the first difference from the reference.
@@ -784,52 +786,194 @@ fn default_mode_passes_every_scenario() {
     }
 }
 
-/// Every variant, the unsafe ones included. Prints one line per cell.
-#[test]
-#[ignore = "prints the variant matrix; run with --ignored --nocapture"]
-fn variant_matrix() {
+/// One row of the variant matrix: a way to reuse connections, and what the
+/// scenarios find when the library is run that way.
+struct Variant {
+    label: &'static str,
+    pool_size: usize,
+    cache_reset: CacheReset,
+    schema_identity: SchemaIdentity,
+    /// One character per entry of `SCENARIOS` and then of `EDGE_PROBES`:
+    /// `.` equal to the independent copies, `F` at least one difference.
+    recorded: &'static str,
+}
+
+/// Every variant, the unsafe ones included, with the outcome recorded in
+/// docs/correctness.md and bench/results/tables/correctness_matrix.md.
+const VARIANTS: &[Variant] = {
     use CacheReset::{Counter, FileControl, None as NoReset};
     use SchemaIdentity::{
         AlwaysReload, ContentHash, CookieOnly, Lineage, LineageReload, UniqueCookie,
         UniqueCookieChecked,
     };
-    let variants: &[(&str, usize, CacheReset, SchemaIdentity)] = &[
-        ("A  new connection per use", 0, Counter, Lineage),
-        ("B  pool, no cache reset, schema id", 1, NoReset, Lineage),
-        ("B' pool, no cache reset, no schema id", 1, NoReset, CookieOnly),
-        ("C  pool, RESET_CACHE, no schema id", 1, FileControl, CookieOnly),
-        ("D  pool, forged counter, no schema id", 1, Counter, CookieOnly),
-        ("E  pool, RESET_CACHE, schema id (default)", 1, FileControl, Lineage),
-        ("F  pool, forged counter, schema id", 1, Counter, Lineage),
-        ("G  pool, RESET_CACHE, schema reload", 1, FileControl, AlwaysReload),
-        ("J  pool, RESET_CACHE, unique cookie", 1, FileControl, UniqueCookie),
-        ("J' pool, forged counter, unique cookie", 1, Counter, UniqueCookie),
-        (
+    const fn variant(
+        label: &'static str,
+        pool_size: usize,
+        cache_reset: CacheReset,
+        schema_identity: SchemaIdentity,
+        recorded: &'static str,
+    ) -> Variant {
+        Variant { label, pool_size, cache_reset, schema_identity, recorded }
+    }
+    // The three known gaps of the contract, X17 to X19, in a correct variant.
+    const SAFE: &str = "................FFF.";
+    // No schema identity: every scenario in which branches change the schema.
+    const NO_IDENTITY: &str = ".FFFFFFFF.FFFFF.FFF.";
+    // A unique cookie that SQLite alone is trusted to check.
+    const COOKIE_ONLY: &str = "..FF.F......F.F.FFF.";
+    // The schema is parsed again on every reuse, which closes X17 and X18.
+    const RELOAD: &str = "..................F.";
+    &[
+        variant("A  new connection per use", 0, Counter, Lineage, "...................."),
+        variant("B  pool, no cache reset, schema id", 1, NoReset, Lineage, "F...............FFFF"),
+        variant(
+            "B' pool, no cache reset, no schema id",
+            1,
+            NoReset,
+            CookieOnly,
+            "FFFFFFFFFFFFFFF.FFFF",
+        ),
+        variant("C  pool, RESET_CACHE, no schema id", 1, FileControl, CookieOnly, NO_IDENTITY),
+        variant("D  pool, forged counter, no schema id", 1, Counter, CookieOnly, NO_IDENTITY),
+        variant("E  pool, RESET_CACHE, schema id (default)", 1, FileControl, Lineage, SAFE),
+        variant("F  pool, forged counter, schema id", 1, Counter, Lineage, SAFE),
+        variant("G  pool, RESET_CACHE, schema reload", 1, FileControl, AlwaysReload, RELOAD),
+        variant("J  pool, RESET_CACHE, unique cookie", 1, FileControl, UniqueCookie, COOKIE_ONLY),
+        variant("J' pool, forged counter, unique cookie", 1, Counter, UniqueCookie, COOKIE_ONLY),
+        variant(
             "K  pool, RESET_CACHE, unique cookie + reload on mismatch",
             1,
             FileControl,
             UniqueCookieChecked,
+            SAFE,
         ),
-        ("H  pool, RESET_CACHE, schema content hash", 1, FileControl, ContentHash),
-        ("L  pool, RESET_CACHE, schema id + reload on mismatch", 1, FileControl, LineageReload),
-        ("L16 as L with a pool of 16", 16, FileControl, LineageReload),
-        ("G16 as G with a pool of 16", 16, FileControl, AlwaysReload),
-        ("K16 as K with a pool of 16", 16, FileControl, UniqueCookieChecked),
-        ("H16 as H with a pool of 16", 16, FileControl, ContentHash),
-        ("E16 as E with a pool of 16", 16, FileControl, Lineage),
-        ("F16 as F with a pool of 16", 16, Counter, Lineage),
-        ("J16 as J with a pool of 16", 16, FileControl, UniqueCookie),
-        ("C16 as C with a pool of 16", 16, FileControl, CookieOnly),
-    ];
+        variant("H  pool, RESET_CACHE, schema content hash", 1, FileControl, ContentHash, SAFE),
+        variant(
+            "L  pool, RESET_CACHE, schema id + reload on mismatch",
+            1,
+            FileControl,
+            LineageReload,
+            SAFE,
+        ),
+        variant("L16 as L with a pool of 16", 16, FileControl, LineageReload, SAFE),
+        variant("G16 as G with a pool of 16", 16, FileControl, AlwaysReload, RELOAD),
+        variant("K16 as K with a pool of 16", 16, FileControl, UniqueCookieChecked, SAFE),
+        variant("H16 as H with a pool of 16", 16, FileControl, ContentHash, SAFE),
+        variant("E16 as E with a pool of 16", 16, FileControl, Lineage, SAFE),
+        variant("F16 as F with a pool of 16", 16, Counter, Lineage, SAFE),
+        variant("J16 as J with a pool of 16", 16, FileControl, UniqueCookie, COOKIE_ONLY),
+        variant("C16 as C with a pool of 16", 16, FileControl, CookieOnly, NO_IDENTITY),
+    ]
+};
+
+impl Variant {
+    fn options(&self) -> Options {
+        Options {
+            pool_size: self.pool_size,
+            experiment: Experiment {
+                cache_reset: self.cache_reset,
+                schema_identity: self.schema_identity,
+            },
+            ..Options::default()
+        }
+    }
+
+    /// Runs every scenario and probe with `opts` and names each cell that
+    /// is not as this row records it, in either direction.
+    fn differences(&self, opts: &Options) -> Vec<String> {
+        assert_eq!(
+            self.recorded.len(),
+            SCENARIOS.len() + EDGE_PROBES.len(),
+            "{}: one character for each scenario and probe",
+            self.label
+        );
+        let mut out = Vec::new();
+        for ((name, scenario), recorded) in
+            SCENARIOS.iter().chain(EDGE_PROBES).zip(self.recorded.chars())
+        {
+            let outcome = run(*scenario, opts);
+            let got = if outcome.is_ok() { '.' } else { 'F' };
+            if got != recorded {
+                out.push(format!(
+                    "{} / {name}: recorded {recorded}, got {got} {}",
+                    self.label,
+                    outcome.err().unwrap_or_default()
+                ));
+            }
+        }
+        out
+    }
+}
+
+/// The one row labelled as the default is what the library does when
+/// nobody chooses.
+#[test]
+fn the_row_labelled_default_is_the_default() {
+    // The feature `experimental` lets the environment change the default.
+    if std::env::var_os("FORKLITE_CACHE_RESET").is_some()
+        || std::env::var_os("FORKLITE_SCHEMA_IDENTITY").is_some()
+    {
+        return;
+    }
+    let labelled: Vec<&Variant> =
+        VARIANTS.iter().filter(|variant| variant.label.ends_with("(default)")).collect();
+    let [row] = labelled.as_slice() else {
+        panic!("{} rows are labelled as the default", labelled.len());
+    };
+    let default = Experiment::default();
+    assert_eq!(
+        (row.cache_reset, row.schema_identity),
+        (default.cache_reset, default.schema_identity)
+    );
+}
+
+/// Every cell of the matrix against the record, in both directions. A
+/// correct variant that starts to fail is a bug in the library or a change
+/// in SQLite. An incorrect variant that starts to pass means a scenario no
+/// longer detects what it was written to detect, or SQLite changed; either
+/// way the documents are then wrong and somebody has to look.
+#[test]
+fn variant_matrix_matches_the_record() {
+    let mut differences = Vec::new();
+    for variant in VARIANTS {
+        differences.extend(variant.differences(&variant.options()));
+    }
+    assert!(
+        differences.is_empty(),
+        "{} cells differ from the record:\n{}",
+        differences.len(),
+        differences.join("\n")
+    );
+}
+
+/// The comparison above can see a cell move: the default row, run on a
+/// library whose `apply` keeps the schema id of the parent after a schema
+/// change, is not what the default row records. Without this, a comparison
+/// that looked at nothing would agree with every record.
+#[test]
+fn a_fault_moves_cells_of_the_default_row() {
+    let Some(row) = VARIANTS.iter().find(|variant| variant.label.ends_with("(default)")) else {
+        panic!("no row is labelled as the default");
+    };
+    let broken = Options { fault: Fault::ApplyKeepsSchemaId, ..row.options() };
+    let moved = row.differences(&broken);
+    assert!(!moved.is_empty(), "a library that keeps a stale schema id matches the record");
+    assert!(
+        moved.iter().all(|cell| cell.contains("recorded ., got F")),
+        "the fault made a failing cell pass: {moved:#?}"
+    );
+}
+
+/// Prints one line per cell, for bench/study/run_correctness.sh.
+#[test]
+#[ignore = "prints the variant matrix; run with --ignored --nocapture"]
+fn variant_matrix() {
     // Unsafe variants are expected to panic inside SQLite's callers at
     // times; keep the output readable.
     std::panic::set_hook(Box::new(|_| {}));
-    for (label, pool_size, cache_reset, schema_identity) in variants {
-        let opts = Options {
-            pool_size: *pool_size,
-            experiment: Experiment { cache_reset: *cache_reset, schema_identity: *schema_identity },
-            ..Options::default()
-        };
+    for variant in VARIANTS {
+        let opts = variant.options();
+        let label = variant.label;
         let mut failed = 0;
         for (name, scenario) in SCENARIOS.iter().chain(EDGE_PROBES) {
             let outcome = run(*scenario, &opts);

@@ -135,6 +135,12 @@ the workspace and runs its tests there. The matrix in `tests/schema_reuse.rs`
 needs the `experimental` feature, which only the repository turns on, so the
 published crate skips that file.
 
+`cargo test` compares every cell of that matrix with its record
+(`variant_matrix_matches_the_record`), the cells that are meant to fail
+included. If a change moves a cell, either the change is wrong or the record
+in `tests/schema_reuse.rs` and [docs/correctness.md](docs/correctness.md)
+has to change with it, with the reason.
+
 Longer runs:
 
 ```sh

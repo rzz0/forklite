@@ -11,7 +11,8 @@ alongside is `ncruces/go-sqlite3` v0.39.0.
 
 The library default was variant F up to 0.1.1 and is variant E since: the
 cache is purged with the documented file control and no longer with the forged
-read. The two variants pass and fail the same cells.
+read. The two variants pass and fail the same cells, and since that change
+the test suite holds every cell of the matrix to its record on each run.
 
 ## Summary
 
@@ -116,8 +117,10 @@ which exists only when the crate is built with the cargo feature
 `experimental` (the tests and benchmarks turn it on; applications get the
 default and nothing else). The
 library's default did not change: `default_mode_passes_every_scenario` runs the
-16 groups with pools of 0, 1 and 16 as part of the normal test suite, and the
-variant matrix is an ignored test.
+16 groups with pools of 0, 1 and 16 as part of the normal test suite. So does
+`variant_matrix_matches_the_record`, which runs all 21 variants and compares
+every cell with the table below, the failing cells included; the ignored test
+`variant_matrix` prints the same runs.
 
 Raw output is in `bench/results/correctness/` (and
 `bench/results/linux/correctness/`); the full table of 21 variants by 16

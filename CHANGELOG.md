@@ -11,6 +11,8 @@ moving to a new major version of `rusqlite` counts as a breaking change.
   read of the file's change counter, which relied on how the pager is
   written. Both pass the same tests. If SQLite does not answer the call
   with `SQLITE_OK`, the connection is closed and the caller gets the error.
+- Tests: every cell of the variant matrix is compared with its record on each
+  run.
 
 ## 0.1.1
 
