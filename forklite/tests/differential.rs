@@ -10,7 +10,7 @@ mod seeds;
 
 use common::{Dump, Rng, create_table, deep_copy, dump, integrity, run, script};
 use forklite::rusqlite::Connection;
-use forklite::{Db, Options, Snapshot};
+use forklite::{Db, Options, Policy, Snapshot};
 use seeds::{SEEDS, on_each_seed};
 
 struct Node {
@@ -21,6 +21,9 @@ struct Node {
 struct Harness {
     seed: u64,
     step: u64,
+    /// The database has a policy, which the SQL of `apply` and `read` is
+    /// held to and the SQL of a fork is not.
+    policed: bool,
     nodes: Vec<Node>,
 }
 
@@ -48,15 +51,26 @@ impl Harness {
 
     /// A snapshot equals its twin, through a pooled connection and through
     /// a new one, and passes SQLite's integrity check.
+    ///
+    /// The check runs on the pooled connection, which is the one that can
+    /// hold pages of another snapshot. Under a policy it cannot: a policy
+    /// refuses `PRAGMA integrity_check` to the SQL of a pooled call, so the
+    /// check runs on the new connection, which has no policy.
     fn verify(&self, at: usize) {
         let node = &self.nodes[at];
         let expected = dump(&node.twin).unwrap();
-        let (pooled, check) = node.snapshot.read(|c| Ok((dump(c)?, integrity(c)?))).unwrap();
+        let (pooled, check) = if self.policed {
+            (node.snapshot.read(dump).unwrap(), None)
+        } else {
+            let (pooled, check) = node.snapshot.read(|c| Ok((dump(c)?, integrity(c)?))).unwrap();
+            (pooled, Some(check))
+        };
         self.compare(&format!("node {at}, pooled read"), &pooled, &expected);
+        let fork = node.snapshot.fork().unwrap();
+        let check = check.unwrap_or_else(|| integrity(fork.conn()).unwrap());
         if check != "ok" {
             self.fail(&format!("node {at}: integrity_check says {check}"));
         }
-        let fork = node.snapshot.fork().unwrap();
         self.compare(&format!("node {at}, new connection"), &dump(fork.conn()).unwrap(), &expected);
     }
 
@@ -173,6 +187,7 @@ impl Harness {
 /// and checks every live node against its twin.
 fn explore(seed: u64, opts: Options, rows: u64, steps: u64, max_nodes: usize) {
     let mut rng = Rng(seed);
+    let policed = opts.policy != Policy::Trusted;
     let db = Db::new(opts).unwrap();
     let twin = Connection::open_in_memory().unwrap();
     let mut setup = Vec::new();
@@ -196,7 +211,7 @@ fn explore(seed: u64, opts: Options, rows: u64, steps: u64, max_nodes: usize) {
     assert!(loaded.iter().all(|ok| *ok));
     db.promote(&root);
 
-    let mut h = Harness { seed, step: 0, nodes: vec![Node { snapshot: root, twin }] };
+    let mut h = Harness { seed, step: 0, policed, nodes: vec![Node { snapshot: root, twin }] };
     h.verify(0);
     for step in 1..=steps {
         h.step = step;
@@ -287,8 +302,38 @@ fn forks_match_deep_copies_on_a_multi_level_tree() {
     }
 }
 
+/// Under the preset that allows the most, every statement of the scripts
+/// is one the policy allows: tables, indexes and triggers made and dropped,
+/// columns added, rows written, savepoints rolled back. So a script does
+/// under the policy what it does on the twin, which has none, statement by
+/// statement, and every snapshot equals its twin as it does without one.
+///
+/// What a policy adds to a pooled call is an authorizer that is asked about
+/// each statement, a flag that lets the library's own statements through,
+/// and settings made once on the connection. None of it may change what a
+/// reused connection reads.
+#[test]
+fn forks_match_deep_copies_under_a_policy() {
+    for seed in 51..=56 {
+        let (cache_pages, pool_size) = match seed % 3 {
+            0 => (256, 4),
+            1 => (256, 1),
+            _ => (8, 2),
+        };
+        let opts = Options {
+            cache_pages,
+            lookaside: true,
+            pool_size,
+            policy: Policy::DmlDdl,
+            ..Options::default()
+        };
+        explore(seed, opts, 150, 160, 24);
+    }
+}
+
 /// The long run: 64 seeds of 160 steps each, spread over all cores. Every
-/// step runs at least one random script against a fork and its twin.
+/// step runs at least one random script against a fork and its twin. One
+/// seed in seven runs again under `Policy::DmlDdl`.
 /// Run with `cargo test --test differential -- --ignored`.
 ///
 /// The seeds are 1000 to 1063 unless `FORKLITE_FIRST_SEED` names another
@@ -306,7 +351,14 @@ fn ten_thousand_random_steps() {
             pool_size: (seed % 5) as usize,
             ..Options::default()
         };
-        explore(seed, opts, 150, 160, 24);
+        explore(seed, opts.clone(), 150, 160, 24);
+        // One seed in seven runs a second time under a policy, so the
+        // seeds a scheduled run takes cover it too. It is a run more and
+        // not one in the place of the first: under a policy the integrity
+        // check is not made on the pooled connection.
+        if seed.is_multiple_of(7) {
+            explore(seed, Options { policy: Policy::DmlDdl, ..opts }, 150, 160, 24);
+        }
     });
 }
 
