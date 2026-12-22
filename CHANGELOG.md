@@ -11,6 +11,12 @@ moving to a new major version of `rusqlite` counts as a breaking change.
   read of the file's change counter, which relied on how the pager is
   written. Both pass the same tests. If SQLite does not answer the call
   with `SQLITE_OK`, the connection is closed and the caller gets the error.
+- **Breaking:** `Error` has a new variant, `UnsupportedSqlite`, and is now
+  `#[non_exhaustive]`, so a `match` on it needs a wildcard arm. Creating a
+  database fails with the new variant when the SQLite linked into the process
+  is not a version this release was tested with (every patch release of
+  3.55). The bundled SQLite is one of them; a system SQLite or a later
+  `libsqlite3-sys` may not be.
 - Tests: every cell of the variant matrix is compared with its record on each
   run.
 
