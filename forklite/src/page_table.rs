@@ -553,8 +553,44 @@ impl PageTable {
 
     /// Writes `data` at `offset`, growing the file if needed.
     pub fn write_at(&mut self, offset: u64, data: &[u8]) -> Result<(), TableFull> {
+        self.write(offset, data, None).map(|_| ())
+    }
+
+    /// Writes as [`PageTable::write_at`] does, for a caller that bounds the
+    /// granules this table holds alone.
+    ///
+    /// `room` is how many granules the write may still allocate, and comes
+    /// back less by those it did. A write allocates a granule where there
+    /// is none, or where the one there is shared with another table. A
+    /// granule this table already holds alone is written in place and needs
+    /// no room.
+    ///
+    /// Neither does a write of the bytes a shared granule already holds:
+    /// the granule stays shared. That is what a rollback writes when it
+    /// puts back a page that never changed in the file, and a rollback has
+    /// to succeed with no room left.
+    ///
+    /// `Ok(false)` says the write stopped at a granule there was no room
+    /// for. The granules before that one were written and the file ends no
+    /// earlier than they do; nothing after them changed.
+    pub(crate) fn write_within(
+        &mut self,
+        offset: u64,
+        data: &[u8],
+        room: &mut u64,
+    ) -> Result<bool, TableFull> {
+        self.write(offset, data, Some(room))
+    }
+
+    /// The two writes above. `Ok(false)` only with a `room`.
+    fn write(
+        &mut self,
+        offset: u64,
+        data: &[u8],
+        mut room: Option<&mut u64>,
+    ) -> Result<bool, TableFull> {
         if data.is_empty() {
-            return Ok(());
+            return Ok(true);
         }
         // An end that no u64 holds is past any file this table can be.
         let end = ByteOffset(offset).checked_add(data.len()).ok_or(TableFull)?;
@@ -572,7 +608,28 @@ impl PageTable {
             let n = PAGE_SIZE.saturating_sub(within).min(rest.len());
             let (src, after) = rest.split_at(n);
             let slot = self.root.slot_mut(granule);
-            if n == PAGE_SIZE {
+            // Whether the bytes land in a granule this table holds alone.
+            let alone = slot.as_mut().is_some_and(|page| Arc::get_mut(page).is_some());
+            let mut as_it_is = false;
+            if !alone && let Some(room) = room.as_deref_mut() {
+                if slot.as_ref().is_some_and(|page| page.data[within..][..n] == *src) {
+                    as_it_is = true;
+                } else if *room == 0 {
+                    // What was written so far is in the file.
+                    let done = data.len().saturating_sub(rest.len());
+                    if done > 0
+                        && let Some(so_far) = at.checked_add(done)
+                    {
+                        self.size = self.size.max(so_far.0);
+                    }
+                    return Ok(false);
+                } else {
+                    *room = room.saturating_sub(1);
+                }
+            }
+            if as_it_is {
+                // The granule holds these bytes and stays shared.
+            } else if n == PAGE_SIZE {
                 // Whole-granule write: never copy the old contents.
                 match slot.as_mut().and_then(Arc::get_mut) {
                     Some(page) => page.data.copy_from_slice(src),
@@ -589,7 +646,7 @@ impl PageTable {
             within = 0;
         }
         self.size = self.size.max(end.0);
-        Ok(())
+        Ok(true)
     }
 
     /// Sets the file size. Shrinking frees the granules past the new end.
@@ -739,6 +796,147 @@ mod tests {
         assert_eq!(table.read_at(1 << 30, &mut hole), 64);
         assert_eq!(hole, [0u8; 64]);
         assert_eq!(table.stats().unique_pages, 2);
+    }
+
+    #[test]
+    fn a_counted_write_takes_room_for_each_granule_it_allocates() {
+        let mut base = PageTable::new();
+        base.write_at(0, &[1u8; PAGE_SIZE * 4]).unwrap();
+        let mut table = base.clone();
+        let mut room = 10;
+        // A granule shared with `base`, written whole: one allocated.
+        assert_eq!(table.write_within(P, &[2u8; PAGE_SIZE], &mut room), Ok(true));
+        assert_eq!((room, table.stats().unique_pages), (9, 1));
+        // The same granule again, whole and in part: it is held alone now.
+        assert_eq!(table.write_within(P, &[3u8; PAGE_SIZE], &mut room), Ok(true));
+        assert_eq!(table.write_within(P + 7, b"part", &mut room), Ok(true));
+        assert_eq!((room, table.stats().unique_pages), (9, 1));
+        // Part of another shared granule, and a granule past the end.
+        assert_eq!(table.write_within(2 * P + 5, b"part", &mut room), Ok(true));
+        assert_eq!(table.write_within(9 * P, b"far", &mut room), Ok(true));
+        assert_eq!((room, table.stats().unique_pages), (7, 3));
+        // A write across three granules, one held alone and two shared.
+        assert_eq!(table.write_within(P + 10, &[4u8; PAGE_SIZE * 2], &mut room), Ok(true));
+        assert_eq!((room, table.stats().unique_pages), (6, 4));
+
+        let mut expected = vec![1u8; PAGE_SIZE * 9 + 3];
+        expected[PAGE_SIZE * 4..].fill(0);
+        expected[PAGE_SIZE..PAGE_SIZE * 2].fill(3);
+        expected[PAGE_SIZE + 7..PAGE_SIZE + 11].copy_from_slice(b"part");
+        expected[PAGE_SIZE * 2 + 5..PAGE_SIZE * 2 + 9].copy_from_slice(b"part");
+        expected[PAGE_SIZE + 10..PAGE_SIZE * 3 + 10].fill(4);
+        expected[PAGE_SIZE * 9..].copy_from_slice(b"far");
+        assert_eq!(read_all(&table), expected);
+        assert_eq!(read_all(&base), vec![1u8; PAGE_SIZE * 4]);
+    }
+
+    #[test]
+    fn a_counted_write_with_no_room_writes_in_place_and_nowhere_else() {
+        let mut base = PageTable::new();
+        base.write_at(0, &[1u8; PAGE_SIZE * 3]).unwrap();
+        let mut table = base.clone();
+        let mut room = 1;
+        assert_eq!(table.write_within(0, &[2u8; PAGE_SIZE], &mut room), Ok(true));
+        assert_eq!(room, 0);
+        // The granule it holds alone takes writes with no room at all.
+        assert_eq!(table.write_within(0, &[4u8; PAGE_SIZE], &mut room), Ok(true));
+        assert_eq!(table.write_within(9, b"in place", &mut room), Ok(true));
+        let mut expected = vec![1u8; PAGE_SIZE * 3];
+        expected[..PAGE_SIZE].fill(4);
+        expected[9..17].copy_from_slice(b"in place");
+        assert_eq!(read_all(&table), expected);
+
+        // A shared granule, whole and in part, and one that is not there,
+        // inside the file's last granule's tree and far past it: refused,
+        // and nothing changes, the size of the file included.
+        let whole = [5u8; PAGE_SIZE];
+        for (offset, data) in
+            [(P, &whole[..]), (P + 1, &b"x"[..]), (3 * P, &b"new"[..]), (70 * P, &whole[..])]
+        {
+            assert_eq!(table.write_within(offset, data, &mut room), Ok(false), "at {offset}");
+            assert_eq!(room, 0);
+            assert_eq!(table.size(), 3 * P, "at {offset}");
+            assert_eq!(read_all(&table), expected, "at {offset}");
+            assert_eq!(table.stats().unique_pages, 1, "at {offset}");
+        }
+        // The limit of the table is still what an oversized write meets.
+        assert_eq!(table.write_within(MAX_PAGES * P, b"x", &mut room), Err(TableFull));
+        // And an empty write is no write.
+        assert_eq!(table.write_within(P, &[], &mut room), Ok(true));
+    }
+
+    #[test]
+    fn a_counted_write_of_the_bytes_that_are_there_needs_no_room() {
+        let bytes: Vec<u8> = (0..PAGE_SIZE * 2).map(|i| (i % 251) as u8).collect();
+        let mut base = PageTable::new();
+        base.write_at(0, &bytes).unwrap();
+        for start in [0, 5] {
+            let mut table = base.clone();
+            let mut room = start;
+            // Whole, in part, and across the two granules.
+            assert_eq!(table.write_within(0, &bytes[..PAGE_SIZE], &mut room), Ok(true));
+            assert_eq!(table.write_within(100, &bytes[100..300], &mut room), Ok(true));
+            assert_eq!(
+                table.write_within(P - 8, &bytes[PAGE_SIZE - 8..][..16], &mut room),
+                Ok(true)
+            );
+            // No room was taken, and every granule is still the one of `base`.
+            assert_eq!(room, start);
+            assert_eq!(table.stats().unique_pages, 0);
+            assert_eq!(table.changed_pages(&base), Vec::<u64>::new());
+            assert_eq!(read_all(&table), bytes);
+        }
+        // One byte that differs is a write like any other.
+        let mut table = base.clone();
+        let mut room = 0;
+        let mut other = bytes[..PAGE_SIZE].to_vec();
+        other[PAGE_SIZE - 1] ^= 1;
+        assert_eq!(table.write_within(0, &other, &mut room), Ok(false));
+        assert_eq!(table.write_within(P - 1, &other[PAGE_SIZE - 1..], &mut room), Ok(false));
+        room = 1;
+        assert_eq!(table.write_within(P - 1, &other[PAGE_SIZE - 1..], &mut room), Ok(true));
+        assert_eq!((room, table.stats().unique_pages), (0, 1));
+        assert_eq!(table.changed_pages(&base), vec![0]);
+        // A hole reads as zeros and is not a granule: zeros written to it
+        // are allocated, so they need room.
+        let mut sparse = PageTable::new();
+        sparse.truncate(4 * P).unwrap();
+        assert_eq!(sparse.write_within(P, &[0u8; PAGE_SIZE], &mut 0), Ok(false));
+        let mut room = 1;
+        assert_eq!(sparse.write_within(P, &[0u8; PAGE_SIZE], &mut room), Ok(true));
+        assert_eq!((room, sparse.stats().unique_pages), (0, 1));
+        // Without a room, `write_at` copies a granule to write what it has.
+        let mut plain = base.clone();
+        plain.write_at(0, &bytes[..PAGE_SIZE]).unwrap();
+        assert_eq!(plain.stats().unique_pages, 1);
+    }
+
+    #[test]
+    fn a_counted_write_stops_at_the_granule_it_has_no_room_for() {
+        let mut base = PageTable::new();
+        base.write_at(0, &[1u8; PAGE_SIZE * 4]).unwrap();
+        let mut table = base.clone();
+        let mut room = 2;
+        assert_eq!(table.write_within(0, &[9u8; PAGE_SIZE * 4], &mut room), Ok(false));
+        assert_eq!((room, table.stats().unique_pages), (0, 2));
+        let mut expected = vec![9u8; PAGE_SIZE * 2];
+        expected.extend_from_slice(&[1u8; PAGE_SIZE * 2]);
+        assert_eq!(read_all(&table), expected);
+
+        // Past the end of the file the granules that were written are in
+        // it, and the file ends where they do.
+        let mut grown = PageTable::new();
+        let mut room = 2;
+        assert_eq!(grown.write_within(10, &[9u8; PAGE_SIZE * 3], &mut room), Ok(false));
+        assert_eq!((room, grown.size()), (0, 2 * P));
+        let mut expected = vec![9u8; PAGE_SIZE * 2];
+        expected[..10].fill(0);
+        assert_eq!(read_all(&grown), expected);
+        // With nothing written the file does not grow to where the write
+        // was aimed.
+        let mut empty = PageTable::new();
+        assert_eq!(empty.write_within(5 * P, b"x", &mut 0), Ok(false));
+        assert_eq!(empty.size(), 0);
     }
 
     #[test]
@@ -1151,6 +1349,73 @@ mod tests {
 
     proptest! {
         #![proptest_config(config())]
+
+        /// A counted write among tables that share granules. It takes the
+        /// room it says, to the granule: the table holds alone exactly that
+        /// many more. With room for all of it, it writes what `write_at`
+        /// writes. With less it writes the start of the data, up to the end
+        /// of a granule, and nothing else.
+        #[test]
+        fn a_counted_write_matches_the_model_and_its_count(
+            ops in proptest::collection::vec((op_strategy(), 0..5u64, any::<bool>()), 1..MAX_OPS),
+        ) {
+            let mut tables: Vec<PageTable> = (0..TABLES).map(|_| PageTable::new()).collect();
+            let mut models: Vec<Vec<u8>> = vec![Vec::new(); TABLES];
+            for (op, little, plenty) in ops {
+                match op {
+                    Op::Write { table, offset, data } => {
+                        let start = if plenty { u64::MAX } else { little };
+                        let mut room = start;
+                        let held = tables[table].stats().unique_pages as u64;
+                        let whole = tables[table].write_within(offset, &data, &mut room).unwrap();
+                        prop_assert!(room <= start);
+                        let now = tables[table].stats().unique_pages as u64;
+                        prop_assert_eq!(now, held + (start - room), "room taken and granules held");
+                        prop_assert!(whole || room == 0, "stopped with room left");
+                        prop_assert!(whole || !plenty, "stopped with all the room there is");
+                        // The bytes written are a start of the data that
+                        // ends where a granule ends, or all of it.
+                        let first = PAGE_SIZE - (offset as usize % PAGE_SIZE);
+                        let mut cuts = vec![0];
+                        cuts.extend((first..data.len()).step_by(PAGE_SIZE));
+                        let found = if whole {
+                            model_write(&mut models[table], offset, &data);
+                            true
+                        } else {
+                            let bytes = tables[table].to_bytes();
+                            cuts.iter().any(|&cut| {
+                                let mut model = models[table].clone();
+                                if cut > 0 {
+                                    model_write(&mut model, offset, &data[..cut]);
+                                }
+                                let same = model == bytes;
+                                if same {
+                                    models[table] = model;
+                                }
+                                same
+                            })
+                        };
+                        prop_assert!(found, "a stopped write left something else");
+                    }
+                    Op::Truncate { table, size } => {
+                        tables[table].truncate(size).unwrap();
+                        models[table].resize(size as usize, 0);
+                    }
+                    Op::Fork { src, dst } => {
+                        tables[dst] = tables[src].clone();
+                        models[dst] = models[src].clone();
+                    }
+                    Op::Reset { table } => {
+                        tables[table] = PageTable::new();
+                        models[table] = Vec::new();
+                    }
+                }
+                for (table, model) in tables.iter().zip(&models) {
+                    prop_assert_eq!(table.size(), model.len() as u64);
+                    prop_assert!(table.to_bytes() == *model, "contents diverged from model");
+                }
+            }
+        }
 
         #[test]
         fn matches_a_plain_vector_model(

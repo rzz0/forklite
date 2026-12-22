@@ -146,11 +146,24 @@ impl Policy {
 
     /// What answers SQLite on a connection: this policy for the SQL of the
     /// caller, and yes to what the library runs for itself.
+    ///
+    /// `no_savepoints` refuses `SAVEPOINT`, `RELEASE` and `ROLLBACK TO`
+    /// whatever the policy grants, on a connection whose calls have a page
+    /// quota: see `Options::quota_pages`.
     pub(crate) fn authorizer(
         self,
         own: Own,
+        no_savepoints: bool,
     ) -> impl for<'r> FnMut(AuthContext<'r>) -> Authorization + Send + 'static {
-        move |asked| if own.is_speaking() { Authorization::Allow } else { self.decide(&asked) }
+        move |asked| {
+            if own.is_speaking() {
+                Authorization::Allow
+            } else if no_savepoints && matches!(asked.action, AuthAction::Savepoint { .. }) {
+                Authorization::Deny
+            } else {
+                self.decide(&asked)
+            }
+        }
     }
 }
 
