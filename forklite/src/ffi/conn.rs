@@ -5,10 +5,12 @@
 //! they are safe functions. `Connection` is not `Sync`, so the borrow also
 //! means no other thread is using the handle.
 
-use std::ffi::{c_int, c_void};
+use std::ffi::{CStr, c_int, c_void};
 use std::ptr;
 
 use rusqlite::{Connection, ffi};
+
+use super::vfs;
 
 /// Turns the lookaside allocator of `conn` off.
 ///
@@ -42,6 +44,32 @@ pub(crate) fn has_attached_database(conn: &Connection) -> bool {
     // none. The string is not read.
     let name = unsafe { ffi::sqlite3_db_name(handle, 2) };
     !name.is_null()
+}
+
+/// The file that `main` of `conn` is, as the number this crate's VFS
+/// published it under. `None` when `main` is not a file of that VFS.
+///
+/// SQLite keeps the name a database was opened by. `sqlite3_deserialize`
+/// closes the file of `main` and opens an in-memory database in its place,
+/// and the name of that one is empty.
+pub(crate) fn main_file_id(conn: &Connection) -> Option<u64> {
+    // SAFETY: the raw handle goes to the one call below, which reads a name
+    // and changes nothing.
+    let handle = unsafe { conn.handle() };
+    // SAFETY: the handle is valid for the life of `conn` and the name of the
+    // database is a NUL-terminated string. SQLite returns null or a pointer
+    // to a NUL-terminated string.
+    let name = unsafe { ffi::sqlite3_db_filename(handle, c"main".as_ptr()) };
+    if name.is_null() {
+        return None;
+    }
+    // SAFETY: not null, so it points to a NUL-terminated string. The
+    // connection owns it and keeps it until `main` is closed or replaced.
+    // `conn` is borrowed for this call and is not `Sync`, so neither happens
+    // before the string is read below, and the reference does not leave
+    // this function.
+    let name = unsafe { CStr::from_ptr(name) };
+    vfs::parse_file_id(name)
 }
 
 /// Asks SQLite to drop every page `conn` has cached for `main`, and returns

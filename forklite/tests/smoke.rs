@@ -323,6 +323,53 @@ fn import_goes_by_the_length_of_the_file_where_sqlite_does() -> Result<(), Error
     Ok(())
 }
 
+/// One row in a table `t`, in a database that is not a fork.
+fn one_row_elsewhere() -> rusqlite::Result<Connection> {
+    let stock = Connection::open_in_memory()?;
+    stock.execute_batch(
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER NOT NULL);
+         INSERT INTO t VALUES (1, 77);",
+    )?;
+    Ok(stock)
+}
+
+#[test]
+fn a_fork_whose_main_was_replaced_is_not_frozen() -> Result<(), Error> {
+    let (_db, base) = seeded(10)?;
+    let mut stock = one_row_elsewhere()?;
+    let image = stock.serialize("main")?.to_vec();
+
+    let mut fork = base.fork()?;
+    fork.snapshot()?;
+    fork.conn_mut().deserialize_read_exact("main", image.as_slice(), image.len(), false)?;
+    // The connection now reads the image, and the fork's file still holds
+    // the ten rows: a snapshot of it would be a state the caller left.
+    assert_eq!(count(fork.conn())?, 1);
+    assert!(matches!(fork.snapshot(), Err(Error::MainReplaced)));
+    assert!(matches!(fork.fork(), Err(Error::MainReplaced)));
+    assert!(matches!(fork.into_snapshot(), Err(Error::MainReplaced)));
+    assert_eq!(base.read(count)?, 10);
+    Ok(())
+}
+
+#[test]
+fn a_database_is_copied_into_a_fork_with_the_backup_api() -> Result<(), Error> {
+    let (_db, base) = seeded(10)?;
+    let stock = one_row_elsewhere()?;
+    let mut fork = base.fork()?;
+    {
+        let backup = rusqlite::backup::Backup::new(&stock, fork.conn_mut())?;
+        backup.run_to_completion(64, std::time::Duration::ZERO, None)?;
+    }
+    // The copy went through the fork's file, so it is in the snapshot.
+    assert_eq!(sum_v(fork.conn())?, 77);
+    let copied = fork.into_snapshot()?;
+    assert_eq!(copied.read(sum_v)?, 77);
+    copied.read(integrity_ok)?;
+    assert_eq!(base.read(count)?, 10);
+    Ok(())
+}
+
 #[test]
 fn json_and_fts5_work_through_the_vfs() -> Result<(), Error> {
     let db = Db::new(Options::default())?;
