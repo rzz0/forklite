@@ -1,11 +1,47 @@
-//! Running SQL on a connection. No Python object is in reach here, so all
-//! of it runs with the interpreter lock released.
+//! Running SQL on a connection. No Python object is in reach of the
+//! functions that do, so all of it runs with the interpreter lock released.
+//! The text they run is a [`Sql`], which a method takes from its arguments
+//! while the lock is still held.
 
 use forklite::rusqlite::types::ValueRef;
 use forklite::rusqlite::{Connection, Statement};
+use pyo3::prelude::*;
 
 use crate::fail::Fail;
 use crate::values::{Cell, Params, Table};
+
+/// The text of a statement or of a script, as the caller gave it, with no
+/// NUL character in it.
+///
+/// SQLite reads SQL up to the first NUL and runs that, with no error for
+/// what follows. A program that appends to SQL it was handed would lose
+/// what it appended, and what it logs would not be what ran. So text with
+/// a NUL is refused whole, as the standard `sqlite3` module refuses it.
+///
+/// Every function of this module that hands text to SQLite takes this
+/// type, and the only way to make one is to take it out of a Python object,
+/// as a method does with its argument. The text is therefore refused before
+/// a connection is taken for it, and a new method cannot leave the check
+/// out.
+#[derive(Clone, Copy)]
+pub(crate) struct Sql<'a>(&'a str);
+
+impl<'a> FromPyObject<'a, '_> for Sql<'a> {
+    type Error = PyErr;
+
+    fn extract(text: Borrowed<'a, '_, PyAny>) -> PyResult<Self> {
+        let text: &'a str = text.extract()?;
+        let Some(byte) = text.find('\0') else {
+            return Ok(Sql(text));
+        };
+        // Where Python counts it: in characters.
+        let at = text.get(..byte).unwrap_or_default().chars().count();
+        Err(PyErr::from(Fail::Usage(format!(
+            "the SQL has a NUL character, at index {at}; SQLite would run only what comes \
+             before it, so none of it was run"
+        ))))
+    }
+}
 
 /// The most one statement may return to Python: what `max_rows` and
 /// `max_bytes` of a database say. `None` is no bound.
@@ -96,11 +132,11 @@ fn bind(stmt: &mut Statement<'_>, params: &Params) -> Result<(), Fail> {
 /// value that is one too many, and nothing of it is returned.
 pub(crate) fn query(
     conn: &Connection,
-    sql: &str,
+    sql: Sql<'_>,
     params: &Params,
     limits: Limits,
 ) -> Result<Table, Fail> {
-    let mut stmt = conn.prepare_cached(sql)?;
+    let mut stmt = conn.prepare_cached(sql.0)?;
     bind(&mut stmt, params)?;
     let mut rows = stmt.raw_query();
     let mut out = Vec::new();
@@ -146,8 +182,8 @@ pub(crate) fn query(
 
 /// Runs one statement once per set of parameters and returns how many rows
 /// that changed in all. Rows it returns are read and dropped.
-pub(crate) fn execute_many(conn: &Connection, sql: &str, many: &[Params]) -> Result<u64, Fail> {
-    let mut stmt = conn.prepare_cached(sql)?;
+pub(crate) fn execute_many(conn: &Connection, sql: Sql<'_>, many: &[Params]) -> Result<u64, Fail> {
+    let mut stmt = conn.prepare_cached(sql.0)?;
     let mut changed: u64 = 0;
     for params in many {
         bind(&mut stmt, params)?;
@@ -166,11 +202,11 @@ pub(crate) fn execute_many(conn: &Connection, sql: &str, many: &[Params]) -> Res
 }
 
 /// Runs one statement and returns how many rows it changed.
-pub(crate) fn execute(conn: &Connection, sql: &str, params: &Params) -> Result<u64, Fail> {
+pub(crate) fn execute(conn: &Connection, sql: Sql<'_>, params: &Params) -> Result<u64, Fail> {
     execute_many(conn, sql, std::slice::from_ref(params))
 }
 
 /// Runs statements separated by semicolons. None of them takes parameters.
-pub(crate) fn script(conn: &Connection, sql: &str) -> Result<(), Fail> {
-    Ok(conn.execute_batch(sql)?)
+pub(crate) fn script(conn: &Connection, sql: Sql<'_>) -> Result<(), Fail> {
+    Ok(conn.execute_batch(sql.0)?)
 }

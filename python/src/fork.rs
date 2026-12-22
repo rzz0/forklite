@@ -7,7 +7,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyList};
 
 use crate::fail::Fail;
-use crate::sql::Limits;
+use crate::sql::{Limits, Sql};
 use crate::values::{to_many, to_params};
 use crate::{Snapshot, lock, sql};
 
@@ -67,7 +67,7 @@ impl Fork {
     fn query<'py>(
         &self,
         py: Python<'py>,
-        sql: &str,
+        sql: Sql<'_>,
         params: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyList>> {
         let params = to_params(params)?;
@@ -79,7 +79,7 @@ impl Fork {
     fn query_dicts<'py>(
         &self,
         py: Python<'py>,
-        sql: &str,
+        sql: Sql<'_>,
         params: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyList>> {
         let params = to_params(params)?;
@@ -91,7 +91,7 @@ impl Fork {
     fn execute(
         &self,
         py: Python<'_>,
-        sql: &str,
+        sql: Sql<'_>,
         params: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<u64> {
         let params = to_params(params)?;
@@ -103,7 +103,7 @@ impl Fork {
     fn executemany(
         &self,
         py: Python<'_>,
-        sql: &str,
+        sql: Sql<'_>,
         seq_of_params: &Bound<'_, PyAny>,
     ) -> PyResult<u64> {
         let many = to_many(seq_of_params)?;
@@ -111,7 +111,7 @@ impl Fork {
     }
 
     /// Runs several statements separated by semicolons.
-    fn executescript(&self, py: Python<'_>, sql: &str) -> PyResult<()> {
+    fn executescript(&self, py: Python<'_>, sql: Sql<'_>) -> PyResult<()> {
         self.run(py, |conn| sql::script(conn, sql))
     }
 

@@ -63,7 +63,7 @@ use pyo3::types::{PyAny, PyBytes, PyDict, PyList};
 use crate::diff::{Diff, DiffRow, SchemaRow, TableDiff};
 use crate::fail::{Fail, back, through};
 use crate::fork::Fork;
-use crate::sql::Limits;
+use crate::sql::{Limits, Sql};
 use crate::transaction::Transaction;
 use crate::values::{Table, to_many, to_params};
 
@@ -343,7 +343,7 @@ impl Snapshot {
     fn rows(
         &self,
         py: Python<'_>,
-        sql: &str,
+        sql: Sql<'_>,
         params: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Table> {
         let params = to_params(params)?;
@@ -362,7 +362,7 @@ impl Snapshot {
     fn query<'py>(
         &self,
         py: Python<'py>,
-        sql: &str,
+        sql: Sql<'_>,
         params: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyList>> {
         self.rows(py, sql, params)?.into_tuples(py)
@@ -373,7 +373,7 @@ impl Snapshot {
     fn query_dicts<'py>(
         &self,
         py: Python<'py>,
-        sql: &str,
+        sql: Sql<'_>,
         params: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyList>> {
         self.rows(py, sql, params)?.into_dicts(py)
@@ -385,7 +385,7 @@ impl Snapshot {
     fn execute(
         &self,
         py: Python<'_>,
-        sql: &str,
+        sql: Sql<'_>,
         params: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Snapshot> {
         let params = to_params(params)?;
@@ -397,7 +397,7 @@ impl Snapshot {
     fn executemany(
         &self,
         py: Python<'_>,
-        sql: &str,
+        sql: Sql<'_>,
         seq_of_params: &Bound<'_, PyAny>,
     ) -> PyResult<Snapshot> {
         let many = to_many(seq_of_params)?;
@@ -406,7 +406,7 @@ impl Snapshot {
 
     /// Runs several statements separated by semicolons, all in one
     /// transaction, and returns the result as a new snapshot.
-    fn executescript(&self, py: Python<'_>, sql: &str) -> PyResult<Snapshot> {
+    fn executescript(&self, py: Python<'_>, sql: Sql<'_>) -> PyResult<Snapshot> {
         self.apply(py, |tx| sql::script(tx, sql))
     }
 

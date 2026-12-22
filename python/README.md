@@ -59,6 +59,11 @@ transaction open, `LimitError` for a statement that returns more than its
 database hands over. Parameters that do not fit the statement raise `ValueError`
 or `TypeError`, and a file that cannot be read or written raises `OSError`.
 
+SQL with a NUL character in it raises `ValueError` from every method that
+takes SQL, and none of it runs: SQLite reads a statement up to the first NUL
+and would run that much without a word about the rest. A NUL in a value that
+is bound as a parameter is kept, in text as in bytes.
+
 ## What SQL may do, and how much it returns
 
 A program often runs SQL it did not write. So the SQL of `Snapshot` and of

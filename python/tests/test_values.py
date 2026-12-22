@@ -290,6 +290,51 @@ def test_an_iterable_of_strings_that_is_no_mapping_binds_by_position():
             SNAPSHOT.query(sql, alone)
 
 
+def test_a_nul_in_a_value_is_bound_whole_though_one_in_the_sql_is_refused():
+    values = ["a\0b", "\0", "ends with one\0", "\0\0é\0", b"\0", b"a\0b"]
+    rows = list(enumerate(values))
+    named = [{"id": id + 100, "v": value} for id, value in rows]
+    table = "CREATE TABLE t(id INTEGER PRIMARY KEY, v)"
+    by_place = "INSERT INTO t VALUES (?, ?)"
+    by_name = "INSERT INTO t VALUES (:id, :v)"
+    read = "SELECT id, v, typeof(v), length(CAST(v AS BLOB)) FROM t ORDER BY id"
+    echo = "SELECT ?, typeof(?)"
+    stock = sqlite3.connect(":memory:", isolation_level=None)
+    stock.execute(table)
+    stock.executemany(by_place, rows)
+    stock.executemany(by_name, named)
+    theirs = exactly(stock.execute(read).fetchall())
+    echoed = [exactly(stock.execute(echo, (value, value)).fetchall()) for value in values]
+    stock.close()
+    # The standard module keeps every character and every byte.
+    assert [row[1] for row in theirs] == [exact(value) for value in values * 2]
+
+    def echoes(thing):
+        return [exactly(thing.query(echo, (value, value))) for value in values]
+
+    base = SNAPSHOT.execute(table)
+    child = base.executemany(by_place, rows)
+    for one in named:
+        child = child.execute(by_name, one)
+    assert exactly(child.query(read)) == theirs
+    assert echoes(child) == echoed
+    assert child.query_dicts("SELECT v FROM t WHERE id = :id", {"id": 0}) == [{"v": "a\0b"}]
+    with base.begin() as tx:
+        assert tx.executemany(by_place, rows) == len(rows)
+        assert [tx.execute(by_name, one) for one in named] == [1] * len(named)
+        assert exactly(tx.query(read)) == theirs
+        assert echoes(tx) == echoed
+    assert exactly(tx.snapshot.query(read)) == theirs
+    with base.fork() as fork:
+        assert fork.executemany(by_name, named) == len(named)
+        assert [fork.execute(by_place, row) for row in rows] == [1] * len(rows)
+        assert exactly(fork.query(read)) == theirs
+        assert echoes(fork) == echoed
+    # The same text as part of the SQL is refused.
+    with pytest.raises(ValueError, match="NUL character"):
+        base.execute("INSERT INTO t VALUES (1, 'a\0b')")
+
+
 @pytest.mark.parametrize("value", [2**63, -(2**63) - 1, 2**200])
 def test_an_integer_past_64_bits_is_refused_by_both(value):
     with pytest.raises(OverflowError):

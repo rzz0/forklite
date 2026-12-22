@@ -247,6 +247,70 @@ def test_one_call_runs_one_statement(db):
     assert head.query("SELECT 1; -- and a comment") == [(1,)]
 
 
+# SQLite reads SQL up to the first NUL. What is before it here is a statement
+# that deletes every user, or nothing at all, and what is after it never ran.
+CUT_SHORT = [
+    "DELETE FROM users\0 WHERE id = 1",
+    "DELETE FROM users;\0 DELETE FROM users",
+    "DELETE FROM users\0",
+    "\0DELETE FROM users",
+    "DELETE FROM users WHERE name <> 'a\0b'",
+    "DELETE FROM users -- every one of them\0",
+    "DELETE FROM users WHERE name <> 'é\0'",
+]
+
+
+def pool(db):
+    return {name: count for name, count in db.stats().items() if name.startswith("pool")}
+
+
+def test_sql_with_a_nul_in_it_is_refused_whole_as_in_the_standard_module(db):
+    base = db.head
+    count = "SELECT count(*) FROM users"
+    stock = sqlite3.connect(":memory:", isolation_level=None)
+    stock.executescript(SCHEMA)
+    with base.begin() as tx, base.fork() as fork:
+        before = pool(db)
+        for sql in CUT_SHORT:
+            for name, thing in (("Snapshot", base), ("Transaction", tx), ("Fork", fork)):
+                for call in (
+                    lambda: thing.query(sql),
+                    lambda: thing.query_dicts(sql),
+                    lambda: thing.execute(sql),
+                    lambda: thing.executemany(sql, [(), ()]),
+                    lambda: thing.executescript(sql),
+                    lambda: thing.query(sql=sql, params=()),
+                ):
+                    at = sql.index("\0")
+                    with pytest.raises(ValueError, match=f"NUL character, at index {at};"):
+                        call()
+                    # Nothing ran: the transaction and the fork are as they were.
+                    assert tx.query(count) == fork.query(count) == [(3,)], (name, sql)
+            for call in (
+                lambda: stock.execute(sql),
+                lambda: stock.executemany(sql, [(), ()]),
+                lambda: stock.executescript(sql),
+            ):
+                # `ValueError` from `executescript`, and from the rest before Python 3.12.
+                with pytest.raises((sqlite3.ProgrammingError, ValueError), match="null character"):
+                    call()
+        # The text is refused before a connection is taken for it.
+        assert pool(db) == before
+        # The transaction is still open, the fork is not closed, and both go on.
+        assert tx.is_open and not fork.closed
+        assert tx.execute("DELETE FROM users WHERE id = 3") == 1
+        assert fork.execute("DELETE FROM users WHERE id > 1") == 2
+        assert fork.snapshot().query(count) == [(1,)]
+    assert tx.snapshot.query(count) == [(2,)]
+    assert base.query(count) == stock.execute(count).fetchall() == [(3,)]
+    stock.close()
+    # One that has ended is not asked: the text is refused first.
+    with pytest.raises(ValueError, match="NUL character"):
+        tx.query("SELECT 1\0")
+    with pytest.raises(forklite.ClosedError):
+        tx.query("SELECT 1")
+
+
 def test_errors_share_a_base_class(db):
     assert issubclass(forklite.SqliteError, forklite.Error)
     assert issubclass(forklite.InvalidImageError, forklite.Error)
