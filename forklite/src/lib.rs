@@ -66,6 +66,7 @@ mod db;
 mod diff;
 mod ffi;
 pub mod page_table;
+mod policy;
 #[doc(hidden)]
 pub mod probe;
 
@@ -82,6 +83,10 @@ pub use db::{
 };
 #[doc(hidden)]
 pub use diff::{Diff, DiffRow, SchemaRow, TableDiff};
+// What untrusted SQL may do on a pooled connection. Not part of the stable
+// API.
+#[doc(hidden)]
+pub use policy::Policy;
 pub use rusqlite;
 
 /// Compiles and runs the Rust examples in the README as tests. The manifest

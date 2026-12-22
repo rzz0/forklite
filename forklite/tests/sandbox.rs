@@ -1,0 +1,497 @@
+//! What SQL may do under a policy.
+//!
+//! The library answers SQLite's authorizer from a table that denies by
+//! default (`src/policy.rs`). This file has a table of its own, written from
+//! SQLite's documentation and not from the library's, and holds the two
+//! together in three ways:
+//!
+//! - **Nothing is missing.** The action codes are read from the header of
+//!   the SQLite that is bundled, and the functions from the engine itself.
+//!   One that has no line here fails the test: a new code or function is
+//!   refused by the library until somebody decides what it is, and this is
+//!   where that somebody finds out.
+//! - **A line is about what it says.** Each statement of the table runs on a
+//!   stock connection with an authorizer that records, and SQLite has to ask
+//!   about the action the line names.
+//! - **The library answers as the line says.** Each statement runs through
+//!   `Snapshot::read` under every preset, and is refused exactly where the
+//!   line says. Without a policy every one of them runs, so a refusal is the
+//!   policy's and not the statement's.
+//!
+//! With the authorizer taken away (`Fault::NoAuthorizer`) the third fails.
+
+use std::collections::BTreeSet;
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+
+use forklite::rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+use forklite::rusqlite::{Connection, ErrorCode};
+use forklite::{Db, Error, Options, Policy, Snapshot};
+
+/// The least preset that allows something.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Least {
+    ReadOnly,
+    Dml,
+    DmlDdl,
+    Never,
+}
+
+const PRESETS: [Policy; 3] = [Policy::ReadOnly, Policy::Dml, Policy::DmlDdl];
+
+fn allows(policy: Policy, least: Least) -> bool {
+    let granted = match policy {
+        Policy::Trusted => return true,
+        Policy::ReadOnly => Least::ReadOnly,
+        Policy::Dml => Least::Dml,
+        Policy::DmlDdl => Least::DmlDdl,
+        other => panic!("{other:?} has no line in this file"),
+    };
+    least <= granted
+}
+
+/// What the statements below run on, in the library and in stock SQLite.
+const FIXTURE: &str = "
+    CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
+    INSERT INTO t VALUES (1, 'a'), (2, 'b');
+    CREATE INDEX t_v ON t(v);
+    CREATE VIEW w AS SELECT v FROM t;
+    CREATE TABLE u(a, b);
+    CREATE TRIGGER tr AFTER DELETE ON u BEGIN SELECT 1; END;
+    CREATE TABLE s(id INTEGER PRIMARY KEY AUTOINCREMENT, v);
+    INSERT INTO s(v) VALUES ('a');
+    CREATE TRIGGER copy AFTER INSERT ON s BEGIN INSERT INTO u VALUES (new.id, upper(new.v)); END;
+    ANALYZE;
+    CREATE VIRTUAL TABLE f USING fts5(a);";
+
+/// One action code of `sqlite3.h`.
+struct Action {
+    name: &'static str,
+    code: i32,
+    /// Whether a question of SQLite's is about this action.
+    is: fn(&AuthAction<'_>) -> bool,
+    /// A statement that makes SQLite ask it.
+    sql: &'static str,
+    /// What a stock connection needs first and a pooled connection of the
+    /// library cannot have: something temporary, something attached. A line
+    /// that has it is one the library refuses before SQLite gets to ask.
+    only_in_stock: &'static str,
+    least: Least,
+}
+
+const fn action(
+    name: &'static str,
+    code: i32,
+    is: fn(&AuthAction<'_>) -> bool,
+    sql: &'static str,
+    least: Least,
+) -> Action {
+    Action { name, code, is, sql, only_in_stock: "", least }
+}
+
+const fn after(only_in_stock: &'static str, line: Action) -> Action {
+    Action { only_in_stock, ..line }
+}
+
+const TEMP: &str = "
+    CREATE TEMP TABLE tt(a);
+    CREATE INDEX temp.tt_a ON tt(a);
+    CREATE TEMP TRIGGER ttr AFTER DELETE ON tt BEGIN SELECT 1; END;
+    CREATE TEMP VIEW tv AS SELECT 1;";
+
+#[rustfmt::skip]
+const ACTIONS: &[Action] = &[
+    action("SQLITE_CREATE_INDEX", 1, |a| matches!(a, AuthAction::CreateIndex { .. }),
+        "CREATE INDEX u_a ON u(a)", Least::DmlDdl),
+    action("SQLITE_CREATE_TABLE", 2, |a| matches!(a, AuthAction::CreateTable { .. }),
+        "CREATE TABLE n(a)", Least::DmlDdl),
+    after("CREATE TEMP TABLE tt(a)", action("SQLITE_CREATE_TEMP_INDEX", 3,
+        |a| matches!(a, AuthAction::CreateTempIndex { .. }),
+        "CREATE INDEX temp.tt_a ON tt(a)", Least::Never)),
+    action("SQLITE_CREATE_TEMP_TABLE", 4, |a| matches!(a, AuthAction::CreateTempTable { .. }),
+        "CREATE TEMP TABLE tt(a)", Least::Never),
+    action("SQLITE_CREATE_TEMP_TRIGGER", 5, |a| matches!(a, AuthAction::CreateTempTrigger { .. }),
+        "CREATE TEMP TRIGGER ttr AFTER DELETE ON t BEGIN SELECT 1; END", Least::Never),
+    action("SQLITE_CREATE_TEMP_VIEW", 6, |a| matches!(a, AuthAction::CreateTempView { .. }),
+        "CREATE TEMP VIEW tv AS SELECT 1", Least::Never),
+    action("SQLITE_CREATE_TRIGGER", 7, |a| matches!(a, AuthAction::CreateTrigger { .. }),
+        "CREATE TRIGGER tr2 AFTER DELETE ON t BEGIN SELECT 1; END", Least::DmlDdl),
+    action("SQLITE_CREATE_VIEW", 8, |a| matches!(a, AuthAction::CreateView { .. }),
+        "CREATE VIEW w2 AS SELECT 1", Least::DmlDdl),
+    action("SQLITE_DELETE", 9, |a| matches!(a, AuthAction::Delete { .. }),
+        "DELETE FROM t", Least::Dml),
+    action("SQLITE_DROP_INDEX", 10, |a| matches!(a, AuthAction::DropIndex { .. }),
+        "DROP INDEX t_v", Least::DmlDdl),
+    action("SQLITE_DROP_TABLE", 11, |a| matches!(a, AuthAction::DropTable { .. }),
+        "DROP TABLE u", Least::DmlDdl),
+    after(TEMP, action("SQLITE_DROP_TEMP_INDEX", 12,
+        |a| matches!(a, AuthAction::DropTempIndex { .. }),
+        "DROP INDEX temp.tt_a", Least::Never)),
+    after(TEMP, action("SQLITE_DROP_TEMP_TABLE", 13,
+        |a| matches!(a, AuthAction::DropTempTable { .. }),
+        "DROP TABLE temp.tt", Least::Never)),
+    after(TEMP, action("SQLITE_DROP_TEMP_TRIGGER", 14,
+        |a| matches!(a, AuthAction::DropTempTrigger { .. }),
+        "DROP TRIGGER temp.ttr", Least::Never)),
+    after(TEMP, action("SQLITE_DROP_TEMP_VIEW", 15,
+        |a| matches!(a, AuthAction::DropTempView { .. }),
+        "DROP VIEW temp.tv", Least::Never)),
+    action("SQLITE_DROP_TRIGGER", 16, |a| matches!(a, AuthAction::DropTrigger { .. }),
+        "DROP TRIGGER tr", Least::DmlDdl),
+    action("SQLITE_DROP_VIEW", 17, |a| matches!(a, AuthAction::DropView { .. }),
+        "DROP VIEW w", Least::DmlDdl),
+    action("SQLITE_INSERT", 18, |a| matches!(a, AuthAction::Insert { .. }),
+        "INSERT INTO t(v) VALUES ('c')", Least::Dml),
+    action("SQLITE_PRAGMA", 19, |a| matches!(a, AuthAction::Pragma { .. }),
+        "PRAGMA writable_schema = ON", Least::Never),
+    action("SQLITE_READ", 20, |a| matches!(a, AuthAction::Read { .. }),
+        "SELECT v FROM t", Least::ReadOnly),
+    action("SQLITE_SELECT", 21, |a| matches!(a, AuthAction::Select),
+        "SELECT 1", Least::ReadOnly),
+    action("SQLITE_TRANSACTION", 22, |a| matches!(a, AuthAction::Transaction { .. }),
+        "BEGIN", Least::Never),
+    action("SQLITE_UPDATE", 23, |a| matches!(a, AuthAction::Update { .. }),
+        "UPDATE t SET v = 'd'", Least::Dml),
+    action("SQLITE_ATTACH", 24, |a| matches!(a, AuthAction::Attach { .. }),
+        "ATTACH ':memory:' AS other", Least::Never),
+    after("ATTACH ':memory:' AS other", action("SQLITE_DETACH", 25,
+        |a| matches!(a, AuthAction::Detach { .. }),
+        "DETACH other", Least::Never)),
+    action("SQLITE_ALTER_TABLE", 26, |a| matches!(a, AuthAction::AlterTable { .. }),
+        "ALTER TABLE u ADD COLUMN c", Least::DmlDdl),
+    action("SQLITE_REINDEX", 27, |a| matches!(a, AuthAction::Reindex { .. }),
+        "REINDEX t_v", Least::DmlDdl),
+    action("SQLITE_ANALYZE", 28, |a| matches!(a, AuthAction::Analyze { .. }),
+        "ANALYZE", Least::DmlDdl),
+    action("SQLITE_CREATE_VTABLE", 29, |a| matches!(a, AuthAction::CreateVtable { .. }),
+        "CREATE VIRTUAL TABLE f2 USING fts5(a)", Least::Never),
+    action("SQLITE_DROP_VTABLE", 30, |a| matches!(a, AuthAction::DropVtable { .. }),
+        "DROP TABLE f", Least::Never),
+    action("SQLITE_FUNCTION", 31, |a| matches!(a, AuthAction::Function { .. }),
+        "SELECT abs(1)", Least::ReadOnly),
+    action("SQLITE_SAVEPOINT", 32, |a| matches!(a, AuthAction::Savepoint { .. }),
+        "SAVEPOINT s", Least::Dml),
+    action("SQLITE_RECURSIVE", 33, |a| matches!(a, AuthAction::Recursive),
+        "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 3) \
+         SELECT sum(x) FROM c", Least::ReadOnly),
+];
+
+/// What one line for each action does not say: the same action on a table
+/// of SQLite's own, in a trigger, through a view, and the statements that
+/// are several actions at once.
+#[rustfmt::skip]
+const MORE: &[(&str, Least)] = &[
+    ("SELECT name, sql FROM sqlite_schema", Least::ReadOnly),
+    ("SELECT * FROM sqlite_temp_schema", Least::ReadOnly),
+    ("SELECT seq FROM sqlite_sequence", Least::ReadOnly),
+    ("SELECT stat FROM sqlite_stat1", Least::ReadOnly),
+    ("SELECT t.v, w.v FROM t JOIN w ON t.v = w.v WHERE t.id IN (SELECT id FROM s)", Least::ReadOnly),
+    ("SELECT * FROM json_each('[1, 2]')", Least::ReadOnly),
+    ("EXPLAIN QUERY PLAN SELECT v FROM t", Least::ReadOnly),
+    // It reads the pages of the file, the free ones too.
+    ("SELECT * FROM dbstat", Least::Never),
+    ("INSERT INTO t(v) SELECT v FROM t RETURNING id", Least::Dml),
+    ("INSERT INTO t(id, v) VALUES (1, 'q') ON CONFLICT(id) DO UPDATE SET v = excluded.v", Least::Dml),
+    ("REPLACE INTO t(id, v) VALUES (1, 'r')", Least::Dml),
+    // A trigger writes for the statement that fires it, and SQLite counts
+    // the rows of an AUTOINCREMENT table without asking.
+    ("INSERT INTO s(v) VALUES ('b')", Least::Dml),
+    ("SAVEPOINT s; INSERT INTO t(v) VALUES ('c'); ROLLBACK TO s; RELEASE s", Least::Dml),
+    // The tables SQLite keeps for itself are part of the schema.
+    ("UPDATE sqlite_sequence SET seq = 99", Least::DmlDdl),
+    ("DELETE FROM sqlite_stat1", Least::DmlDdl),
+    ("INSERT INTO sqlite_stat1 VALUES ('t', NULL, '1000000')", Least::DmlDdl),
+    ("CREATE TABLE a2(id INTEGER PRIMARY KEY AUTOINCREMENT); DROP TABLE a2", Least::DmlDdl),
+    ("CREATE TABLE n AS SELECT v FROM t", Least::DmlDdl),
+    ("DROP TABLE s", Least::DmlDdl),
+    ("ALTER TABLE u RENAME TO u2", Least::DmlDdl),
+    ("ALTER TABLE u RENAME COLUMN a TO z", Least::DmlDdl),
+    ("ALTER TABLE u DROP COLUMN b", Least::DmlDdl),
+    ("ANALYZE t", Least::DmlDdl),
+    ("REINDEX", Least::DmlDdl),
+    // It attaches the copy it makes, to a file of any name.
+    ("VACUUM", Least::Never),
+    ("VACUUM INTO 'file:sandbox_never?mode=memory'", Least::Never),
+    ("BEGIN IMMEDIATE", Least::Never),
+    ("PRAGMA table_info(t)", Least::Never),
+    ("SELECT * FROM pragma_table_info('t')", Least::Never),
+    ("PRAGMA foreign_keys = OFF", Least::Never),
+    ("PRAGMA journal_mode = DELETE", Least::Never),
+    ("CREATE TABLE temp.n(a)", Least::Never),
+];
+
+/// `sqlite3.h` of the SQLite that `libsqlite3-sys` bundles, found where
+/// cargo keeps the crate.
+fn bundled_header() -> String {
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
+    let out = Command::new(cargo)
+        .args(["metadata", "--format-version", "1", "--offline"])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .expect("cargo metadata runs");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let metadata = String::from_utf8(out.stdout).unwrap();
+    // The manifest of each package is a string of its own; this is JSON,
+    // where a backslash of a Windows path is written twice.
+    let manifest = metadata
+        .split("\"manifest_path\":\"")
+        .skip(1)
+        .filter_map(|rest| rest.split('"').next())
+        .map(|path| path.replace("\\\\", "/"))
+        .find(|path| path.contains("/libsqlite3-sys-"))
+        .expect("libsqlite3-sys is a dependency");
+    let header = manifest.replace("Cargo.toml", "sqlite3/sqlite3.h");
+    std::fs::read_to_string(&header).unwrap_or_else(|why| panic!("{header}: {why}"))
+}
+
+/// The action codes the header defines, name and number.
+fn codes_of(header: &str) -> BTreeSet<(String, i32)> {
+    let section = header
+        .split("CAPI3REF: Authorizer Action Codes")
+        .nth(1)
+        .and_then(|rest| rest.split("CAPI3REF:").next())
+        .expect("the header has the section of the action codes");
+    section
+        .lines()
+        .filter_map(|line| {
+            let mut words = line.strip_prefix("#define ")?.split_whitespace();
+            Some((words.next()?.to_owned(), words.next()?.parse().ok()?))
+        })
+        .collect()
+}
+
+#[test]
+fn every_action_code_of_the_bundled_header_has_a_line() {
+    let header = codes_of(&bundled_header());
+    let lines: BTreeSet<(String, i32)> =
+        ACTIONS.iter().map(|line| (line.name.to_owned(), line.code)).collect();
+    assert_eq!(lines.len(), ACTIONS.len(), "a code has two lines");
+    assert!(header.len() >= 33, "the header was not read as it is written: {header:?}");
+    let unknown: Vec<_> = header.difference(&lines).collect();
+    assert!(
+        unknown.is_empty(),
+        "sqlite3.h has action codes that no line of ACTIONS classifies: {unknown:?}. The \
+         library refuses them; decide what each is, here and in src/policy.rs"
+    );
+    let gone: Vec<_> = lines.difference(&header).collect();
+    assert!(gone.is_empty(), "ACTIONS has lines the header does not: {gone:?}");
+}
+
+fn stock() -> Connection {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(FIXTURE).unwrap();
+    conn
+}
+
+#[test]
+fn each_line_is_about_the_action_it_names() {
+    for line in ACTIONS {
+        let mut conn = stock();
+        conn.execute_batch(line.only_in_stock).unwrap();
+        let asked = Arc::new(Mutex::new(false));
+        let (seen, is) = (asked.clone(), line.is);
+        conn.authorizer(Some(move |question: AuthContext<'_>| {
+            if is(&question.action) {
+                *seen.lock().unwrap() = true;
+            }
+            Authorization::Allow
+        }))
+        .unwrap();
+        conn.execute_batch(line.sql).unwrap_or_else(|why| panic!("{}: {why}", line.name));
+        assert!(*asked.lock().unwrap(), "`{}` does not ask about {}", line.sql, line.name);
+    }
+}
+
+/// The fixture as a snapshot of a database with `opts`. It is made on a
+/// fork, which no policy holds.
+fn fixture(opts: Options) -> Snapshot {
+    let db = Db::new(opts).unwrap();
+    let fork = db.fork().unwrap();
+    fork.conn().execute_batch(FIXTURE).unwrap();
+    fork.into_snapshot().unwrap()
+}
+
+/// What a pooled connection says to `sql`: nothing, or SQLite's refusal, or
+/// another error.
+#[derive(Debug, PartialEq, Eq)]
+enum Said {
+    Ran,
+    Refused,
+    Failed(String),
+}
+
+/// Whether an error is the authorizer's refusal. SQLite says it in three
+/// ways: `SQLITE_AUTH` for a statement and for a column, each with a
+/// message of its own, and a plain error for a function.
+fn is_refusal(why: &Error) -> bool {
+    let Error::Sqlite(why) = why else { return false };
+    why.sqlite_error_code() == Some(ErrorCode::AuthorizationForStatementDenied)
+        || why.to_string().contains("not authorized to use function")
+}
+
+fn say(snapshot: &Snapshot, sql: &str) -> Said {
+    match snapshot.read(|conn| conn.execute_batch(sql)) {
+        Ok(()) => Said::Ran,
+        Err(why) if is_refusal(&why) => Said::Refused,
+        Err(why) => Said::Failed(why.to_string()),
+    }
+}
+
+/// Holds the library to the table: every statement under every preset, and
+/// under no policy. `Err` says what did not go as its line says.
+fn the_library_answers_as_the_lines_say(with: &Options) -> Result<(), String> {
+    let under = |policy| fixture(Options { policy, ..with.clone() });
+    let (trusted, presets) =
+        (under(Policy::Trusted), PRESETS.map(|policy| (policy, under(policy))));
+    for line in ACTIONS {
+        if line.only_in_stock.is_empty() {
+            // The statement is sound: a refusal below is the policy's.
+            if say(&trusted, line.sql) != Said::Ran {
+                return Err(format!("{}: `{}` does not run without a policy", line.name, line.sql));
+            }
+        }
+        for (policy, snapshot) in &presets {
+            let said = say(snapshot, line.sql);
+            let as_the_line_says = match (allows(*policy, line.least), &said) {
+                (true, Said::Ran) | (false, Said::Refused) => true,
+                // What the statement needs cannot exist on a pooled
+                // connection, and SQLite may say so before it asks.
+                (false, Said::Failed(_)) => !line.only_in_stock.is_empty(),
+                _ => false,
+            };
+            if !as_the_line_says {
+                return Err(format!("{}: `{}` under {policy:?}: {said:?}", line.name, line.sql));
+            }
+        }
+    }
+    for (sql, least) in MORE {
+        if say(&trusted, sql) != Said::Ran {
+            return Err(format!("`{sql}` does not run without a policy"));
+        }
+        for (policy, snapshot) in &presets {
+            let said = say(snapshot, sql);
+            let expected = if allows(*policy, *least) { Said::Ran } else { Said::Refused };
+            if said != expected {
+                return Err(format!("`{sql}` under {policy:?}: {said:?}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn each_statement_is_refused_where_its_line_says() {
+    assert_eq!(the_library_answers_as_the_lines_say(&Options::default()), Ok(()));
+}
+
+#[cfg(feature = "experimental")]
+#[test]
+fn without_the_authorizer_what_a_policy_refuses_runs() {
+    let broken = Options { fault: forklite::Fault::NoAuthorizer, ..Options::default() };
+    let said = the_library_answers_as_the_lines_say(&broken);
+    assert!(said.is_err(), "the table holds with no authorizer on the connection");
+}
+
+// ---------------------------------------------------------------------
+// Functions.
+
+/// The functions of the bundled SQLite a statement may call under every
+/// preset.
+#[rustfmt::skip]
+const FUNCTIONS: &[&str] = &[
+    "->", "->>", "abs", "avg", "bm25", "char", "coalesce", "concat", "concat_ws", "count",
+    "cume_dist", "current_date", "current_time", "current_timestamp", "date", "datetime",
+    "dense_rank", "first_value", "format", "glob", "group_concat", "hex", "highlight", "if",
+    "ifnull", "iif", "instr", "json", "json_array", "json_array_insert", "json_array_length",
+    "json_error_position", "json_extract", "json_group_array", "json_group_object",
+    "json_insert", "json_object", "json_patch", "json_pretty", "json_quote", "json_remove",
+    "json_replace", "json_set", "json_type", "json_valid", "jsonb", "jsonb_array",
+    "jsonb_array_insert", "jsonb_extract", "jsonb_group_array", "jsonb_group_object",
+    "jsonb_insert", "jsonb_object", "jsonb_patch", "jsonb_remove", "jsonb_replace", "jsonb_set",
+    "julianday", "lag", "last_insert_rowid", "last_value", "lead", "length", "like",
+    "likelihood", "likely", "lower", "ltrim", "match", "matchinfo", "max", "min", "nth_value",
+    "ntile", "nullif", "octet_length", "offsets", "percent_rank", "printf", "quote", "random",
+    "randomblob", "rank", "replace", "round", "row_number", "rtrim", "sign", "snippet",
+    "soundex", "sqlite_version", "strftime", "string_agg", "substr", "substring", "subtype",
+    "sum", "time", "timediff", "total", "trim", "typeof", "unhex", "unicode", "unistr",
+    "unistr_quote", "unixepoch", "unlikely", "upper", "zeroblob",
+];
+
+/// And those it may not, each for its reason.
+const REFUSED_FUNCTIONS: &[(&str, &str)] = &[
+    ("changes", "a reused connection carries it over from the call before"),
+    ("total_changes", "a reused connection carries it over from the call before"),
+    ("load_extension", "loads code"),
+    ("fts3_tokenizer", "takes and gives pointers to code"),
+    ("fts5", "gives a pointer to code"),
+    ("fts5_get_locale", "of FTS5, about a locale"),
+    ("fts5_locale", "of FTS5, about a locale"),
+    ("fts5_insttoken", "of FTS5, about a token"),
+    ("fts5_source_id", "about the host"),
+    ("sqlite_source_id", "about the host"),
+    ("sqlite_compileoption_get", "about the host"),
+    ("sqlite_compileoption_used", "about the host"),
+    ("sqlite_log", "writes to the log of the host"),
+    ("optimize", "runs statements of its own"),
+    ("rtreecheck", "runs statements of its own"),
+    ("rtreedepth", "reads a node of a tree it is given as bytes"),
+    ("rtreenode", "reads a node of a tree it is given as bytes"),
+];
+
+/// Every function the engine has, with a number of arguments it takes;
+/// negative for one that takes any number.
+fn functions_of_the_engine() -> Vec<(String, i64)> {
+    let conn = stock();
+    let mut stmt = conn
+        .prepare("SELECT name, max(narg) FROM pragma_function_list GROUP BY name ORDER BY name")
+        .unwrap();
+    stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?))).unwrap().map(Result::unwrap).collect()
+}
+
+/// A statement that calls `name`.
+fn call(name: &str, arguments: i64) -> String {
+    match name {
+        "->" | "->>" => format!("SELECT '{{}}' {name} '$'"),
+        "current_date" | "current_time" | "current_timestamp" => format!("SELECT {name}"),
+        _ => {
+            let arguments = vec!["1"; usize::try_from(arguments).unwrap_or(1)].join(", ");
+            format!("SELECT {name}({arguments})")
+        }
+    }
+}
+
+#[test]
+fn every_function_of_the_engine_is_allowed_or_refused_on_purpose() {
+    let engine = functions_of_the_engine();
+    let snapshot = fixture(Options { policy: Policy::ReadOnly, ..Options::default() });
+    let mut unknown = Vec::new();
+    let mut compiled = 0;
+    for (name, arguments) in &engine {
+        let allowed = FUNCTIONS.contains(&name.as_str());
+        let refused = REFUSED_FUNCTIONS.iter().any(|(refused, _)| refused == name);
+        assert!(!(allowed && refused), "{name} is in both lists");
+        if !allowed && !refused {
+            unknown.push(name.clone());
+            continue;
+        }
+        // The question is asked when the statement is compiled, so that is
+        // as far as this goes. A call that does not compile for another
+        // reason was still asked about first.
+        let sql = call(name, *arguments);
+        let said = snapshot.read(|conn| conn.prepare(&sql).map(|_| ()));
+        let was_refused = said.as_ref().is_err_and(is_refusal);
+        assert_eq!(was_refused, refused, "`{sql}` under ReadOnly: {said:?}");
+        compiled += usize::from(said.is_ok());
+    }
+    assert!(
+        unknown.is_empty(),
+        "the engine has functions that neither list of this file names: {unknown:?}. The \
+         library refuses them; decide what each is, here and in src/policy.rs"
+    );
+    let known: BTreeSet<&str> = engine.iter().map(|(name, _)| name.as_str()).collect();
+    for name in FUNCTIONS.iter().chain(REFUSED_FUNCTIONS.iter().map(|(name, _)| name)) {
+        assert!(known.contains(name), "{name} is listed and the engine has no such function");
+    }
+    // Most calls compile whole, so "not refused" is not "failed some other way".
+    assert!(compiled * 10 >= FUNCTIONS.len() * 7, "{compiled} of {} compiled", FUNCTIONS.len());
+}

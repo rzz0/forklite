@@ -7,12 +7,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use parking_lot::Mutex;
+use rusqlite::hooks::AuthContext;
 use rusqlite::{Connection, OpenFlags, TransactionState, ffi};
 
 use crate::diff::{self, Diff};
 use crate::ffi::conn as raw;
 use crate::ffi::vfs::{self, ForkFile};
 use crate::page_table::{self, PageTable};
+use crate::policy::Policy;
 use crate::probe::{self, Phase};
 
 const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
@@ -214,13 +216,16 @@ pub enum Fault {
     /// transaction is closed, so the answers stay right; only the cost
     /// changes.
     AbandonKeepsTransaction,
+    /// A pooled connection of a database with a policy gets no authorizer,
+    /// so its SQL may do anything.
+    NoAuthorizer,
 }
 
 #[cfg(feature = "experimental")]
 impl Fault {
     /// Every variant, in the order of the declaration. `tests/faults.rs`
     /// fails when one is missing.
-    pub const ALL: [Fault; 11] = [
+    pub const ALL: [Fault; 12] = [
         Fault::None,
         Fault::DirtyConnection,
         Fault::StaleRowid,
@@ -232,6 +237,7 @@ impl Fault {
         Fault::OpenEveryTime,
         Fault::PurgeRefused,
         Fault::AbandonKeepsTransaction,
+        Fault::NoAuthorizer,
     ];
 }
 
@@ -342,6 +348,14 @@ pub struct Options {
     /// passed to [`Snapshot::apply`] and [`Snapshot::read`] run on reused
     /// connections and must not change connection settings.
     pub on_connect: Option<ConnectHook>,
+    /// What the SQL run by [`Snapshot::apply`], [`Snapshot::read`] and
+    /// [`Snapshot::begin`] may do; see [`Policy`]. The default asks
+    /// nothing. `on_connect` runs before the policy is in force, and a
+    /// [`Fork`] carries none.
+    ///
+    /// Not part of the stable API.
+    #[doc(hidden)]
+    pub policy: Policy,
     /// Experiment switches; leave at the default. Present only with the
     /// cargo feature `experimental`.
     #[cfg(feature = "experimental")]
@@ -415,6 +429,7 @@ impl Default for Options {
             lookaside: true,
             pool_size: 16,
             on_connect: None,
+            policy: Policy::Trusted,
             #[cfg(feature = "experimental")]
             experiment: Experiment::default(),
             #[cfg(feature = "experimental")]
@@ -435,6 +450,7 @@ impl fmt::Debug for Options {
             .field("lookaside", &self.lookaside)
             .field("pool_size", &self.pool_size)
             .field("on_connect", &self.on_connect.as_ref().map(|_| "set"))
+            .field("policy", &self.policy)
             .field("experiment", &self.experiment())
             .field("fault", &self.fault())
             .field("sqlite_version", &self.sqlite_version())
@@ -839,7 +855,14 @@ impl Shared {
             self.pool.reused.fetch_add(1, Ordering::Relaxed);
             return Ok(lease);
         }
-        let (conn, file, _) = open_connection(snapshot.table.clone(), &self.opts)?;
+        let (mut conn, file, _) = open_connection(snapshot.table.clone(), &self.opts)?;
+        // From here on SQLite asks the policy about every statement it
+        // compiles on this connection. What `open_connection` ran, the
+        // caller's `on_connect` included, was not asked about.
+        let policy = self.opts.policy;
+        if policy.asks() && !self.opts.has(Fault::NoAuthorizer) {
+            conn.authorizer(Some(move |asked: AuthContext<'_>| policy.decide(&asked)))?;
+        }
         self.pool.opened.fetch_add(1, Ordering::Relaxed);
         Ok(Lease {
             conn,

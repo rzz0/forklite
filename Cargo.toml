@@ -10,7 +10,7 @@ repository = "https://github.com/rzz0/forklite"
 rust-version = "1.95"
 
 [workspace.dependencies]
-rusqlite = { version = "0.44", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled", "hooks"] }
 parking_lot = "0.13"
 proptest = "1.12"
 

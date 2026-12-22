@@ -1,0 +1,334 @@
+//! What the SQL of a pooled call may do.
+//!
+//! SQLite asks an authorizer, while it compiles a statement, about every
+//! action the statement would take. This module is the table the answers
+//! come from. It denies by default: an action, a function or a system table
+//! that is not named here is refused, and so is one a later SQLite or a later
+//! `rusqlite` adds until somebody gives it a line. `tests/sandbox.rs` reads
+//! the action codes from the header of the bundled SQLite and the functions
+//! from the engine, and fails when one of them has no line in its own copy
+//! of the table.
+
+use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+/// What SQL may do on the connections that [`Snapshot::apply`],
+/// [`Snapshot::read`] and [`Snapshot::begin`] run it on. It is a property of
+/// the database: every pooled connection of a [`Db`] carries the same one.
+///
+/// A policy is about the text of SQL statements, for a program that runs
+/// SQL it did not write. The Rust code that calls the library is trusted:
+/// it holds the connection, and nothing here is a defence against it.
+///
+/// [`Snapshot::fork`] is the way out. A fork's connection carries no
+/// policy, whatever the database says, so it is where a program does what
+/// its own SQL needs and a policy refuses.
+///
+/// Each preset allows what the one before it allows.
+///
+/// Not part of the stable API.
+///
+/// [`Snapshot::apply`]: crate::Snapshot::apply
+/// [`Snapshot::read`]: crate::Snapshot::read
+/// [`Snapshot::begin`]: crate::Snapshot::begin
+/// [`Snapshot::fork`]: crate::Snapshot::fork
+/// [`Db`]: crate::Db
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Policy {
+    /// No authorizer: the SQL is the caller's own (default).
+    #[default]
+    Trusted,
+    /// `SELECT` from the tables and views of the database, with the
+    /// functions SQLite builds in that read nothing but their arguments.
+    ReadOnly,
+    /// And `INSERT`, `UPDATE` and `DELETE` on its tables, and savepoints.
+    Dml,
+    /// And `CREATE`, `DROP` and `ALTER` of its tables, indexes, views and
+    /// triggers, `REINDEX` and `ANALYZE`.
+    DmlDdl,
+}
+
+/// How much a statement has to be allowed to take an action. The order is
+/// that of the presets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Needs {
+    Read,
+    Write,
+    Schema,
+    /// No preset allows it.
+    Never,
+}
+
+impl Policy {
+    /// The most this policy allows, or `None` when it asks nothing.
+    fn grants(self) -> Option<Needs> {
+        match self {
+            Policy::Trusted => None,
+            Policy::ReadOnly => Some(Needs::Read),
+            Policy::Dml => Some(Needs::Write),
+            Policy::DmlDdl => Some(Needs::Schema),
+        }
+    }
+
+    /// Whether connections under this policy carry an authorizer.
+    pub(crate) fn asks(self) -> bool {
+        self.grants().is_some()
+    }
+
+    /// The answer to one question of SQLite's.
+    pub(crate) fn decide(self, asked: &AuthContext<'_>) -> Authorization {
+        match self.grants() {
+            None => Authorization::Allow,
+            Some(granted) if needs(asked) <= granted => Authorization::Allow,
+            Some(_) => Authorization::Deny,
+        }
+    }
+}
+
+/// The functions a statement may call under any preset: those of the
+/// bundled SQLite that read nothing but their arguments and the row they
+/// are called on. Left out, and so refused: `load_extension`,
+/// `fts3_tokenizer` and `fts5`, which take or give code; `sqlite_log`,
+/// `sqlite_source_id` and the two `sqlite_compileoption` functions, which
+/// are about the host; `changes` and `total_changes`, which a reused
+/// connection carries over from the call before; `optimize` and the three
+/// `rtree` functions, which run statements of their own; and the functions
+/// of FTS5 that take a locale or a token.
+const FUNCTIONS: &[&str] = &[
+    "->",
+    "->>",
+    "abs",
+    "avg",
+    "bm25",
+    "char",
+    "coalesce",
+    "concat",
+    "concat_ws",
+    "count",
+    "cume_dist",
+    "current_date",
+    "current_time",
+    "current_timestamp",
+    "date",
+    "datetime",
+    "dense_rank",
+    "first_value",
+    "format",
+    "glob",
+    "group_concat",
+    "hex",
+    "highlight",
+    "if",
+    "ifnull",
+    "iif",
+    "instr",
+    "json",
+    "json_array",
+    "json_array_insert",
+    "json_array_length",
+    "json_error_position",
+    "json_extract",
+    "json_group_array",
+    "json_group_object",
+    "json_insert",
+    "json_object",
+    "json_patch",
+    "json_pretty",
+    "json_quote",
+    "json_remove",
+    "json_replace",
+    "json_set",
+    "json_type",
+    "json_valid",
+    "jsonb",
+    "jsonb_array",
+    "jsonb_array_insert",
+    "jsonb_extract",
+    "jsonb_group_array",
+    "jsonb_group_object",
+    "jsonb_insert",
+    "jsonb_object",
+    "jsonb_patch",
+    "jsonb_remove",
+    "jsonb_replace",
+    "jsonb_set",
+    "julianday",
+    "lag",
+    "last_insert_rowid",
+    "last_value",
+    "lead",
+    "length",
+    "like",
+    "likelihood",
+    "likely",
+    "lower",
+    "ltrim",
+    "match",
+    "matchinfo",
+    "max",
+    "min",
+    "nth_value",
+    "ntile",
+    "nullif",
+    "octet_length",
+    "offsets",
+    "percent_rank",
+    "printf",
+    "quote",
+    "random",
+    "randomblob",
+    "rank",
+    "replace",
+    "round",
+    "row_number",
+    "rtrim",
+    "sign",
+    "snippet",
+    "soundex",
+    "sqlite_version",
+    "strftime",
+    "string_agg",
+    "substr",
+    "substring",
+    "subtype",
+    "sum",
+    "time",
+    "timediff",
+    "total",
+    "trim",
+    "typeof",
+    "unhex",
+    "unicode",
+    "unistr",
+    "unistr_quote",
+    "unixepoch",
+    "unlikely",
+    "upper",
+    "zeroblob",
+];
+
+/// The functions SQLite calls on its own behalf while it runs `ALTER
+/// TABLE`. A statement cannot name them: SQLite finds them only from SQL it
+/// wrote itself. They are listed because the authorizer is asked all the
+/// same.
+const FUNCTIONS_OF_ALTER: &[&str] = &[
+    "sqlite_add_constraint",
+    "sqlite_check_type",
+    "sqlite_drop_column",
+    "sqlite_drop_constraint",
+    "sqlite_fail",
+    "sqlite_find_constraint",
+    "sqlite_rename_column",
+    "sqlite_rename_quotefix",
+    "sqlite_rename_table",
+    "sqlite_rename_test",
+];
+
+/// The tables of SQLite's own, by the names SQLite gives the authorizer,
+/// that a statement may read. Every other name that starts with `sqlite_`
+/// is refused: a table that is SQLite's and is not known here.
+const SYSTEM_TABLES: &[&str] = &[
+    "sqlite_master",
+    "sqlite_schema",
+    "sqlite_temp_master",
+    "sqlite_temp_schema",
+    "sqlite_sequence",
+    "sqlite_stat1",
+    "sqlite_stat2",
+    "sqlite_stat3",
+    "sqlite_stat4",
+];
+
+/// The schema of `temp`, by its two names.
+const TEMP_SCHEMA: &[&str] = &["sqlite_temp_master", "sqlite_temp_schema"];
+
+/// The virtual tables that exist without being created and that read the
+/// pages of the file and not its rows.
+const PAGE_TABLES: &[&str] = &["dbstat"];
+
+/// SQLite says of the names it passes that their case is arbitrary.
+fn among(names: &[&str], name: &str) -> bool {
+    names.iter().any(|known| known.eq_ignore_ascii_case(name))
+}
+
+fn is_system(name: &str) -> bool {
+    name.get(..7).is_some_and(|start| start.eq_ignore_ascii_case("sqlite_"))
+}
+
+fn is_main(database: Option<&str>) -> bool {
+    database.is_some_and(|name| name.eq_ignore_ascii_case("main"))
+}
+
+fn is_temp(database: Option<&str>) -> bool {
+    database.is_some_and(|name| name.eq_ignore_ascii_case("temp"))
+}
+
+/// What a statement has to be allowed to take the action SQLite asks about.
+fn needs(asked: &AuthContext<'_>) -> Needs {
+    let in_main = |needs| if is_main(asked.database_name) { needs } else { Needs::Never };
+    match asked.action {
+        AuthAction::Select | AuthAction::Recursive => Needs::Read,
+        // Which database a table is in SQLite does not always say. It does
+        // not have to: nothing can be attached and no temporary table can
+        // be made, so what is read is `main`, or the schema of `temp`,
+        // which is empty.
+        AuthAction::Read { table_name, .. } => {
+            if among(PAGE_TABLES, table_name)
+                || (is_system(table_name) && !among(SYSTEM_TABLES, table_name))
+            {
+                Needs::Never
+            } else {
+                Needs::Read
+            }
+        }
+        AuthAction::Function { function_name } => {
+            if among(FUNCTIONS, function_name) {
+                Needs::Read
+            } else if among(FUNCTIONS_OF_ALTER, function_name) {
+                Needs::Schema
+            } else {
+                Needs::Never
+            }
+        }
+        // `ALTER TABLE ... RENAME` rewrites the views and triggers of `temp`
+        // that name what it renames. There are none, and SQLite asks before
+        // it looks. A statement cannot make this update itself: SQLite
+        // lets nobody else write to a schema table.
+        AuthAction::Update { table_name, .. }
+            if is_temp(asked.database_name) && among(TEMP_SCHEMA, table_name) =>
+        {
+            Needs::Schema
+        }
+        // A table of SQLite's own is written by the statements that change
+        // the schema, and SQLite asks about each such write.
+        AuthAction::Insert { table_name }
+        | AuthAction::Delete { table_name }
+        | AuthAction::Update { table_name, .. } => {
+            in_main(if is_system(table_name) { Needs::Schema } else { Needs::Write })
+        }
+        AuthAction::Savepoint { .. } => Needs::Write,
+        AuthAction::CreateTable { .. }
+        | AuthAction::CreateIndex { .. }
+        | AuthAction::CreateView { .. }
+        | AuthAction::CreateTrigger { .. }
+        | AuthAction::DropTable { .. }
+        | AuthAction::DropIndex { .. }
+        | AuthAction::DropView { .. }
+        | AuthAction::DropTrigger { .. }
+        | AuthAction::Reindex { .. }
+        | AuthAction::Analyze { .. } => in_main(Needs::Schema),
+        AuthAction::AlterTable { database_name, .. } => {
+            if is_main(Some(database_name)) {
+                Needs::Schema
+            } else {
+                Needs::Never
+            }
+        }
+        // `BEGIN`, `COMMIT` and `ROLLBACK`, every pragma, `ATTACH` and
+        // `DETACH` (which is also `VACUUM`: it attaches the copy it makes),
+        // temporary objects, virtual tables, a code `rusqlite` does not
+        // know and whatever it names next.
+        _ => Needs::Never,
+    }
+}

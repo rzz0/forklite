@@ -58,6 +58,9 @@ enum Catcher {
     /// `tests/cost.rs`: the answers stay right and only the cost changes, so
     /// the model has nothing to see.
     Cost,
+    /// `tests/sandbox.rs`: the model runs no database with a policy, so it
+    /// asks for nothing a policy would refuse.
+    Sandbox,
 }
 
 /// Where a fault stands in `Fault::ALL`, and who has to catch it.
@@ -86,6 +89,8 @@ fn line(fault: Fault) -> (usize, Catcher) {
         // A connection found inside a transaction is closed, so no answer
         // changes: the next call opens a connection it had no need of.
         Fault::AbandonKeepsTransaction => (10, Catcher::Cost),
+        // SQL that a policy refuses runs.
+        Fault::NoAuthorizer => (11, Catcher::Sandbox),
     }
 }
 
