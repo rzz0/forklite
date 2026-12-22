@@ -384,6 +384,19 @@ pub(crate) fn compare(conn: &Connection) -> rusqlite::Result<Diff> {
 mod tests {
     use super::*;
 
+    // Under Miri the lists of terms are short. This is safe code that
+    // writes text, the lines that run are the same for 60 terms as for
+    // 2000, and a term costs Miri tens of milliseconds: with the long
+    // lists these tests were four fifths of `cargo xtask miri`.
+
+    /// Every number of terms up to this one is joined, each in its turn.
+    const EACH: usize = if cfg!(miri) { 17 } else { 130 };
+    /// As many columns as SQLite gives a table. A chain of that many terms
+    /// is as deep as it is long, and SQLite takes 1000.
+    const WIDEST: usize = if cfg!(miri) { 60 } else { 2000 };
+    /// How deep that many terms are, joined half with half.
+    const LEVELS: usize = if cfg!(miri) { 6 } else { 11 };
+
     fn terms(n: usize) -> Vec<String> {
         (0..n).map(|i| format!("t{i}")).collect()
     }
@@ -420,7 +433,7 @@ mod tests {
 
     #[test]
     fn the_terms_and_their_order_are_those_of_a_chain() {
-        for n in (0..=130).chain([1999, 2000, 4000]) {
+        for n in (0..=EACH).chain([WIDEST - 1, WIDEST, 2 * WIDEST]) {
             for operator in ["AND", "OR"] {
                 let joined = balanced(&terms(n), operator);
                 let chain = terms(n).join(&format!(" {operator} "));
@@ -431,15 +444,15 @@ mod tests {
 
     #[test]
     fn the_depth_follows_the_logarithm_of_the_number_of_terms() {
-        for n in 1..=130_usize {
+        for n in 1..=EACH {
             // The power of two that `n` terms fill at most.
             let levels = usize::try_from(n.next_power_of_two().trailing_zeros()).unwrap();
             assert_eq!(depth(&balanced(&terms(n), "OR")), levels, "{n} terms");
         }
-        // As many columns as SQLite gives a table, and twice that. A chain
-        // is as deep as it is long, and SQLite takes 1000.
-        assert_eq!(depth(&balanced(&terms(2000), "AND")), 11);
-        assert_eq!(depth(&balanced(&terms(4000), "OR")), 12);
+        // As many columns as SQLite gives a table, and twice that: 11 deep
+        // and 12, where a chain is as deep as it is long.
+        assert_eq!(depth(&balanced(&terms(WIDEST), "AND")), LEVELS);
+        assert_eq!(depth(&balanced(&terms(2 * WIDEST), "OR")), LEVELS + 1);
     }
 
     #[test]
@@ -481,11 +494,11 @@ mod tests {
         assert_eq!(queries.order_of_b, r#"b."k" COLLATE "NOCASE", b."l""#);
 
         // As wide as SQLite makes a table, with every column in the key.
-        let names: Vec<String> = (0..2000).map(|i| format!("c{i}")).collect();
+        let names: Vec<String> = (0..WIDEST).map(|i| format!("c{i}")).collect();
         let wide =
             Shape { key: names.clone(), collations: vec![None; names.len()], columns: names };
         let queries = Queries::new("w", &wide);
-        // Eleven for the halves, and one for the call of `typeof`.
-        assert_eq!((depth(&queries.same_key), depth(&queries.differs)), (11, 12));
+        // The levels of the halves, and one for the call of `typeof`.
+        assert_eq!((depth(&queries.same_key), depth(&queries.differs)), (LEVELS, LEVELS + 1));
     }
 }
