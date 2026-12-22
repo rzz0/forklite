@@ -250,6 +250,13 @@ the private copy, pointed at the next snapshot. So what is bounded is the
 peak of pages alive for the call, not how much it writes: a hundred updates
 of the same rows hold the pages of those rows once.
 
+The pages of the snapshot are not the call's, whoever keeps them alive. A
+transaction from `begin` may outlive the snapshot it began on, and then its
+private copy is all that holds those pages. They were never charged, and a
+cut of the file cannot tell them from the ones that were: it gives back the
+fewest pages it can have been charged for. The count is then never under
+what the call allocated, and may stay over it until the call ends.
+
 **Whose file it is.** SQLite opens a nameless file on the VFS of the
 connection and does not say which connection it is for. A thread does not
 say it either, because a transaction from `begin` may move between threads.

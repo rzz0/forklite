@@ -220,6 +220,15 @@ impl ForkFile {
     /// `xTruncate`. A file with a budget gives back the granules the cut
     /// freed, and is charged for the one a cut inside a shared granule
     /// copies.
+    ///
+    /// A granule the file never allocated can be the file's alone: one of a
+    /// snapshot that was dropped while the file was bound to it, which a
+    /// transaction from `begin` allows. Such a granule was never charged,
+    /// and the page table does not say which of the freed ones were. So the
+    /// file gives back the fewest it can have been charged for, as if the
+    /// cut had taken the uncharged ones first. The count is then never
+    /// under what the file holds, and may stay over it until the file is
+    /// bound again or closed.
     fn truncate(&self, size: u64) -> c_int {
         let mut table = self.table.lock();
         let alone =
@@ -236,11 +245,9 @@ impl ForkFile {
                 self.charged.fetch_add(took, Ordering::Relaxed);
                 budget.take(took);
             } else {
-                // No more than the file charged: a granule that became this
-                // file's alone because its snapshot was dropped was never
-                // charged.
                 let charged = self.charged.load(Ordering::Relaxed);
-                let freed = before.saturating_sub(after).min(charged);
+                let never_charged = before.saturating_sub(charged);
+                let freed = before.saturating_sub(after).saturating_sub(never_charged);
                 self.charged.store(charged.saturating_sub(freed), Ordering::Relaxed);
                 budget.give_back(freed);
             }
@@ -1319,6 +1326,41 @@ mod tests {
         assert_eq!(file.truncate(0), ffi::SQLITE_OK);
         assert_eq!(budget.held(), 2);
         drop(other);
+        assert_eq!(budget.held(), 0);
+    }
+
+    #[test]
+    fn a_cut_after_the_snapshot_is_gone_keeps_the_charge_of_a_page_that_stays() {
+        let budget = Budget::new();
+        budget.begin(10);
+        let snapshot = PageTable::from_bytes(&vec![7; 4 * PAGE_SIZE]).unwrap();
+        let file = ForkFile::budgeted(snapshot.clone(), budget.clone());
+        assert_eq!(file.write(0, &[1; PAGE_SIZE]), ffi::SQLITE_OK);
+        assert_eq!(budget.held(), 1);
+        // The three other pages are the file's alone and were never
+        // charged. A cut that frees them frees nothing that was.
+        drop(snapshot);
+        assert_eq!(file.truncate(u64::try_from(PAGE_SIZE).unwrap()), ffi::SQLITE_OK);
+        assert_eq!(budget.held(), 1, "the page the file allocated is still in it");
+        // The page that was charged goes with the next cut.
+        assert_eq!(file.truncate(0), ffi::SQLITE_OK);
+        assert_eq!(budget.held(), 0);
+    }
+
+    #[test]
+    fn a_cut_that_cannot_tell_what_it_freed_errs_on_the_side_of_holding() {
+        let budget = Budget::new();
+        budget.begin(10);
+        let snapshot = PageTable::from_bytes(&vec![7; 4 * PAGE_SIZE]).unwrap();
+        let file = ForkFile::budgeted(snapshot.clone(), budget.clone());
+        let last = u64::try_from(3 * PAGE_SIZE).unwrap();
+        assert_eq!(file.write(last, &[1; PAGE_SIZE]), ffi::SQLITE_OK);
+        drop(snapshot);
+        // The page that was charged is the one that is cut. The file cannot
+        // know, and keeps the charge until it is bound again.
+        assert_eq!(file.truncate(last), ffi::SQLITE_OK);
+        assert_eq!(budget.held(), 1);
+        file.rebind(PageTable::new(), false);
         assert_eq!(budget.held(), 0);
     }
 
