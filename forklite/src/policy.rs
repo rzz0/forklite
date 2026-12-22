@@ -9,6 +9,9 @@
 //! from the engine, and fails when one of them has no line in its own copy
 //! of the table.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 
 /// What SQL may do on the connections that [`Snapshot::apply`],
@@ -77,12 +80,53 @@ impl Policy {
     }
 
     /// The answer to one question of SQLite's.
-    pub(crate) fn decide(self, asked: &AuthContext<'_>) -> Authorization {
+    fn decide(self, asked: &AuthContext<'_>) -> Authorization {
         match self.grants() {
             None => Authorization::Allow,
             Some(granted) if needs(asked) <= granted => Authorization::Allow,
             Some(_) => Authorization::Deny,
         }
+    }
+
+    /// What answers SQLite on a connection: this policy for the SQL of the
+    /// caller, and yes to what the library runs for itself.
+    pub(crate) fn authorizer(
+        self,
+        own: Own,
+    ) -> impl for<'r> FnMut(AuthContext<'r>) -> Authorization + Send + 'static {
+        move |asked| if own.is_speaking() { Authorization::Allow } else { self.decide(&asked) }
+    }
+}
+
+/// Whose SQL a connection is running: the caller's, or the library's own.
+///
+/// The library opens, commits and rolls back the transaction of a pooled
+/// call, and no preset lets a statement do that. So it says when the SQL is
+/// its own, and the authorizer of the connection, which holds a clone,
+/// lets that through. SQLite asks when it compiles a statement, and it
+/// compiles a cached one again after the schema changed, so what counts is
+/// who is speaking at that moment and not who wrote the statement first.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Own(Arc<AtomicBool>);
+
+impl Own {
+    /// Runs `f`, which runs SQL the library wrote and nothing of the
+    /// caller's.
+    pub(crate) fn speak<T>(&self, f: impl FnOnce() -> T) -> T {
+        /// Ends the turn also when `f` unwinds.
+        struct Turn<'a>(&'a AtomicBool);
+        impl Drop for Turn<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Relaxed);
+            }
+        }
+        self.0.store(true, Ordering::Relaxed);
+        let _turn = Turn(&self.0);
+        f()
+    }
+
+    fn is_speaking(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
     }
 }
 

@@ -19,6 +19,12 @@
 //!   policy's and not the statement's.
 //!
 //! With the authorizer taken away (`Fault::NoAuthorizer`) the third fails.
+//!
+//! The transaction of a pooled call is the library's. It begins and ends in
+//! statements that no preset gives to the SQL of the call, and the tests of
+//! the second part hold both halves: the library's own statements pass,
+//! the same statements from a caller do not, and a connection goes back to
+//! the pool whatever its call was refused.
 
 use std::collections::BTreeSet;
 use std::process::Command;
@@ -390,6 +396,114 @@ fn without_the_authorizer_what_a_policy_refuses_runs() {
     let broken = Options { fault: forklite::Fault::NoAuthorizer, ..Options::default() };
     let said = the_library_answers_as_the_lines_say(&broken);
     assert!(said.is_err(), "the table holds with no authorizer on the connection");
+}
+
+// ---------------------------------------------------------------------
+// The library's own statements.
+
+fn count(conn: &Connection) -> forklite::rusqlite::Result<i64> {
+    conn.query_row("SELECT count(*) FROM t", [], |row| row.get(0))
+}
+
+#[test]
+fn the_library_opens_and_ends_its_transaction_under_every_preset() {
+    for policy in PRESETS {
+        let base = fixture(Options { policy, ..Options::default() });
+        let writes = allows(policy, Least::Dml);
+
+        // `apply` begins and commits in SQL no preset gives the closure.
+        let applied = base.apply(|tx| tx.execute("INSERT INTO t(v) VALUES ('c')", []));
+        match applied {
+            Ok((1, next)) if writes => assert_eq!(next.read(count).unwrap(), 3, "{policy:?}"),
+            Err(why) if !writes => assert!(is_refusal(&why), "{policy:?}: {why}"),
+            other => panic!("{policy:?}: {:?}", other.map(|(rows, _)| rows)),
+        }
+        let ((), same) = base.apply(|tx| count(tx).map(|rows| assert_eq!(rows, 2))).unwrap();
+        assert_eq!(same.read(count).unwrap(), 2, "{policy:?}");
+
+        // And so does a transaction that is handed out, committed or not.
+        let mut open = base.begin().unwrap();
+        let wrote = open.conn().unwrap().execute("DELETE FROM t WHERE id = 1", []);
+        assert_eq!(wrote.is_ok(), writes, "{policy:?}: {wrote:?}");
+        let next = open.commit().unwrap();
+        assert_eq!(next.read(count).unwrap(), if writes { 1 } else { 2 }, "{policy:?}");
+        let mut open = base.begin().unwrap();
+        open.rollback();
+        drop(base.begin().unwrap());
+        assert_eq!(base.read(count).unwrap(), 2, "{policy:?}");
+    }
+}
+
+#[test]
+fn a_statement_cannot_end_the_transaction_it_runs_in() {
+    const ENDS: [&str; 5] = ["COMMIT", "END", "ROLLBACK", "BEGIN", "COMMIT; BEGIN"];
+    for policy in PRESETS {
+        let base = fixture(Options { policy, ..Options::default() });
+        let ((), next) = base
+            .apply(|tx| {
+                for sql in ENDS {
+                    let said = tx.execute_batch(sql).map_err(Error::Sqlite);
+                    assert!(said.as_ref().is_err_and(is_refusal), "{policy:?}: `{sql}`: {said:?}");
+                    assert!(!tx.is_autocommit(), "{policy:?}: `{sql}` ended the transaction");
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(next.read(count).unwrap(), 2);
+
+        let mut open = base.begin().unwrap();
+        for sql in ENDS {
+            let conn = open.conn().unwrap();
+            let said = conn.execute_batch(sql).map_err(Error::Sqlite);
+            assert!(said.as_ref().is_err_and(is_refusal), "{policy:?}: `{sql}`: {said:?}");
+            assert!(!conn.is_autocommit(), "{policy:?}: `{sql}` ended the transaction");
+        }
+        open.commit().unwrap();
+    }
+    // Without a policy the same statements do what they say, so the
+    // refusals above are the policy's.
+    let trusted = fixture(Options::default());
+    let open = trusted.begin().unwrap();
+    open.conn().unwrap().execute_batch("COMMIT").unwrap();
+    assert!(open.conn().unwrap().is_autocommit());
+}
+
+#[test]
+fn the_pool_stays_warm_under_a_policy() {
+    for policy in PRESETS {
+        let db = Db::new(Options { policy, ..Options::default() }).unwrap();
+        let fork = db.fork().unwrap();
+        fork.conn().execute_batch(FIXTURE).unwrap();
+        let base = fork.into_snapshot().unwrap();
+        let mut calls = 0;
+        let mut head = base.clone();
+        for round in 0..5 {
+            // A call that works, a call that is refused, a transaction that
+            // is abandoned, and one that fails for a reason of its own.
+            head.read(count).unwrap();
+            assert!(head.read(|conn| conn.execute_batch("PRAGMA cache_size = 1")).is_err());
+            assert!(head.apply(|tx| tx.execute_batch("ATTACH ':memory:' AS other")).is_err());
+            assert!(head.apply(|tx| tx.execute_batch("SELECT * FROM missing")).is_err());
+            drop(head.begin().unwrap());
+            let mut open = head.begin().unwrap();
+            let _ = open.conn().unwrap().execute("INSERT INTO t(v) VALUES ('p')", []);
+            head = open.commit().unwrap();
+            calls += 6;
+            // The schema changes under the widest preset, and the
+            // connection that changed it serves the snapshot it made.
+            if allows(policy, Least::DmlDdl) {
+                let made = head.apply(|tx| tx.execute_batch(&format!("CREATE TABLE r{round}(a)")));
+                head = made.unwrap().1;
+                calls += 1;
+            }
+        }
+        let stats = db.stats();
+        assert_eq!(
+            (stats.pool_opened, stats.pool_reused, stats.pool_discarded),
+            (1, calls - 1, 0),
+            "{policy:?}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------

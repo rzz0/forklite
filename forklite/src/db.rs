@@ -7,14 +7,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use parking_lot::Mutex;
-use rusqlite::hooks::AuthContext;
 use rusqlite::{Connection, OpenFlags, TransactionState, ffi};
 
 use crate::diff::{self, Diff};
 use crate::ffi::conn as raw;
 use crate::ffi::vfs::{self, ForkFile};
 use crate::page_table::{self, PageTable};
-use crate::policy::Policy;
+use crate::policy::{Own, Policy};
 use crate::probe::{self, Phase};
 
 const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
@@ -695,6 +694,9 @@ struct Lease {
     schema_id: Option<SchemaId>,
     /// Schema cookie of the snapshot the lease was bound to.
     cookie: u32,
+    /// Says to the authorizer of `conn`, when it has one, that a statement
+    /// is the library's own.
+    own: Own,
 }
 
 impl Lease {
@@ -722,7 +724,7 @@ impl Lease {
                 }
                 SchemaIdentity::CookieOnly | SchemaIdentity::AlwaysReload => {}
                 SchemaIdentity::ContentHash => {
-                    schema_id = schema_hash(&self.conn)?;
+                    schema_id = self.own.speak(|| schema_hash(&self.conn))?;
                     self.schema_id = Some(schema_id);
                 }
                 SchemaIdentity::UniqueCookie | SchemaIdentity::UniqueCookieChecked => {
@@ -752,10 +754,11 @@ impl Lease {
             return false;
         }
         // Temporary tables, views and triggers live in the connection.
-        let has_temp_objects = self
-            .conn
-            .prepare_cached("SELECT 1 FROM sqlite_temp_schema LIMIT 1")
-            .and_then(|mut stmt| stmt.exists([]));
+        let has_temp_objects = self.own.speak(|| {
+            self.conn
+                .prepare_cached("SELECT 1 FROM sqlite_temp_schema LIMIT 1")
+                .and_then(|mut stmt| stmt.exists([]))
+        });
         matches!(has_temp_objects, Ok(false))
     }
 }
@@ -845,7 +848,7 @@ impl Shared {
             };
             if reload {
                 let _probe = probe::span(Phase::SchemaReload);
-                lease.conn.execute_batch("PRAGMA writable_schema=RESET")?;
+                lease.own.speak(|| lease.conn.execute_batch("PRAGMA writable_schema=RESET"))?;
             }
             lease.schema_id = Some(snapshot.schema_id);
             lease.cookie = schema_cookie(&snapshot.table);
@@ -857,11 +860,13 @@ impl Shared {
         }
         let (mut conn, file, _) = open_connection(snapshot.table.clone(), &self.opts)?;
         // From here on SQLite asks the policy about every statement it
-        // compiles on this connection. What `open_connection` ran, the
-        // caller's `on_connect` included, was not asked about.
+        // compiles on this connection, but for those the library says are
+        // its own. What `open_connection` ran, the caller's `on_connect`
+        // included, was not asked about.
+        let own = Own::default();
         let policy = self.opts.policy;
         if policy.asks() && !self.opts.has(Fault::NoAuthorizer) {
-            conn.authorizer(Some(move |asked: AuthContext<'_>| policy.decide(&asked)))?;
+            conn.authorizer(Some(policy.authorizer(own.clone())))?;
         }
         self.pool.opened.fetch_add(1, Ordering::Relaxed);
         Ok(Lease {
@@ -869,6 +874,7 @@ impl Shared {
             file,
             schema_id: Some(snapshot.schema_id),
             cookie: schema_cookie(&snapshot.table),
+            own,
         })
     }
 
@@ -911,7 +917,7 @@ impl Shared {
         if lease.conn.is_autocommit() || self.opts.has(Fault::AbandonKeepsTransaction) {
             return self.checkin(lease);
         }
-        match lease.conn.execute_batch("ROLLBACK") {
+        match lease.own.speak(|| lease.conn.execute_batch("ROLLBACK")) {
             Ok(()) => self.checkin(lease),
             // The transaction is still open. Returning here drops the
             // lease, which closes the connection, and that ends the
@@ -1128,18 +1134,28 @@ impl Snapshot {
         f: impl FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<T>,
     ) -> Result<(T, Snapshot), Error> {
         let mut lease = self.shared.checkout(self)?;
+        // The transaction is the library's: it begins and ends in SQL that
+        // a policy refuses to the closure.
+        let own = lease.own.clone();
         let result = {
             let begin = probe::span(Phase::Begin);
-            let tx = lease.conn.transaction();
+            let tx = own.speak(|| lease.conn.transaction());
             drop(begin);
             match tx {
                 Ok(tx) => {
                     let closure = probe::span(Phase::Closure);
                     let out = f(&tx);
                     drop(closure);
-                    out.and_then(|out| {
-                        let _probe = probe::span(Phase::Commit);
-                        tx.commit().map(|()| out)
+                    own.speak(|| match out {
+                        Ok(out) => {
+                            let _probe = probe::span(Phase::Commit);
+                            tx.commit().map(|()| out)
+                        }
+                        // Dropping the transaction rolls it back.
+                        Err(e) => {
+                            drop(tx);
+                            Err(e)
+                        }
                     })
                 }
                 Err(e) => Err(e),
@@ -1180,7 +1196,7 @@ impl Snapshot {
         let lease = self.shared.checkout(self)?;
         let begun = {
             let _probe = probe::span(Phase::Begin);
-            lease.conn.execute_batch("BEGIN")
+            lease.own.speak(|| lease.conn.execute_batch("BEGIN"))
         };
         if let Err(e) = begun {
             self.shared.checkin(lease);
@@ -1317,7 +1333,7 @@ impl OpenTransaction {
         };
         let committed = {
             let _probe = probe::span(Phase::Commit);
-            lease.conn.execute_batch("COMMIT")
+            lease.own.speak(|| lease.conn.execute_batch("COMMIT"))
         };
         let outcome = match committed {
             Ok(()) => lease.freeze(self.base, &self.shared),

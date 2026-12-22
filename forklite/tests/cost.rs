@@ -15,7 +15,7 @@
 
 use forklite::page_table::{live_nodes, live_pages};
 use forklite::probe::{self, Phase};
-use forklite::{Db, Error, Fault, Options, Snapshot};
+use forklite::{Db, Error, Fault, Options, Policy, Snapshot};
 
 /// `Err` says which promise about cost was broken, and by how much.
 type Check = Result<(), String>;
@@ -371,6 +371,13 @@ fn costs_are_structural() {
     let sound = Options::default();
     if let Err(why) = costs(&sound) {
         panic!("{why}");
+    }
+    // A policy is asked while a statement is compiled and at no other
+    // time. It opens no connection and reads no page, so every bound holds
+    // under the widest preset as it is.
+    let under_a_policy = Options { policy: Policy::DmlDdl, ..Options::default() };
+    if let Err(why) = costs(&under_a_policy) {
+        panic!("under a policy: {why}");
     }
     for fault in Fault::ALL {
         if changes_cost(fault) {
