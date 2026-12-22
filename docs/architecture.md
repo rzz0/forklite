@@ -50,6 +50,11 @@ file, named after its id, backed by its page table. The page size is fixed at
 connections run with `journal_mode=MEMORY`, `synchronous=OFF` and
 `temp_store=MEMORY`.
 
+A pooled connection of a database with a page quota is the exception on two
+counts: it is opened on a VFS of its own, a copy of this one registered
+under another name, and with `temp_store=FILE`. "A page quota" below says
+why.
+
 ## Db, Snapshot, Fork
 
 `forklite/src/db.rs`.
@@ -219,12 +224,117 @@ stopped. The clock runs while the caller's own code does: that code is not
 stopped, and the time it takes between two statements counts against the
 SQL that follows.
 
-Nothing bounds yet how many pages a call writes. Two things a policy refuses
+Neither bounds what a call writes. `Options::quota_pages`, hidden as well
+and independent of both, does: how many 4 KiB pages the files of one
+`apply`, one `read` or one transaction from `begin` may hold at one time
+beyond the pages of its snapshot. A write that needs a page more fails with
+`SQLITE_FULL`. The next section says what that counts.
+
+Two things a policy refuses
 that a reader may want: an R-tree
 table under `ReadOnly`, because the module compiles the statements that write
 its index when a connection first uses the table; and `PRAGMA
 integrity_check`, which on a database with an FTS table runs an `INSERT` of
 the module's.
+
+### A page quota: what it counts, and what it does not
+
+**What is counted.** The files of a call are the private copy it writes and
+the nameless files SQLite opens for the connection: the temporary database,
+a sort that does not fit in the sorter's memory, an intermediate result
+that does not fit in its cache. A page is charged to the call when a file
+allocates it, which is when a page of the snapshot is copied to be written
+or a page is added to a file. It is charged once, however often it is
+written afterwards, and is given back when its file is cut, closed, or, for
+the private copy, pointed at the next snapshot. So what is bounded is the
+peak of pages alive for the call, not how much it writes: a hundred updates
+of the same rows hold the pages of those rows once.
+
+**Whose file it is.** SQLite opens a nameless file on the VFS of the
+connection and does not say which connection it is for. A thread does not
+say it either, because a transaction from `begin` may move between threads.
+So a connection with a quota is opened on a VFS that only it uses: a copy
+of the `forklite` VFS under a name of its own, whose `xOpen` gives every
+nameless file the budget kept beside it (`BudgetedVfs`). Like the VFS it
+copies, one of these is never freed. A connection that is closed gives its
+VFS to the next one, so there are as many as there were connections with a
+quota open at one time.
+
+**The refusal.** `xWrite` answers `SQLITE_FULL`, which SQLite reports for
+the statement like any other error. It then undoes the statement, or the
+whole transaction when it cannot undo less, and to do that it writes the
+first contents of pages back to the file. Those writes need no room: a page
+the file allocated is written in place, and for a page it never copied the
+bytes written are the ones the snapshot holds, which the page table sees
+and leaves shared. A rollback therefore does not fail for want of room.
+What was refused is not in any snapshot: `apply` gives none when its
+closure fails, and a commit that needs more than is left fails and keeps
+nothing.
+
+A statement meets the quota when its pages reach the file. With a small
+page cache that is in the middle of the statement, as SQLite makes room.
+With a cache that holds the whole transaction it is at the commit. A
+transaction that is rolled back before any of its pages left the cache is
+never refused, and never held a page.
+
+**One count for a call.** The count starts when the connection is handed to
+the call and ends with the call, so a transaction from `begin` has one
+quota from its start to its commit or rollback, and a `read` has one for
+all its statements. The next call starts from nothing: binding the
+connection to its snapshot gives back what the call before held. An idle
+connection that still holds pages is closed and not pooled. That happens
+when a temporary table was written to its file and dropped, which leaves
+the file open with the pages it had.
+
+**Savepoints.** Each open savepoint keeps in SQLite's memory the first
+contents of the pages changed since it, and nothing bounds how many are
+nested: fifty of them, each rewriting 420 pages, held 84 MiB with the
+database unchanged in size. Under a quota `SAVEPOINT`, `RELEASE` and
+`ROLLBACK TO` are refused with `SQLITE_AUTH`, under every preset. With
+`Policy::Trusted` the connection then has an authorizer that answers that
+one question and allows everything else. The transaction of a call is the
+library's and is not a savepoint.
+
+**What is not counted.** The quota bounds pages the library keeps. It is
+not a bound on the memory of the process. SQLite's own memory stays outside
+it:
+
+- the page cache of the connection, `cache_pages` pages;
+- the cache of each temporary b-tree, the temporary database and every
+  intermediate result, which holds 2,000 KiB before a page of it reaches
+  its file: a temporary table of 1 MiB is never counted;
+- the memory of the sorter, 250 pages or `cache_pages`, whichever is more:
+  a sort that fits in it reaches no file;
+- the journals, which hold the first contents of the pages a transaction
+  and a statement changed. With no savepoints they hold no more pages than
+  the transaction changed, which is the quota and the cache together. That
+  is reasoning from how the pager works, and is not measured.
+
+The nodes of the tree above the pages are not counted: one for every 32
+pages, and the path to each. A file whose pages are smaller than 4 KiB can
+pass the quota by one page, when it is cut in the middle of a page it
+shares. And with `Policy::Trusted` the SQL of a call can set `temp_store`
+back to memory, after which nothing temporary is counted: without a policy
+a quota bounds SQL that does not try to get around it.
+
+**What a caller sees.** `Stats` reports, for the pooled calls of a
+database, the highest peak one call reached (`quota_peak_pages`), the pages
+written, each counted every time (`quota_written_pages`), and the calls in
+which a write was refused (`quota_refused`). The second is there to size a
+quota from a workload. The quota does not read it.
+
+Measured on a table of 4,000 rows in 269 pages (`tests/quota.rs`):
+
+| Call | Peak of pages | Pages written |
+|---|---:|---:|
+| update of every row, committed | 268 | 268 |
+| the same, rolled back, cache of 8 pages | 262 | 529 |
+| the same, rolled back, cache of 256 pages | 39 | 306 |
+| the same, rolled back, cache of 4,096 pages | 0 | 0 |
+| sort of 3 MiB, cache of 8 or 256 pages | 738 | 741 |
+| sort of 3 MiB, cache of 4,096 pages | 0 | 0 |
+| index on two columns, cache of 8 pages | 517 | 641 |
+| temporary table of 1 MiB | 0 | 0 |
 
 ## Testing
 
@@ -237,6 +347,7 @@ the module's.
 | `tests/cost.rs` | what operations cost, on counters and at two database sizes with the same bounds: a head, a clone and a fork allocate nothing; a read leaves nothing behind; a one-row step costs at most two pages and two paths of the page tree, a ten-row step eleven; a read 300 steps from the base reads the pages a read one step from it does; a thousand steps and reads open no connection, and neither do a thousand transactions that were handed out, committed or abandoned; a schema change opens one; a diff of a snapshot with itself, with a clone or with what a transaction that wrote nothing gave opens no connection and reads no page, and a diff of two snapshots that differ opens one and leaves nothing; a thousand live snapshots cost what they changed and nothing once dropped. With connections opened on every call, or left bound while idle, or with an abandoned transaction that is not rolled back, it fails. Needs the cargo feature `probe` |
 | `tests/diff.rs` | `Snapshot::diff` on pairs of snapshots of random trees, a parent and its child and any two, against two things that do not share its code: the diff applied to a stock copy of the first snapshot's twin gives what the second's twin holds, schema and rows and rowids, and back; and the twins compared by `EXCEPT` in stock SQLite give the same rows and keys. The trees start from tables of the three shapes with rows and grow by the SQL of `tests/common/mod.rs`, with `VACUUM` now and then. Cases written by hand for what that SQL does not write: a value that changed type, case under a collation, or to `NULL`; names that need quotes; a column called `rowid`; a table that hides its rowid, which is refused. 64 trees in the long run |
 | `tests/sandbox.rs` | the policy against a table of its own: every action code of the bundled `sqlite3.h`, every function and every pragma of the engine has a line, or the test fails; each statement of the table asks stock SQLite about the action its line names; each runs under every preset and is refused exactly where its line says, virtual tables, renames, triggers and tables of SQLite's own included. `apply` and `begin` work under every preset and a statement cannot end their transaction; thirty-odd calls, refused ones among them, open one connection and discard none; the settings behind the authorizer are read back, also after an `on_connect` that unset them. With the authorizer taken away the table fails and the settings still stop a write under `ReadOnly` and an attach under every preset. With a deadline, a statement that never ends is stopped within its budget in `read`, `apply` and `begin`, the call that follows has its own time on the same connection, and two thousand rounds of calls with a budget of nothing lose no connection, which they do if the library's own statements are held to the clock |
+| `tests/quota.rs` | the page quota beside a stock SQLite database that is given the statements that succeeded and no other: the pages alive in the process, read from another thread while a call runs, never pass what was alive before plus the quota; a call that is refused keeps nothing, the snapshot it began on reads as before and passes the integrity check, and its connection is idle in the pool or was closed and counted; the calls after it read what the stock database holds. A transaction has one quota and the next call its own; four threads each have theirs; a sort and a temporary table are counted, and are in files only under a quota; savepoints are refused only under one. Sixteen seeded runs of random calls, quotas and cache sizes, a third of them under `Policy::DmlDdl`. The budget and the VFS of a connection have unit tests that call the callbacks without SQLite, under Miri too |
 | `tests/escape.rs` | a recorder in the place of every VFS of the platform, the default first, that opens, deletes and loads nothing and writes down what it was asked for. On a database with no policy an `ATTACH` or a `VACUUM INTO` through a VFS of the platform and the load of an extension are recorded; under every preset nothing is, for those and for every other way SQL has to a file or to code, on a connection whose `on_connect` turned extension loading on; and with no policy the library's own work, temporary files and `VACUUM` included, leaves the record empty. With the authorizer taken away the record stays empty under every preset as well, which it does not if extension loading is left as `on_connect` set it |
 | `tests/schema_reuse.rs` | trees of branches whose schemas diverge, compared node by node with independent copies: statement results, schema rows, table contents, `PRAGMA integrity_check`; pools of 0, 1 and 16 |
 | `tests/pool.rs`, `promotion.rs`, `stress.rs`, `leak.rs`, `smoke.rs` | pool rules, head promotion, 12-thread stress, live-object counters back to zero, API basics |
