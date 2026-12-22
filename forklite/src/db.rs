@@ -1122,9 +1122,12 @@ impl Snapshot {
     /// that were inserted, deleted and updated, by key. The snapshots may
     /// be any two, of one database or of two.
     ///
-    /// Both are attached to a connection opened for this call and compared
-    /// in SQL, table by table, at a cost that follows the size of the
-    /// tables and not what changed in them.
+    /// Two snapshots that share every page hold the same bytes, and the
+    /// answer is then empty at the cost of finding that out, which follows
+    /// what was written since they were one version. Otherwise both are
+    /// attached to a connection opened for this call and compared in SQL,
+    /// table by table, at a cost that follows the size of the tables and
+    /// not what changed in them.
     ///
     /// What the first version does not do:
     ///
@@ -1142,6 +1145,11 @@ impl Snapshot {
     /// Not part of the stable API.
     #[doc(hidden)]
     pub fn diff(&self, other: &Snapshot) -> Result<Diff, Error> {
+        if self.table.size() == other.table.size()
+            && self.table.changed_pages(&other.table).is_empty()
+        {
+            return Ok(Diff::default());
+        }
         let (conn, _first, _) = open_connection(self.table.clone(), &self.shared.opts)?;
         // The second snapshot is a file of its own under a name that the
         // attach takes, as the open of a connection takes its name.
