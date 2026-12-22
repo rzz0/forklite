@@ -1114,6 +1114,65 @@ mod tests {
         assert!(seeds.command_line().starts_with("FORKLITE_FIRST_SEED=<from the clock> cargo "));
     }
 
+    /// The words of a step that is one program, as the step gives them.
+    fn argv(step: &Step) -> Option<&'static [&'static str]> {
+        match step.action {
+            Action::Command { argv, .. }
+            | Action::InCopy { argv, .. }
+            | Action::InVenv { argv, .. }
+            | Action::WithTrunk { argv }
+            | Action::NewSeeds { argv } => Some(argv),
+            Action::PackagedCrate | Action::CopyTree | Action::TrunkBuild | Action::NewVenv => None,
+        }
+    }
+
+    /// A long run is one test by its name, of those a plain run leaves out:
+    /// `cargo test --test <file> <name> -- --ignored`. When no test of the
+    /// file has the name, or the one that has it is no longer marked
+    /// `#[ignore]`, that command runs nothing and exits with 0. The runner
+    /// fails such a step when it runs, which is in the full run and in the
+    /// weekly one; this fails in the quick one, and says which step it is.
+    #[test]
+    fn a_step_that_runs_ignored_tests_names_one_that_is_there_and_ignored() {
+        let mut found = Vec::new();
+        for step in all() {
+            let Some(argv) = argv(&step) else { continue };
+            let Some(dashes) = argv.iter().position(|word| *word == "--") else { continue };
+            if !argv[dashes..].contains(&"--ignored") {
+                continue;
+            }
+            let name = step.name;
+            let &[.., "--test", file, test] = &argv[..dashes] else {
+                panic!("{name}: `--test <file> <name>` must be what comes right before `--`");
+            };
+            assert!(argv.windows(2).any(|pair| pair == ["-p", "forklite"]), "{name}: {argv:?}");
+            let path = format!("{}/../forklite/tests/{file}.rs", env!("CARGO_MANIFEST_DIR"));
+            let text = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("{name}: cannot read {path}: {e}"));
+            let lines: Vec<&str> = text.lines().map(str::trim).collect();
+            let declared = format!("fn {test}(");
+            let Some(at) = lines.iter().position(|line| line.starts_with(&declared)) else {
+                panic!("{name}: no function `{test}` in {path}, so the step would run nothing");
+            };
+            // The attributes of a function, and its comments, are the lines
+            // right above it.
+            let above: Vec<&str> = lines[..at]
+                .iter()
+                .rev()
+                .copied()
+                .take_while(|line| line.starts_with("#[") || line.starts_with("//"))
+                .collect();
+            assert!(above.contains(&"#[test]"), "{name}: `{test}` in {path} is not a test");
+            assert!(
+                above.iter().any(|line| line.starts_with("#[ignore")),
+                "{name}: `{test}` in {path} is not marked `#[ignore]`, so `--ignored` leaves it \
+                 out and the step would run nothing"
+            );
+            found.push(name);
+        }
+        assert_eq!(found, ["differential-long", "diff-long", "seeds-differential"]);
+    }
+
     #[test]
     fn every_fuzz_target_of_the_manifest_has_a_step() {
         // A target nobody runs stops building without anyone noticing.

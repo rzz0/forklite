@@ -15,8 +15,8 @@ pub enum Exit {
     Code(i32),
     /// Ended by a signal, so there is no exit code.
     Killed,
-    /// Did not run, or stopped before its last command. A step that could
-    /// not run has not passed.
+    /// Did not run, stopped before its last command, or ran tests of which
+    /// none passed. A step that could not run has not passed.
     NotRun(String),
 }
 
@@ -26,23 +26,66 @@ impl Exit {
     }
 }
 
+/// What a step is told when its commands exited with 0 and no test passed.
+const NO_TEST_PASSED: &str = "exited with 0 and no test passed: its filter selects no test";
+
 /// Runs one step with its output, both streams, appended to `log`.
 pub fn step(root: &Path, step: &Step, log: &Path) -> Exit {
-    let mut log = match File::create(log) {
-        Ok(file) => file,
+    let exit = match File::create(log) {
+        Ok(mut log) => match &step.action {
+            Action::Command { argv, env } => command(root, argv, env, None, &mut log),
+            Action::PackagedCrate => packaged_crate(root, &mut log),
+            Action::CopyTree => sqlite::copy_tree(root, &mut log),
+            Action::InCopy { argv, env } => sqlite::in_copy(root, argv, env, &mut log),
+            Action::TrunkBuild => sqlite::trunk_build(root, &mut log),
+            Action::WithTrunk { argv } => sqlite::with_trunk(root, argv, &mut log),
+            Action::NewSeeds { argv } => sqlite::new_seeds(root, argv, &mut log),
+            Action::NewVenv => python::new_venv(root, &mut log),
+            Action::InVenv { argv, env } => python::in_venv(root, argv, env, &mut log),
+        },
         Err(e) => return Exit::NotRun(format!("cannot create the log: {e}")),
     };
-    match &step.action {
-        Action::Command { argv, env } => command(root, argv, env, None, &mut log),
-        Action::PackagedCrate => packaged_crate(root, &mut log),
-        Action::CopyTree => sqlite::copy_tree(root, &mut log),
-        Action::InCopy { argv, env } => sqlite::in_copy(root, argv, env, &mut log),
-        Action::TrunkBuild => sqlite::trunk_build(root, &mut log),
-        Action::WithTrunk { argv } => sqlite::with_trunk(root, argv, &mut log),
-        Action::NewSeeds { argv } => sqlite::new_seeds(root, argv, &mut log),
-        Action::NewVenv => python::new_venv(root, &mut log),
-        Action::InVenv { argv, env } => python::in_venv(root, argv, env, &mut log),
+    if !exit.passed() {
+        return exit;
     }
+    // The exit code is not all of it: see `no_test_passed`.
+    match fs::read(log) {
+        Ok(output) if no_test_passed(&String::from_utf8_lossy(&output)) => {
+            Exit::NotRun(NO_TEST_PASSED.to_string())
+        }
+        Ok(_) => exit,
+        Err(e) => Exit::NotRun(format!("cannot read the log: {e}")),
+    }
+}
+
+/// Whether `output` is that of test programs in none of which a test passed.
+///
+/// `cargo test <name> -- --ignored` exits with 0 when no test has that name,
+/// and when the test that has it is no longer marked `#[ignore]`: it prints
+/// "running 0 tests" and a result with "0 passed". A step that runs one test
+/// by its name would pass from then on having run nothing, and it is the long
+/// runs that are named this way.
+///
+/// Every test program ends with a line `test result: ok. <n> passed; ...`.
+/// With such lines and no test passed in any of them, nothing was tested.
+/// One program with no test among others that have some is what a workspace
+/// looks like, so one line with a test passed is enough. Output with no such
+/// line is not that of tests and is not judged here. A count that cannot be
+/// read is no test passed: if the line changes its form, every step that
+/// runs tests fails and says so, where reading on would pass them all again.
+fn no_test_passed(output: &str) -> bool {
+    let results: Vec<u64> = output
+        .lines()
+        .filter_map(|line| line.split_once("test result: "))
+        .map(|(_, result)| {
+            result
+                .split_once(" passed")
+                .and_then(|(before, _)| before.rsplit(' ').next())
+                .and_then(|count| count.parse().ok())
+                .unwrap_or(0)
+        })
+        .collect();
+    !results.is_empty() && results.iter().all(|passed| *passed == 0)
 }
 
 /// Runs one program in `root` and waits for it.
@@ -260,6 +303,70 @@ mod tests {
         let text = fs::read_to_string(dir.join("log")).unwrap();
         assert!(text.contains("$ cargo --version\ncargo "), "{text}");
         assert!(text.contains("$ cargo --no-such-flag"), "{text}");
+    }
+
+    /// What `cargo test -p forklite --test differential zz_no_such_test --
+    /// --ignored` prints, after it compiled. It exits with 0.
+    const NOTHING_SELECTED: &str =
+        "     Running tests\\differential.rs (target\\debug\\deps\\differential-0123.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 8 filtered out; finished in 0.00s
+";
+
+    #[test]
+    fn tests_of_which_none_passed_are_told_from_tests_that_ran() {
+        assert!(no_test_passed(NOTHING_SELECTED));
+        // The name is right and `--ignored` was left out: the test is listed
+        // and not run.
+        let ignored = "running 1 test\ntest ten_thousand_random_steps ... ignored, takes minutes\n\n\
+                       test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 7 filtered out\n";
+        assert!(no_test_passed(ignored));
+        // A line that is not in the form this reads is not a pass.
+        assert!(no_test_passed("test result: ok, all of the 3 tests\n"));
+
+        let one =
+            NOTHING_SELECTED.replace("0 passed", "1 passed").replace("8 filtered", "7 filtered");
+        assert!(!no_test_passed(&one));
+        // A workspace: a program with no test beside one that has some.
+        let workspace = format!(
+            "{NOTHING_SELECTED}\nrunning 12 tests\n\ntest result: ok. 12 passed; 0 failed; 0 \
+             ignored; 0 measured; 0 filtered out; finished in 1.02s\n"
+        );
+        assert!(!no_test_passed(&workspace));
+        // With `--nocapture` a test's own output can share the line.
+        assert!(!no_test_passed("seeds 1000 to 1063test result: ok. 1 passed; 0 failed\n"));
+        // A command that runs no tests is judged by its exit code alone.
+        assert!(!no_test_passed("$ cargo fmt --all -- --check\n"));
+        assert!(!no_test_passed("    Checking forklite v0.1.1\n    Finished `dev` profile\n"));
+        assert!(!no_test_passed(""));
+    }
+
+    /// The step itself, with git in the place of cargo: `--sq-quote` prints
+    /// its argument and exits with 0, in a repository or outside one.
+    #[test]
+    fn a_step_that_exits_with_0_and_ran_no_test_has_not_passed() {
+        let dir = scratch("no-test");
+        let printing = |name: &'static str, argv: &'static [&'static str]| {
+            let step = Step { name, action: Action::Command { argv, env: &[] }, modes: &[] };
+            let log = dir.join(format!("{name}.log"));
+            (super::step(&dir, &step, &log), fs::read_to_string(&log).unwrap())
+        };
+
+        let none: &[&str] =
+            &["git", "rev-parse", "--sq-quote", "test result: ok. 0 passed; 8 filtered out"];
+        let (exit, log) = printing("none", none);
+        assert!(log.contains("'test result: ok. 0 passed; 8 filtered out'"), "{log}");
+        assert_eq!(exit, Exit::NotRun(NO_TEST_PASSED.to_string()));
+        assert!(!exit.passed());
+
+        let one: &[&str] =
+            &["git", "rev-parse", "--sq-quote", "test result: ok. 1 passed; 7 filtered out"];
+        assert_eq!(printing("one", one).0, Exit::Code(0));
+        let other: &[&str] = &["git", "rev-parse", "--sq-quote", "nothing about tests"];
+        assert_eq!(printing("other", other).0, Exit::Code(0));
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
