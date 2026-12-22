@@ -4,8 +4,8 @@
 //! table or to the platform's default VFS.
 //!
 //! A main database file is addressed by name, `forklite-<id>`. The creator
-//! registers the file under that id, opens one connection, and unregisters
-//! it; the connection then owns the only handle.
+//! registers the file under that id and opens one connection. The open takes
+//! the name away, so the connection owns the only handle there can be.
 
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_int, c_void};
@@ -91,14 +91,17 @@ fn registry() -> &'static Mutex<HashMap<u64, Arc<ForkFile>>> {
     REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Makes `file` openable and returns the file name to pass to SQLite.
+/// Makes `file` openable, once, and returns the file name to pass to
+/// SQLite. Opening the name takes it away (`x_open`), so two connections
+/// never end up on one file.
 pub(crate) fn publish(file: Arc<ForkFile>) -> (u64, String) {
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     registry().lock().insert(id, file);
     (id, format!("{FILE_PREFIX}{id}"))
 }
 
-/// Removes the name. An already open connection keeps working.
+/// Removes the name, if it was never opened: an open that fails early does
+/// not reach `x_open`. A connection that opened it keeps working.
 pub(crate) fn unpublish(id: u64) {
     registry().lock().remove(&id);
 }
@@ -234,7 +237,11 @@ unsafe extern "C" fn x_open(
         }
         // SAFETY: a non-null name is a NUL-terminated string owned by SQLite.
         let id = parse_file_id(unsafe { CStr::from_ptr(name) });
-        match id.and_then(|id| registry().lock().get(&id).cloned()) {
+        // The name is taken as it is opened. A second open of it finds
+        // nothing: an `ATTACH` in somebody's SQL, for example, which would
+        // otherwise put two connections on one file, each writing under the
+        // other's page cache.
+        match id.and_then(|id| registry().lock().remove(&id)) {
             Some(target) => target,
             None => return ffi::SQLITE_CANTOPEN,
         }
@@ -685,10 +692,11 @@ mod tests {
         let (file, id, name, bytes) = published(100);
         assert_eq!(Arc::strong_count(&file), 2, "the test and the registry");
         let mut handle = Handle::opened(Some(name.as_bytes()), MAIN);
-        assert_eq!(Arc::strong_count(&file), 3, "and SQLite's handle");
+        assert_eq!(Arc::strong_count(&file), 2, "the test and SQLite's handle");
         assert_eq!(handle.read(0, 100), (ffi::SQLITE_OK, bytes));
 
-        // The name goes; the open handle keeps working on the same file.
+        // The name went with the open, so taking it away changes nothing,
+        // and the open handle keeps working on the same file.
         unpublish(id);
         assert_eq!(Arc::strong_count(&file), 2);
         assert_eq!(Handle::open(Some(name.as_bytes()), MAIN).0, ffi::SQLITE_CANTOPEN);
@@ -703,17 +711,29 @@ mod tests {
     }
 
     #[test]
-    fn two_handles_on_one_name_share_the_file() {
+    fn a_published_name_opens_once() {
         let (file, id, name, _) = published(0);
         let mut one = Handle::opened(Some(name.as_bytes()), MAIN);
-        let mut two = Handle::opened(Some(name.as_bytes()), MAIN);
+        // The name is still "published" as far as its publisher knows, and
+        // nobody else can open the file by it.
+        let (rc, two) = Handle::open(Some(name.as_bytes()), MAIN);
+        assert_eq!(rc, ffi::SQLITE_CANTOPEN);
+        assert!(two.methods().is_none());
+        assert_eq!(Arc::strong_count(&file), 2, "the test and the one handle");
+        assert_eq!(one.write(0, b"mine"), ffi::SQLITE_OK);
+        assert_eq!(one.read(0, 4), (ffi::SQLITE_OK, b"mine".to_vec()));
         unpublish(id);
-        assert_eq!(one.write(0, b"shared"), ffi::SQLITE_OK);
-        assert_eq!(two.read(0, 6), (ffi::SQLITE_OK, b"shared".to_vec()));
         drop(one);
-        assert_eq!(Arc::strong_count(&file), 2);
-        drop(two);
         assert_eq!(Arc::strong_count(&file), 1);
+    }
+
+    #[test]
+    fn a_name_that_was_never_opened_is_given_back() {
+        let (file, id, name, _) = published(0);
+        assert_eq!(Arc::strong_count(&file), 2, "the test and the registry");
+        unpublish(id);
+        assert_eq!(Arc::strong_count(&file), 1);
+        assert_eq!(Handle::open(Some(name.as_bytes()), MAIN).0, ffi::SQLITE_CANTOPEN);
     }
 
     #[test]
