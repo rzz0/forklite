@@ -29,6 +29,10 @@ moving to a new major version of `rusqlite` counts as a breaking change.
   It went through the walk that counts what a table holds alone, which on
   a snapshot that shares nothing visits every page. The number returned is
   the same. `PageTable::page_count` is the same count on a table.
+- `Snapshot::diff` says what differs between two snapshots: the rows of
+  the schema, and for each table the rows inserted, deleted and updated,
+  by rowid or, for a table without one, by primary key. It is hidden from
+  the documentation and not part of the stable API yet.
 - `PageTable::changed_pages` lists the pages two tables do not share, at a
   cost that follows what was written and not the size of the file.
 - `Error` has a new variant, `MainReplaced`. `Fork::snapshot`,
