@@ -55,6 +55,24 @@ mutants:
 fuzz:
     cargo xtask fuzz
 
+# The tests on the newest rusqlite and libsqlite3-sys the manifest accepts,
+# and so on the newest SQLite a user gets from cargo update. The update is
+# made in a copy of the tree under target/; Cargo.lock stays as it is. Needs
+# the network. Weekly in CI, not in verify.
+sqlite-newest:
+    cargo xtask sqlite-newest
+
+# The tests on SQLite's trunk, cloned from the project's mirror, built with
+# the options of the bundled copy and linked in its place. Linux only; needs
+# the network, a C compiler, make and pkg-config. Weekly in CI, not in verify.
+sqlite-trunk:
+    cargo xtask sqlite-trunk
+
+# The long differential run of verify-full on 64 seeds taken from the clock,
+# an hour to a block. A failure names its seed. Weekly in CI, not in verify.
+seeds:
+    cargo xtask seeds
+
 # The checks, checked: one fault per rule is committed in a copy of the tree,
 # and the check of that rule has to fail and name it. Minutes the first time,
 # when the copy is built. `cargo xtask selftest <words>` runs the cases with

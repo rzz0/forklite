@@ -1,5 +1,6 @@
 //! Running a step and keeping what it printed.
 
+use crate::sqlite;
 use crate::steps::{Action, Step};
 use std::fs::{self, File};
 use std::io::Write;
@@ -33,11 +34,16 @@ pub fn step(root: &Path, step: &Step, log: &Path) -> Exit {
     match &step.action {
         Action::Command { argv, env } => command(root, argv, env, None, &mut log),
         Action::PackagedCrate => packaged_crate(root, &mut log),
+        Action::CopyTree => sqlite::copy_tree(root, &mut log),
+        Action::InCopy { argv, env } => sqlite::in_copy(root, argv, env, &mut log),
+        Action::TrunkBuild => sqlite::trunk_build(root, &mut log),
+        Action::WithTrunk { argv } => sqlite::with_trunk(root, argv, &mut log),
+        Action::NewSeeds { argv } => sqlite::new_seeds(root, argv, &mut log),
     }
 }
 
 /// Runs one program in `root` and waits for it.
-fn command(
+pub fn command(
     root: &Path,
     argv: &[&str],
     env: &[(&str, &str)],

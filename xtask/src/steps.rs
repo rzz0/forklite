@@ -94,11 +94,19 @@ pub enum Mode {
     Mutants,
     /// The fuzz target of `fuzz/` for five minutes, under AddressSanitizer.
     Fuzz,
+    /// The tests on the newest `rusqlite` and `libsqlite3-sys` the manifest
+    /// accepts, in a copy of the tree. It reads the registry from the
+    /// network.
+    NewestSqlite,
+    /// The tests on SQLite's trunk, cloned from the network and built here.
+    TrunkSqlite,
+    /// The long differential run on seeds taken from the clock.
+    Seeds,
 }
 
 impl Mode {
     #[cfg(test)]
-    pub const ALL: [Mode; 9] = [
+    pub const ALL: [Mode; 12] = [
         Mode::Fast,
         Mode::Full,
         Mode::Msrv,
@@ -108,6 +116,9 @@ impl Mode {
         Mode::Deny,
         Mode::Mutants,
         Mode::Fuzz,
+        Mode::NewestSqlite,
+        Mode::TrunkSqlite,
+        Mode::Seeds,
     ];
 
     pub fn name(self) -> &'static str {
@@ -121,6 +132,9 @@ impl Mode {
             Mode::Deny => "deny",
             Mode::Mutants => "mutants",
             Mode::Fuzz => "fuzz",
+            Mode::NewestSqlite => "sqlite-newest",
+            Mode::TrunkSqlite => "sqlite-trunk",
+            Mode::Seeds => "seeds",
         }
     }
 
@@ -138,6 +152,12 @@ impl Mode {
                 "`fuzz` runs the targets of fuzz/ with libFuzzer under AddressSanitizer, which \
                  this repository sets up on Linux only. This machine is {os} {arch}. Run it in \
                  CI, or in WSL with a Linux distribution installed."
+            )),
+            Mode::TrunkSqlite if os != "linux" => Some(format!(
+                "`sqlite-trunk` builds SQLite from source with its configure script and links \
+                 it through pkg-config, which this repository sets up on Linux only. This \
+                 machine is {os} {arch}. Run it in CI, or in WSL with a Linux distribution \
+                 installed."
             )),
             _ => None,
         }
@@ -158,20 +178,53 @@ pub enum Action {
     /// workspace, and tested there. This is the only step that tests the
     /// library without the features the repository turns on for itself.
     PackagedCrate,
+    /// The working tree as git would commit it, copied under
+    /// `target/sqlite-newest`, so that a step can change `Cargo.lock` there
+    /// and leave the repository's as it is.
+    CopyTree,
+    /// One program in the copy `CopyTree` made.
+    InCopy { argv: &'static [&'static str], env: &'static [(&'static str, &'static str)] },
+    /// SQLite's trunk, cloned and built under `target/sqlite-trunk`.
+    TrunkBuild,
+    /// One program in the repository, with the SQLite `TrunkBuild` made
+    /// linked in place of the bundled one and the library's version check
+    /// out of the way.
+    WithTrunk { argv: &'static [&'static str] },
+    /// One program with `FORKLITE_FIRST_SEED` taken from the clock.
+    NewSeeds { argv: &'static [&'static str] },
+}
+
+/// A command with what it sets in the environment before it.
+fn typed(argv: &[&str], env: &[(&str, &str)]) -> String {
+    let mut words: Vec<String> = env.iter().map(|(k, v)| format!("{k}=\"{v}\"")).collect();
+    words.extend(argv.iter().map(|w| (*w).to_string()));
+    words.join(" ")
 }
 
 impl Step {
     /// The step as a person would type it.
     pub fn command_line(&self) -> String {
         match &self.action {
-            Action::Command { argv, env } => {
-                let mut words: Vec<String> =
-                    env.iter().map(|(k, v)| format!("{k}=\"{v}\"")).collect();
-                words.extend(argv.iter().map(|w| (*w).to_string()));
-                words.join(" ")
-            }
+            Action::Command { argv, env } => typed(argv, env),
             Action::PackagedCrate => {
                 "cargo package -p forklite, unpacked outside the workspace, cargo test".to_string()
+            }
+            Action::CopyTree => {
+                "the working tree as git would commit it, copied to target/sqlite-newest/tree"
+                    .to_string()
+            }
+            Action::InCopy { argv, env } => {
+                format!("in target/sqlite-newest/tree: {}", typed(argv, env))
+            }
+            Action::TrunkBuild => format!(
+                "git clone --depth 1 {}, configure, make, make install under target/sqlite-trunk",
+                crate::sqlite::TRUNK
+            ),
+            Action::WithTrunk { argv } => {
+                format!("linked with target/sqlite-trunk/install: {}", typed(argv, &[]))
+            }
+            Action::NewSeeds { argv } => {
+                format!("FORKLITE_FIRST_SEED=<from the clock> {}", typed(argv, &[]))
             }
         }
     }
@@ -540,6 +593,126 @@ pub fn all() -> Vec<Step> {
             ]),
             modes: &[Mode::Fuzz],
         },
+        Step { name: "newest-sqlite-copy", action: Action::CopyTree, modes: &[Mode::NewestSqlite] },
+        Step {
+            // What `cargo update` gives a user of the library: the newest
+            // versions the manifest accepts, and with them the newest SQLite
+            // that is bundled. A `rusqlite` with a new minor version is out
+            // of reach here and needs a change to the manifest.
+            name: "newest-sqlite-update",
+            action: Action::InCopy {
+                argv: &["cargo", "update", "rusqlite", "libsqlite3-sys"],
+                env: &[],
+            },
+            modes: &[Mode::NewestSqlite],
+        },
+        Step {
+            // Every test of the library, the variant matrix against its
+            // record included, whatever the version.
+            name: "newest-sqlite-tests",
+            action: Action::InCopy {
+                argv: &["cargo", "test", "-p", "forklite"],
+                env: &[("FORKLITE_ANY_SQLITE", "1")],
+            },
+            modes: &[Mode::NewestSqlite],
+        },
+        Step {
+            name: "newest-sqlite-cost",
+            action: Action::InCopy {
+                argv: &["cargo", "test", "-p", "forklite", "--features", "probe", "--test", "cost"],
+                env: &[("FORKLITE_ANY_SQLITE", "1")],
+            },
+            modes: &[Mode::NewestSqlite],
+        },
+        Step {
+            // Last, and without the variable: prints the version that was
+            // tested above, and fails when the library refuses it. Users who
+            // update are then refused too, until a release widens
+            // `TESTED_SQLITE`.
+            name: "newest-sqlite-accepted",
+            action: Action::InCopy {
+                argv: &[
+                    "cargo",
+                    "test",
+                    "-p",
+                    "forklite",
+                    "--test",
+                    "sqlite_version",
+                    "--",
+                    "--nocapture",
+                ],
+                env: &[],
+            },
+            modes: &[Mode::NewestSqlite],
+        },
+        Step {
+            name: "trunk-sqlite-build",
+            action: Action::TrunkBuild,
+            modes: &[Mode::TrunkSqlite],
+        },
+        Step {
+            // First, so that the log says which SQLite the tests below ran
+            // on: the file prints the version it finds.
+            name: "trunk-sqlite-version",
+            action: Action::WithTrunk {
+                argv: &[
+                    "cargo",
+                    "test",
+                    "-p",
+                    "forklite",
+                    "--locked",
+                    "--test",
+                    "sqlite_version",
+                    "--",
+                    "--nocapture",
+                ],
+            },
+            modes: &[Mode::TrunkSqlite],
+        },
+        Step {
+            name: "trunk-sqlite-tests",
+            action: Action::WithTrunk { argv: &["cargo", "test", "-p", "forklite", "--locked"] },
+            modes: &[Mode::TrunkSqlite],
+        },
+        Step {
+            name: "trunk-sqlite-cost",
+            action: Action::WithTrunk {
+                argv: &[
+                    "cargo",
+                    "test",
+                    "-p",
+                    "forklite",
+                    "--locked",
+                    "--features",
+                    "probe",
+                    "--test",
+                    "cost",
+                ],
+            },
+            modes: &[Mode::TrunkSqlite],
+        },
+        Step {
+            // The run of `differential-long`, on seeds no earlier run took.
+            // `--nocapture` puts the seeds in the log.
+            name: "seeds-differential",
+            action: Action::NewSeeds {
+                argv: &[
+                    "cargo",
+                    "test",
+                    "-p",
+                    "forklite",
+                    "--release",
+                    "--locked",
+                    "--test",
+                    "differential",
+                    "ten_thousand_random_steps",
+                    "--",
+                    "--ignored",
+                    "--nocapture",
+                ],
+            },
+            modes: &[Mode::Seeds],
+        },
     ]
 }
 
@@ -630,13 +803,86 @@ mod tests {
                 assert!(why.contains(mode.name()) && why.contains(os), "{why}");
             }
         }
-        for mode in [Mode::Fast, Mode::Full, Mode::Msrv, Mode::Miri, Mode::Deny, Mode::Mutants] {
+        for mode in [
+            Mode::Fast,
+            Mode::Full,
+            Mode::Msrv,
+            Mode::Miri,
+            Mode::Deny,
+            Mode::Mutants,
+            Mode::NewestSqlite,
+            Mode::Seeds,
+        ] {
             assert!(mode.unsupported("windows", "x86_64").is_none(), "{}", mode.name());
+        }
+        assert!(Mode::TrunkSqlite.unsupported("linux", "x86_64").is_none());
+        assert!(Mode::TrunkSqlite.unsupported("linux", "aarch64").is_none());
+        for os in ["windows", "macos"] {
+            let why = Mode::TrunkSqlite.unsupported(os, "x86_64").unwrap();
+            assert!(why.contains("sqlite-trunk") && why.contains(os), "{why}");
         }
         assert!(Mode::Fuzz.unsupported("linux", "x86_64").is_none());
         assert!(Mode::Fuzz.unsupported("linux", "aarch64").is_none());
         let why = Mode::Fuzz.unsupported("windows", "x86_64").unwrap();
         assert!(why.contains("fuzz") && why.contains("windows"), "{why}");
+    }
+
+    /// The two runs on another SQLite take the library's version check out
+    /// of the way, or every test would end at the refusal and say nothing.
+    /// One step of the newest version leaves it in, and that step comes
+    /// last: it is the one that says whether users who update are refused.
+    #[test]
+    fn the_runs_on_another_sqlite_say_which_one_and_get_past_the_check() {
+        let bypass = ("FORKLITE_ANY_SQLITE", "1");
+        let newest = for_mode(Mode::NewestSqlite);
+        assert!(matches!(newest[0].action, Action::CopyTree), "the copy is made first");
+        let mut checked = Vec::new();
+        for step in &newest[1..] {
+            let Action::InCopy { argv, env } = &step.action else {
+                panic!("{} does not run in the copy", step.name);
+            };
+            // The lock file of the copy has just been changed.
+            assert!(!argv.contains(&"--locked"), "{}", step.name);
+            if argv[1] == "test" && !env.contains(&bypass) {
+                checked.push(step.name);
+            }
+        }
+        assert_eq!(checked, ["newest-sqlite-accepted"]);
+        assert_eq!(newest.last().map(|step| step.name), Some("newest-sqlite-accepted"));
+
+        let trunk = for_mode(Mode::TrunkSqlite);
+        assert!(matches!(trunk[0].action, Action::TrunkBuild), "the build is made first");
+        for step in &trunk[1..] {
+            let Action::WithTrunk { argv } = &step.action else {
+                panic!("{} is not linked with the trunk build", step.name);
+            };
+            // The repository's own lock file: only SQLite differs.
+            assert!(argv.contains(&"--locked"), "{}", step.name);
+        }
+        let prints: Vec<&str> = newest
+            .iter()
+            .chain(&trunk)
+            .filter(|step| step.command_line().contains("sqlite_version -- --nocapture"))
+            .map(|step| step.name)
+            .collect();
+        assert_eq!(prints, ["newest-sqlite-accepted", "trunk-sqlite-version"]);
+    }
+
+    /// The seeds of the weekly run are those of the full run's test, on
+    /// other numbers.
+    #[test]
+    fn the_run_on_new_seeds_is_the_long_differential_run() {
+        let long = all().into_iter().find(|step| step.name == "differential-long").unwrap();
+        let Action::Command { argv: fixed, .. } = long.action else {
+            panic!("differential-long is not a command");
+        };
+        let [seeds] = for_mode(Mode::Seeds).try_into().ok().unwrap();
+        let Action::NewSeeds { argv } = seeds.action else {
+            panic!("{} takes no seed from the clock", seeds.name);
+        };
+        assert_eq!(argv[..fixed.len()], *fixed);
+        assert_eq!(argv[fixed.len()..], ["--nocapture"]);
+        assert!(seeds.command_line().starts_with("FORKLITE_FIRST_SEED=<from the clock> cargo "));
     }
 
     #[test]

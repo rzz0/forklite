@@ -20,6 +20,8 @@ moving to a new major version of `rusqlite` counts as a breaking change.
 - Tests: every cell of the variant matrix is compared with its record on each
   run, and the long differential run takes its first seed from
   `FORKLITE_FIRST_SEED`.
+- CI: every week, the long differential run on new seeds, and the tests on
+  the newest SQLite `cargo update` reaches and on SQLite's trunk.
 
 ## 0.1.1
 
