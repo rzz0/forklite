@@ -101,6 +101,9 @@ struct Measured {
     /// Connections opened by a thousand steps and a thousand reads, once
     /// one was open.
     opened_by_steps: u64,
+    /// Connections opened by a thousand transactions that were handed out,
+    /// half of them committed and half abandoned.
+    opened_by_transactions: u64,
     /// Connections opened by the schema change sequence.
     opened_by_schema_change: u64,
     /// Pages and nodes a thousand live one-row snapshots cost in all.
@@ -180,6 +183,34 @@ fn measure(opts: &Options, rows: i64) -> Result<Measured, String> {
     m.opened_by_steps = count(Phase::Open);
     drop(tip);
 
+    // So does a transaction that is handed out, whether it is committed or
+    // abandoned: it gives its connection back.
+    forget();
+    for n in 0..500 {
+        let id = 1 + n % rows;
+        for commit in [true, false] {
+            let mut tx = ok(base.begin(), "begin")?;
+            let Some(conn) = tx.conn() else {
+                return Err("begin handed out a transaction that has ended".to_owned());
+            };
+            let changed = conn
+                .execute("UPDATE t SET v = v + 1 WHERE id = ?1", [id])
+                .map_err(|e| format!("a one-row step in a transaction failed: {e}"))?;
+            ensure!(changed == 1, "a one-row step in a transaction changed {changed} rows");
+            if commit {
+                let next = ok(tx.commit(), "commit")?;
+                ensure!(value(&next, id)? == 1, "a committed transaction kept no step");
+            }
+        }
+    }
+    m.opened_by_transactions = count(Phase::Open);
+    ensure!(value(&base, 1)? == 0, "a transaction changed the snapshot it began on");
+    ensure!(
+        alive(&db) == loaded,
+        "transactions that have ended left pages or nodes: {:?}, {loaded:?} before",
+        alive(&db)
+    );
+
     // A schema change moves the connection that made it to the new schema.
     // The old schema then needs one more connection, once.
     forget();
@@ -234,6 +265,11 @@ fn check(small: &Measured, large: &Measured) -> Check {
             m.opened_by_steps
         );
         ensure!(
+            m.opened_by_transactions == 0,
+            "{size}: a thousand transactions that were handed out opened {} connections",
+            m.opened_by_transactions
+        );
+        ensure!(
             m.opened_by_schema_change == 1,
             "{size}: a schema change opened {} connections, and lineage implies one",
             m.opened_by_schema_change
@@ -273,7 +309,7 @@ fn costs(opts: &Options) -> Check {
 /// (`tests/faults.rs`), and may or may not change a cost.
 fn changes_cost(fault: Fault) -> bool {
     match fault {
-        Fault::OpenEveryTime | Fault::BoundWhileIdle => true,
+        Fault::OpenEveryTime | Fault::BoundWhileIdle | Fault::AbandonKeepsTransaction => true,
         Fault::None
         | Fault::DirtyConnection
         | Fault::StaleRowid

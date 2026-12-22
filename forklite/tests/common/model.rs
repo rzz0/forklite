@@ -2,7 +2,8 @@
 //!
 //! Every snapshot has a twin: a stock in-memory SQLite database copied from
 //! its parent's twin with the backup API. Every open fork has one too, and
-//! the head of the database is an index into the snapshots. Each operation of
+//! so has every transaction that was handed out and is still open, and the
+//! head of the database is an index into the snapshots. Each operation of
 //! the public API runs on the real thing and on the model, and what the two
 //! answer and hold must agree.
 //!
@@ -14,7 +15,7 @@
 use crate::common::{Dump, Rng, create_table, deep_copy, dump, integrity, run as run_sql, script};
 use forklite::page_table::{live_nodes, live_pages};
 use forklite::rusqlite::{Connection, TransactionState};
-use forklite::{Db, Error, Fork, Options, Snapshot};
+use forklite::{Db, Error, Fork, OpenTransaction, Options, Snapshot};
 use proptest::prelude::*;
 use std::fmt::Display;
 use std::path::PathBuf;
@@ -94,6 +95,21 @@ enum Leave {
     TempTable,
     /// An attached database.
     Attached,
+}
+
+/// What a script run inside a transaction that was handed out does besides
+/// its statements.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Inside {
+    Nothing,
+    /// It leaves a temporary table, so the connection cannot be reused.
+    TempTable,
+    /// It ends the transaction itself, with `COMMIT`. What it and later
+    /// scripts write is then written outside any transaction, and
+    /// `OpenTransaction::commit` has nothing to commit.
+    Commits,
+    /// The same with `ROLLBACK`.
+    RollsBack,
 }
 
 /// A statement that changes the schema, if its table is there. Scripts
@@ -199,6 +215,20 @@ enum Op {
     /// `Snapshot::export_bytes` then `Db::import_bytes`, or the same through
     /// a file.
     ExportImport { at: usize, seed: u32, through_a_file: bool },
+    /// `Snapshot::begin`. The transaction stays open.
+    TxBegin { at: usize },
+    /// Statements on the connection of a transaction that was handed out,
+    /// after a change of schema when `ddl` is set.
+    TxRun { tx: usize, seed: u32, ddl: Option<u8>, inside: Inside },
+    /// `OpenTransaction::commit`.
+    TxCommit { tx: usize },
+    /// Drops a transaction that was handed out, or calls
+    /// `OpenTransaction::rollback`.
+    TxAbandon { tx: usize, rollback: bool },
+    /// Two transactions handed out on one snapshot, open at once, each
+    /// committed after one change of schema. The two snapshots they give
+    /// have the parent and the schema cookie in common, and not the schema.
+    TxSiblings { at: usize, kinds: [u8; 2] },
 }
 
 struct Version {
@@ -212,6 +242,12 @@ struct Open {
     twin: Connection,
 }
 
+struct Pending {
+    tx: OpenTransaction,
+    /// In a transaction where the real one is, and holding what it holds.
+    twin: Connection,
+}
+
 struct Model {
     db: Db,
     opts: Options,
@@ -219,6 +255,8 @@ struct Model {
     /// The position in `versions` of the head.
     head: usize,
     forks: Vec<Open>,
+    /// The transactions that were handed out and have not ended.
+    txs: Vec<Pending>,
     promotions: u64,
     /// Forks open in the process before this model opened any.
     forks_before: usize,
@@ -266,6 +304,7 @@ impl Model {
             versions: vec![empty, Version { snapshot: root, twin }],
             head: 1,
             forks: Vec::new(),
+            txs: Vec::new(),
             promotions: 1,
             forks_before,
             pages_before,
@@ -316,6 +355,22 @@ impl Model {
         Ok(())
     }
 
+    /// A transaction that was handed out shows what its twin shows, and is
+    /// inside a transaction where its twin is.
+    fn verify_tx(&self, i: usize) -> Check {
+        let pending = &self.txs[i];
+        let Some(conn) = pending.tx.conn() else {
+            return Err(format!("transaction {i} has no connection and was never ended"));
+        };
+        ensure!(
+            conn.is_autocommit() == pending.twin.is_autocommit(),
+            "transaction {i}: autocommit is {}, the opposite in the model",
+            conn.is_autocommit()
+        );
+        let seen = ok(dump(conn), "a dump inside a transaction")?;
+        same(&format!("transaction {i}"), &seen, &dump(&pending.twin).unwrap())
+    }
+
     /// `Db::head` is the snapshot the model has as the head.
     fn verify_head(&self) -> Check {
         let head = self.db.head();
@@ -344,6 +399,9 @@ impl Model {
         for i in 0..self.forks.len() {
             self.verify_fork(i)?;
         }
+        for i in 0..self.txs.len() {
+            self.verify_tx(i)?;
+        }
         self.verify_head()
     }
 
@@ -355,6 +413,11 @@ impl Model {
     /// The position of an open fork, if there is one.
     fn open_fork(&self, fork: usize) -> Option<usize> {
         (!self.forks.is_empty()).then(|| fork % self.forks.len())
+    }
+
+    /// The position of a transaction that was handed out, if there is one.
+    fn open_tx(&self, tx: usize) -> Option<usize> {
+        (!self.txs.is_empty()).then(|| tx % self.txs.len())
     }
 
     fn step(&mut self, op: &Op) -> Check {
@@ -651,14 +714,124 @@ impl Model {
                 let seen = ok(next.read(dump), "a read after import")?;
                 same("an imported database, one step later", &seen, &dump(&twin).unwrap())
             }
+            Op::TxBegin { at } => {
+                let at = at % versions;
+                let tx = ok(self.versions[at].snapshot.begin(), "begin")?;
+                let twin = deep_copy(&self.versions[at].twin);
+                twin.execute_batch("BEGIN").unwrap();
+                let Some(conn) = tx.conn() else {
+                    return Err("begin handed out a transaction that has ended".to_owned());
+                };
+                // The copy is new to the caller, whoever used the
+                // connection before.
+                let entry = ok(Entry::of(conn), "a look at the connection of a transaction")?;
+                ensure!(entry == Entry::new(true), "begin handed out a used connection: {entry:?}");
+                self.txs.push(Pending { tx, twin });
+                self.verify_tx(self.txs.len() - 1)?;
+                self.verify(at)
+            }
+            Op::TxRun { tx, seed, ddl, inside } => {
+                let Some(i) = self.open_tx(tx) else { return Ok(()) };
+                let pending = &self.txs[i];
+                let Some(conn) = pending.tx.conn() else {
+                    return Err(format!("transaction {i} has no connection and was never ended"));
+                };
+                let mut work = work(seed, ddl);
+                match inside {
+                    Inside::Nothing => {}
+                    Inside::TempTable => {
+                        work.push(
+                            "CREATE TEMP TABLE leftover(id INTEGER PRIMARY KEY, a)".to_owned(),
+                        );
+                        work.push("INSERT INTO leftover(a) VALUES (1)".to_owned());
+                    }
+                    Inside::Commits => work.push("COMMIT".to_owned()),
+                    Inside::RollsBack => work.push("ROLLBACK".to_owned()),
+                }
+                let (ours, model) = (run_sql(conn, &work), run_sql(&pending.twin, &work));
+                same_outcome("a transaction that was handed out", &ours, &model, &work)?;
+                self.verify_tx(i)
+            }
+            Op::TxCommit { tx } => {
+                let Some(i) = self.open_tx(tx) else { return Ok(()) };
+                let mut pending = self.txs.remove(i);
+                // Stock SQLite refuses when the scripts ended the
+                // transaction themselves, and then nothing is to be kept.
+                let model = pending.twin.execute_batch("COMMIT");
+                let ours = pending.tx.commit();
+                ensure!(pending.tx.conn().is_none(), "a transaction is still open after commit");
+                ensure!(
+                    matches!(pending.tx.commit(), Err(Error::Sqlite(_))),
+                    "a transaction that had ended was committed"
+                );
+                match (ours, model) {
+                    (Ok(snapshot), Ok(())) => self.add(snapshot, deep_copy(&pending.twin)),
+                    (Err(Error::Sqlite(_)), Err(_)) => Ok(()),
+                    (Ok(_), Err(e)) => Err(format!(
+                        "commit kept a transaction that stock SQLite does not commit: {e}"
+                    )),
+                    (Err(e), _) => Err(format!("commit failed: {e}")),
+                }
+            }
+            Op::TxAbandon { tx, rollback } => {
+                let Some(i) = self.open_tx(tx) else { return Ok(()) };
+                let mut pending = self.txs.remove(i);
+                if rollback {
+                    pending.tx.rollback();
+                    ensure!(
+                        pending.tx.conn().is_none(),
+                        "a transaction is still open after rollback"
+                    );
+                    ensure!(
+                        matches!(pending.tx.commit(), Err(Error::Sqlite(_))),
+                        "a transaction that was rolled back was committed"
+                    );
+                }
+                // What it wrote is in no snapshot: the checks that follow
+                // every operation compare each one with its twin.
+                Ok(())
+            }
+            Op::TxSiblings { at, kinds } => {
+                let at = at % versions;
+                let mut open = Vec::new();
+                for kind in kinds {
+                    let tx = ok(self.versions[at].snapshot.begin(), "begin")?;
+                    let twin = deep_copy(&self.versions[at].twin);
+                    twin.execute_batch("BEGIN").unwrap();
+                    open.push((tx, twin, schema_change(kind)));
+                }
+                // Both are open before either changes anything.
+                for (tx, twin, change) in &open {
+                    let Some(conn) = tx.conn() else {
+                        return Err("begin handed out a transaction that has ended".to_owned());
+                    };
+                    let (ours, model) =
+                        (conn.execute_batch(change).is_ok(), twin.execute_batch(change).is_ok());
+                    ensure!(
+                        ours == model,
+                        "`{change}` in a transaction: {ours} here and {model} in the model"
+                    );
+                }
+                let first = self.versions.len();
+                for (mut tx, twin, _) in open {
+                    let snapshot = ok(tx.commit(), "commit")?;
+                    twin.execute_batch("COMMIT").unwrap();
+                    self.add(snapshot, twin)?;
+                }
+                // The first again, now that a connection has served the
+                // second, and then the snapshot both began on.
+                self.verify(first)?;
+                self.verify(at)
+            }
         }
     }
 
-    /// Drops every fork, every snapshot and the database, and checks what
-    /// was alive on the way.
+    /// Drops every fork, every open transaction, every snapshot and the
+    /// database, and checks what was alive on the way.
     fn close(self) -> Check {
-        let Model { db, versions, forks, forks_before, pages_before, .. } = self;
+        let Model { db, versions, forks, txs, forks_before, pages_before, .. } = self;
         drop(forks);
+        drop(txs);
         let live_forks = db.stats().live_forks;
         drop(versions);
         // Only the head is left, and the connections that wait in the pool
@@ -761,6 +934,12 @@ fn op() -> impl Strategy<Value = Op> {
         1 => Just(Leave::TempTable),
         1 => Just(Leave::Attached),
     ];
+    let inside = prop_oneof![
+        5 => Just(Inside::Nothing),
+        1 => Just(Inside::TempTable),
+        1 => Just(Inside::Commits),
+        1 => Just(Inside::RollsBack),
+    ];
     prop_oneof![
         8 => (position(), seed(), ddl()).prop_map(|(at, seed, ddl)| Op::Apply { at, seed, ddl }),
         2 => (position(), seed()).prop_map(|(at, seed)| Op::ApplyFails { at, seed }),
@@ -788,5 +967,12 @@ fn op() -> impl Strategy<Value = Op> {
         1 => (position(), seed(), any::<bool>()).prop_map(|(at, seed, through_a_file)| {
             Op::ExportImport { at, seed, through_a_file }
         }),
+        3 => position().prop_map(|at| Op::TxBegin { at }),
+        4 => (position(), seed(), ddl(), inside)
+            .prop_map(|(tx, seed, ddl, inside)| Op::TxRun { tx, seed, ddl, inside }),
+        2 => position().prop_map(|tx| Op::TxCommit { tx }),
+        2 => (position(), any::<bool>())
+            .prop_map(|(tx, rollback)| Op::TxAbandon { tx, rollback }),
+        2 => (position(), any::<[u8; 2]>()).prop_map(|(at, kinds)| Op::TxSiblings { at, kinds }),
     ]
 }

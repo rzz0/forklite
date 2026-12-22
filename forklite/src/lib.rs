@@ -71,6 +71,10 @@ pub mod probe;
 #[cfg(feature = "experimental")]
 #[doc(hidden)]
 pub use db::{CacheReset, Experiment, Fault, SchemaIdentity};
+// For a caller that cannot give `Snapshot::apply` a closure. Not part of the
+// stable API.
+#[doc(hidden)]
+pub use db::OpenTransaction;
 pub use db::{
     ConnectHook, Db, Error, Fork, ForkId, ForkStats, HeadMoved, Options, Snapshot, Stats,
 };
