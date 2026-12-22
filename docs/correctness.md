@@ -62,7 +62,7 @@ Read in `sqlite3.c` 3.55.0 (line numbers are of the amalgamation bundled with
 | Open transaction, locks | pager | none | refuse reuse unless autocommit and unlocked | 16 |
 | `last_insert_rowid` | connection | none | reset to 0 | 16 |
 | Temporary tables, attached databases | connection | none | refuse reuse | 16 |
-| Pragmas, registered functions, collations, limits, hooks | connection | none | forbidden by the API contract; not detected | X19 |
+| Pragmas, registered functions, collations, limits, hooks | connection | none | forbidden by the API contract; not detected. Under a policy the SQL of a call cannot set a pragma (`tests/sandbox.rs`); the Rust of a closure still can | X19 |
 | `changes()`, `total_changes()` | connection | none | not reset, not tested | none |
 
 Two details decide everything that follows.
@@ -311,7 +311,13 @@ Where the assumptions break:
 X19 is the weakest point of the design from a user's side: the library cannot
 tell that a closure ran `PRAGMA foreign_keys = ON`. A complete solution would
 have to snapshot and restore connection settings, or to run closures behind an
-authorizer that rejects pragmas. Neither was built.
+authorizer that rejects pragmas. The second exists for a database that asks
+for it: under a policy ([architecture.md](architecture.md#policy)) no
+statement sets a pragma, attaches a database or makes a temporary object.
+That closes X19 for SQL the program did not write. It does not close it for
+the program itself, whose closure holds the connection and can call
+`rusqlite` to register a function or set a limit, and a database without a
+policy is as before.
 
 ## Is there a simpler solution with the same guarantees?
 
