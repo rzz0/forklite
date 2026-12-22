@@ -61,6 +61,14 @@ macro_rules! pytest {
     };
 }
 
+/// The version of hypothesis that draws the cases of those tests, named here
+/// and nowhere else.
+macro_rules! hypothesis {
+    () => {
+        "hypothesis==6.177.1"
+    };
+}
+
 /// How long `fuzz` runs a target, as libFuzzer takes it. Five minutes show
 /// that the target builds and find what is easy to find; a longer run is
 /// `cargo fuzz run <target>` by hand.
@@ -832,6 +840,7 @@ pub fn all() -> Vec<Step> {
                     "--disable-pip-version-check",
                     maturin!(),
                     pytest!(),
+                    hypothesis!(),
                 ],
                 env: &[],
             },
