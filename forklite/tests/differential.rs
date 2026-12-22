@@ -303,29 +303,62 @@ fn ten_thousand_random_steps() {
         },
         Err(_) => 1_000,
     };
-    let Some(end) = first.checked_add(64) else {
-        panic!("FORKLITE_FIRST_SEED is {first}, which leaves no room for 64 seeds");
+    let Some(end) = first.checked_add(SEEDS) else {
+        panic!("FORKLITE_FIRST_SEED is {first}, which leaves no room for {SEEDS} seeds");
     };
     println!("seeds {first} to {}", end - 1);
-    let next = std::sync::atomic::AtomicU64::new(first);
+    on_each_seed(first, |seed| {
+        let opts = Options {
+            cache_pages: if seed.is_multiple_of(3) { 8 } else { 256 },
+            lookaside: seed.is_multiple_of(2),
+            pool_size: (seed % 5) as usize,
+            ..Options::default()
+        };
+        explore(seed, opts, 150, 160, 24);
+    });
+}
+
+/// The seeds of a long run.
+const SEEDS: u64 = 64;
+
+/// Calls `run` once with each of the `SEEDS` seeds from `first` on, spread
+/// over all cores. `first + SEEDS` must not overflow.
+///
+/// The workers share a count of the seeds that were taken, and not the next
+/// seed. Each worker takes one number more than there is work for before it
+/// stops, and a counter of seeds that began near the largest number would
+/// then go round to 0 and never reach its end.
+fn on_each_seed(first: u64, run: impl Fn(u64) + Sync) {
+    let taken = std::sync::atomic::AtomicU64::new(0);
     let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
     std::thread::scope(|scope| {
         for _ in 0..workers {
             scope.spawn(|| {
                 loop {
-                    let seed = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if seed >= end {
+                    let index = taken.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if index >= SEEDS {
                         break;
                     }
-                    let opts = Options {
-                        cache_pages: if seed.is_multiple_of(3) { 8 } else { 256 },
-                        lookaside: seed.is_multiple_of(2),
-                        pool_size: (seed % 5) as usize,
-                        ..Options::default()
-                    };
-                    explore(seed, opts, 150, 160, 24);
+                    run(first + index);
                 }
             });
         }
     });
+}
+
+/// The long run takes the seeds it says it takes, each once, whatever the
+/// first one is: also the largest first seed there is room for, where the
+/// seed after the last is the largest number.
+#[test]
+fn a_long_run_takes_its_64_seeds_and_no_other() {
+    for first in [0, 1_000, u64::MAX - SEEDS - 1, u64::MAX - SEEDS] {
+        let taken = std::sync::Mutex::new(Vec::new());
+        on_each_seed(first, |seed| {
+            assert!(seed >= first && seed - first < SEEDS, "seed {seed} in a run from {first}");
+            taken.lock().unwrap().push(seed);
+        });
+        let mut taken = taken.into_inner().unwrap();
+        taken.sort_unstable();
+        assert_eq!(taken, (first..first + SEEDS).collect::<Vec<_>>());
+    }
 }
