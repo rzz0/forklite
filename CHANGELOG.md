@@ -34,10 +34,12 @@ moving to a new major version of `rusqlite` counts as a breaking change.
   page more than the quota fails with SQLite's `SQLITE_FULL` and the call
   keeps nothing. The pooled connections of such a database keep what is
   temporary in files of the library (`temp_store=FILE`), where it is
-  counted, and refuse `SAVEPOINT`. `Stats` has three hidden fields that say
-  what the calls did with their quota: `quota_peak_pages`,
-  `quota_written_pages` and `quota_refused`. Without a quota nothing
-  changes.
+  counted, and refuse `SAVEPOINT`. `Options::on_connect` runs within the
+  quota of the call a connection is opened for, and a hook that changes
+  `temp_store` fails that call with `SQLITE_MISUSE`. `Stats` has three
+  hidden fields that say what the calls did with their quota:
+  `quota_peak_pages`, `quota_written_pages` and `quota_refused`. Without a
+  quota nothing changes.
 - **Breaking:** `Stats` and `ForkStats` are now `#[non_exhaustive]`: they can
   be read field by field, and cannot be built or matched in full outside the
   crate.
