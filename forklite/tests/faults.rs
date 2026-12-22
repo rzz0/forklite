@@ -68,8 +68,8 @@ enum Catcher {
 /// caught, and `how_often_each_fault_is_caught` in how many cases of 300. A
 /// fault that few cases catch is one that a change of the operations can
 /// move past its number; the remedy then is an operation that shows the
-/// fault more often, as `TxSiblings` does for `ApplyKeepsSchemaId`, and not
-/// a larger number.
+/// fault more often, as `TxSiblings` does for `ApplyKeepsSchemaId` and
+/// `ForkSiblings` for `ForkKeepsSchemaId`, and not a larger number.
 fn line(fault: Fault) -> (usize, Catcher) {
     match fault {
         Fault::None => (0, Catcher::Nobody),
