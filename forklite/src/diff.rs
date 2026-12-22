@@ -211,6 +211,29 @@ fn rows(conn: &Connection, sql: &str, keys: usize) -> rusqlite::Result<Vec<DiffR
     Ok(out)
 }
 
+/// `terms` joined by `operator`, half with half: `(a) OR (b)` for two, and
+/// `((a) OR (b)) OR ((c) OR (d))` for four.
+///
+/// SQLite reads `a OR b OR c OR d` as `((a OR b) OR c) OR d`, an expression
+/// as deep as the chain is long, and prepares none deeper than 1000
+/// (`SQLITE_LIMIT_EXPR_DEPTH`): a chain with a term for each column was too
+/// deep for a table of 499. Joined half with half, the terms of the 2000
+/// columns SQLite gives a table at most are 11 deep. The terms keep their
+/// order, and `AND` and `OR` give one answer however they are grouped, so
+/// this is the chain with parentheses added and nothing else. Each term is
+/// put in parentheses too, so that one with an operator of its own stays
+/// one term whatever joins it to the next.
+fn balanced(terms: &[String], operator: &str) -> String {
+    match terms {
+        [] => String::new(),
+        [term] => term.clone(),
+        _ => {
+            let (left, right) = terms.split_at(terms.len() / 2);
+            format!("({}) {operator} ({})", balanced(left, operator), balanced(right, operator))
+        }
+    }
+}
+
 /// The pieces of SQL that compare one table, built from its shape.
 struct Queries {
     /// `a` is the row of the first snapshot and `b` of the second.
@@ -233,7 +256,7 @@ impl Queries {
         // A key is compared as the table compares it. The collation of the
         // column would take two keys for one where the key keeps them
         // apart, and the index of the key could not answer the lookup.
-        let keyed = |write: &dyn Fn(String, String) -> String, between: &str| {
+        let keyed = |write: &dyn Fn(String, String) -> String| {
             shape
                 .key
                 .iter()
@@ -243,9 +266,11 @@ impl Queries {
                     write(quoted(k), collate.unwrap_or_default())
                 })
                 .collect::<Vec<_>>()
-                .join(between)
         };
-        let same_key = keyed(&|k, collate| format!("a.{k} = b.{k}{collate}"), " AND ");
+        // A key can have as many columns as a table, and a table 2000: the
+        // terms of both conditions are joined so that SQLite takes that
+        // many.
+        let same_key = keyed(&|k, collate| format!("a.{k} = b.{k}{collate}"));
         // Two values are the same when they have one type and one content.
         // `IS NOT` alone takes 1 for 1.0, and the collation of a column for
         // what makes two texts differ.
@@ -258,15 +283,14 @@ impl Queries {
                     quoted(c)
                 )
             })
-            .collect::<Vec<_>>()
-            .join(" OR ");
+            .collect::<Vec<_>>();
         Queries {
-            same_key,
+            same_key: balanced(&same_key, "AND"),
             key_of_a: list("a", &shape.key),
-            order_of_a: keyed(&|k, collate| format!("a.{k}{collate}"), ", "),
-            order_of_b: keyed(&|k, collate| format!("b.{k}{collate}"), ", "),
+            order_of_a: keyed(&|k, collate| format!("a.{k}{collate}")).join(", "),
+            order_of_b: keyed(&|k, collate| format!("b.{k}{collate}")).join(", "),
             row_of_b: format!("{}, {}", list("b", &shape.key), list("b", &shape.columns)),
-            differs,
+            differs: balanced(&differs, "OR"),
             first: format!("main.{} AS a", quoted(name)),
             second: format!("{SECOND}.{} AS b", quoted(name)),
         }
@@ -354,4 +378,114 @@ pub(crate) fn compare(conn: &Connection) -> rusqlite::Result<Diff> {
         schema_added: after.iter().filter(|row| !was.contains(row)).cloned().collect(),
         tables,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn terms(n: usize) -> Vec<String> {
+        (0..n).map(|i| format!("t{i}")).collect()
+    }
+
+    /// How deep the parentheses of `sql` go. They have to close.
+    fn depth(sql: &str) -> usize {
+        let (mut open, mut deepest) = (0_usize, 0_usize);
+        for c in sql.chars() {
+            match c {
+                '(' => {
+                    open = open.checked_add(1).unwrap();
+                    deepest = deepest.max(open);
+                }
+                ')' => open = open.checked_sub(1).unwrap(),
+                _ => {}
+            }
+        }
+        assert_eq!(open, 0, "{sql}");
+        deepest
+    }
+
+    #[test]
+    fn terms_are_joined_half_with_half() {
+        assert_eq!(balanced(&terms(0), "OR"), "");
+        assert_eq!(balanced(&terms(1), "OR"), "t0");
+        assert_eq!(balanced(&terms(2), "OR"), "(t0) OR (t1)");
+        assert_eq!(balanced(&terms(3), "OR"), "(t0) OR ((t1) OR (t2))");
+        assert_eq!(balanced(&terms(4), "OR"), "((t0) OR (t1)) OR ((t2) OR (t3))");
+        assert_eq!(
+            balanced(&terms(8), "AND"),
+            "(((t0) AND (t1)) AND ((t2) AND (t3))) AND (((t4) AND (t5)) AND ((t6) AND (t7)))"
+        );
+    }
+
+    #[test]
+    fn the_terms_and_their_order_are_those_of_a_chain() {
+        for n in (0..=130).chain([1999, 2000, 4000]) {
+            for operator in ["AND", "OR"] {
+                let joined = balanced(&terms(n), operator);
+                let chain = terms(n).join(&format!(" {operator} "));
+                assert_eq!(joined.replace(['(', ')'], ""), chain, "{n} terms");
+            }
+        }
+    }
+
+    #[test]
+    fn the_depth_follows_the_logarithm_of_the_number_of_terms() {
+        for n in 1..=130_usize {
+            // The power of two that `n` terms fill at most.
+            let levels = usize::try_from(n.next_power_of_two().trailing_zeros()).unwrap();
+            assert_eq!(depth(&balanced(&terms(n), "OR")), levels, "{n} terms");
+        }
+        // As many columns as SQLite gives a table, and twice that. A chain
+        // is as deep as it is long, and SQLite takes 1000.
+        assert_eq!(depth(&balanced(&terms(2000), "AND")), 11);
+        assert_eq!(depth(&balanced(&terms(4000), "OR")), 12);
+    }
+
+    #[test]
+    fn a_term_with_an_operator_of_its_own_stays_one_term() {
+        let terms = ["a OR b".to_owned(), "c OR d".to_owned(), "e".to_owned()];
+        assert_eq!(balanced(&terms, "AND"), "(a OR b) AND ((c OR d) AND (e))");
+    }
+
+    #[test]
+    fn the_conditions_of_a_table_are_its_chains_with_parentheses_added() {
+        let narrow = Shape {
+            key: vec!["rowid".to_owned()],
+            collations: vec![None],
+            columns: vec!["v".to_owned()],
+        };
+        let queries = Queries::new("t", &narrow);
+        assert_eq!(queries.same_key, r#"a."rowid" = b."rowid""#);
+        assert_eq!(
+            queries.differs,
+            r#"typeof(a."v") IS NOT typeof(b."v") OR a."v" IS NOT b."v" COLLATE BINARY"#
+        );
+
+        let two = Shape {
+            key: vec!["k".to_owned(), "l".to_owned()],
+            collations: vec![Some("NOCASE".to_owned()), None],
+            columns: vec!["k".to_owned(), "l".to_owned()],
+        };
+        let queries = Queries::new("t", &two);
+        assert_eq!(queries.same_key, r#"(a."k" = b."k" COLLATE "NOCASE") AND (a."l" = b."l")"#);
+        assert_eq!(
+            queries.differs,
+            concat!(
+                r#"(typeof(a."k") IS NOT typeof(b."k") OR a."k" IS NOT b."k" COLLATE BINARY)"#,
+                " OR ",
+                r#"(typeof(a."l") IS NOT typeof(b."l") OR a."l" IS NOT b."l" COLLATE BINARY)"#
+            )
+        );
+        // What is listed and ordered by is not a condition: it stays a list.
+        assert_eq!(queries.order_of_b, r#"b."k" COLLATE "NOCASE", b."l""#);
+
+        // As wide as SQLite makes a table, with every column in the key.
+        let names: Vec<String> = (0..2000).map(|i| format!("c{i}")).collect();
+        let wide =
+            Shape { key: names.clone(), collations: vec![None; names.len()], columns: names };
+        let queries = Queries::new("w", &wide);
+        // Eleven for the halves, and one for the call of `typeof`.
+        assert_eq!((depth(&queries.same_key), depth(&queries.differs)), (11, 12));
+    }
 }
