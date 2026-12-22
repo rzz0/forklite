@@ -68,6 +68,33 @@ def test_values_the_standard_module_stored_read_back_as_it_reads_them(values):
     assert exactly(ours) == exactly(theirs)
 
 
+@settings(max_examples=200, deadline=None)
+@given(st.lists(VALUES, min_size=1, max_size=8))
+def test_values_this_package_stored_read_back_as_the_standard_module_stores_them(values):
+    rows = list(enumerate(values))
+    table = "CREATE TABLE t(id INTEGER PRIMARY KEY, v)"
+    insert = "INSERT INTO t VALUES (?, ?)"
+    read = (
+        "SELECT id, v, typeof(v), CASE WHEN typeof(v) IN ('text', 'blob') THEN length(v) END "
+        "FROM t ORDER BY id"
+    )
+    stock = sqlite3.connect(":memory:", isolation_level=None)
+    stock.execute(table)
+    stock.executemany(insert, rows)
+    theirs = stock.execute(read).fetchall()
+    stock.close()
+
+    child = SNAPSHOT.execute(table).executemany(insert, rows)
+    assert exactly(child.query(read)) == exactly(theirs)
+    # And what was written is what a stock SQLite reads from the image.
+    stock = sqlite3.connect(":memory:")
+    stock.deserialize(child.to_bytes())
+    assert exactly(stock.execute(read).fetchall()) == exactly(theirs)
+    stock.close()
+    # The parent is untouched.
+    assert SNAPSHOT.query("SELECT count(*) FROM sqlite_schema") == [(0,)]
+
+
 @settings(max_examples=100, deadline=None)
 @given(st.dictionaries(st.sampled_from(["a", "b", "c"]), VALUES, min_size=3, max_size=3))
 def test_named_parameters_bind_as_in_the_standard_module(named):

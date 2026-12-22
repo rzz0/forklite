@@ -42,10 +42,10 @@ use std::path::PathBuf;
 
 use forklite::rusqlite::{self, Connection};
 use pyo3::prelude::*;
-use pyo3::types::{PyAny, PyList};
+use pyo3::types::{PyAny, PyBytes, PyDict, PyList};
 
 use crate::fail::{Fail, back, through};
-use crate::values::{Table, to_params};
+use crate::values::{Table, to_many, to_params};
 
 fn options(pool_size: usize, cache_pages: u32, lookaside: bool) -> forklite::Options {
     forklite::Options { pool_size, cache_pages, lookaside, ..forklite::Options::default() }
@@ -53,7 +53,8 @@ fn options(pool_size: usize, cache_pages: u32, lookaside: bool) -> forklite::Opt
 
 /// A database: a pointer to its current snapshot, the head.
 ///
-/// The head is never changed in place. Work happens on snapshots.
+/// The head is never changed in place. Work happens on snapshots, and
+/// `promote` makes one of them the new head.
 #[pyclass(module = "forklite", frozen)]
 struct Database {
     db: forklite::Db,
@@ -74,6 +75,33 @@ impl Database {
     #[getter]
     fn head(&self) -> Snapshot {
         Snapshot { snapshot: self.db.head() }
+    }
+
+    /// Makes `winner` the head and returns the head it replaces.
+    fn promote(&self, winner: &Snapshot) -> Snapshot {
+        Snapshot { snapshot: self.db.promote(&winner.snapshot) }
+    }
+
+    /// Makes `winner` the head only if the head is still `expected`, and
+    /// returns whether it did.
+    fn compare_and_promote(&self, expected: &Snapshot, winner: &Snapshot) -> bool {
+        self.db.compare_and_promote(&expected.snapshot, &winner.snapshot).is_ok()
+    }
+
+    /// Memory in use by the process, in pages of 4 KiB and in nodes of the
+    /// page tree, and what the connection pool of this database did.
+    fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let stats = self.db.stats();
+        let out = PyDict::new(py);
+        out.set_item("live_pages", stats.live_pages)?;
+        out.set_item("live_nodes", stats.live_nodes)?;
+        out.set_item("live_forks", stats.live_forks)?;
+        out.set_item("promotions", stats.promotions)?;
+        out.set_item("pooled_connections", stats.pooled_connections)?;
+        out.set_item("pool_opened", stats.pool_opened)?;
+        out.set_item("pool_reused", stats.pool_reused)?;
+        out.set_item("pool_discarded", stats.pool_discarded)?;
+        Ok(out)
     }
 
     fn __repr__(&self) -> String {
@@ -99,7 +127,7 @@ fn load(
 }
 
 /// Loads a SQLite database image held in memory as `bytes`: the contents of
-/// a database file.
+/// a database file, or what `Snapshot.to_bytes` returned.
 #[pyfunction]
 #[pyo3(signature = (data, *, pool_size=16, cache_pages=256, lookaside=true))]
 fn loads(
@@ -146,6 +174,23 @@ impl Snapshot {
         Ok(done)
     }
 
+    /// Runs `work` in one transaction on a branch of the snapshot, with the
+    /// interpreter lock released, and returns the result as a snapshot. When
+    /// `work` fails nothing is kept.
+    fn apply(
+        &self,
+        py: Python<'_>,
+        work: impl FnOnce(&Connection) -> Result<(), Fail> + Send,
+    ) -> PyResult<Snapshot> {
+        let snapshot = &self.snapshot;
+        let child = py.detach(|| {
+            let mut slot = None;
+            let result = snapshot.apply(|tx| through(|| work(tx), &mut slot));
+            back(result, slot).map(|((), child)| child)
+        })?;
+        Ok(Snapshot { snapshot: child })
+    }
+
     fn rows(
         &self,
         py: Python<'_>,
@@ -183,6 +228,64 @@ impl Snapshot {
         params: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyList>> {
         self.rows(py, sql, params)?.into_dicts(py)
+    }
+
+    /// Runs one statement in a transaction of its own and returns the result
+    /// as a new snapshot. This snapshot does not change.
+    #[pyo3(signature = (sql, params=None))]
+    fn execute(
+        &self,
+        py: Python<'_>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Snapshot> {
+        let params = to_params(params)?;
+        self.apply(py, |tx| sql::execute(tx, sql, &params).map(drop))
+    }
+
+    /// Runs one statement once per set of parameters, all in one
+    /// transaction, and returns the result as a new snapshot.
+    fn executemany(
+        &self,
+        py: Python<'_>,
+        sql: &str,
+        seq_of_params: &Bound<'_, PyAny>,
+    ) -> PyResult<Snapshot> {
+        let many = to_many(seq_of_params)?;
+        self.apply(py, |tx| sql::execute_many(tx, sql, &many).map(drop))
+    }
+
+    /// Runs several statements separated by semicolons, all in one
+    /// transaction, and returns the result as a new snapshot.
+    fn executescript(&self, py: Python<'_>, sql: &str) -> PyResult<Snapshot> {
+        self.apply(py, |tx| sql::script(tx, sql))
+    }
+
+    /// The database as the bytes of a SQLite database file.
+    fn to_bytes<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+        let snapshot = &self.snapshot;
+        let image = py.detach(|| snapshot.export_bytes());
+        PyBytes::new(py, &image)
+    }
+
+    /// Writes the database to a SQLite database file, replacing what is
+    /// there. The write is not atomic: write to a new name and rename it
+    /// into place.
+    fn save(&self, py: Python<'_>, path: PathBuf) -> PyResult<()> {
+        let snapshot = &self.snapshot;
+        py.detach(|| snapshot.export_file(path)).map_err(Fail::Lib)?;
+        Ok(())
+    }
+
+    /// The size of the database, in pages of 4 KiB.
+    #[getter]
+    fn page_count(&self) -> u64 {
+        self.snapshot.page_count()
+    }
+
+    /// Whether both are the same version of the database.
+    fn same_as(&self, other: &Snapshot) -> bool {
+        self.snapshot.ptr_eq(&other.snapshot)
     }
 
     fn __repr__(&self) -> String {

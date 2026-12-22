@@ -79,3 +79,34 @@ pub(crate) fn query(conn: &Connection, sql: &str, params: &Params) -> Result<Tab
     let columns = stmt.column_names().map(str::to_owned).collect();
     Ok(Table { columns, rows: out })
 }
+
+/// Runs one statement once per set of parameters and returns how many rows
+/// that changed in all. Rows it returns are read and dropped.
+pub(crate) fn execute_many(conn: &Connection, sql: &str, many: &[Params]) -> Result<u64, Fail> {
+    let mut stmt = conn.prepare_cached(sql)?;
+    let mut changed: u64 = 0;
+    for params in many {
+        bind(&mut stmt, params)?;
+        // `sqlite3_changes` keeps the count of the last statement that
+        // changed rows, so a statement that changes none must not report
+        // the count of the one before it.
+        let before = conn.total_changes();
+        let mut rows = stmt.raw_query();
+        while rows.next()?.is_some() {}
+        drop(rows);
+        if conn.total_changes() != before {
+            changed = changed.saturating_add(conn.changes());
+        }
+    }
+    Ok(changed)
+}
+
+/// Runs one statement and returns how many rows it changed.
+pub(crate) fn execute(conn: &Connection, sql: &str, params: &Params) -> Result<u64, Fail> {
+    execute_many(conn, sql, std::slice::from_ref(params))
+}
+
+/// Runs statements separated by semicolons. None of them takes parameters.
+pub(crate) fn script(conn: &Connection, sql: &str) -> Result<(), Fail> {
+    Ok(conn.execute_batch(sql)?)
+}

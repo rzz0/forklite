@@ -76,6 +76,15 @@ pub(crate) fn to_params(params: Option<&Bound<'_, PyAny>>) -> PyResult<Params> {
     Ok(Params::Positional(out))
 }
 
+/// The parameters of each run of one statement.
+pub(crate) fn to_many(seq: &Bound<'_, PyAny>) -> PyResult<Vec<Params>> {
+    let mut out = Vec::new();
+    for params in seq.try_iter()? {
+        out.push(to_params(Some(&params?))?);
+    }
+    Ok(out)
+}
+
 /// One value of a row, copied out of SQLite.
 pub(crate) enum Cell {
     Null,

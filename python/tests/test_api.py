@@ -50,6 +50,140 @@ def test_a_query_discards_what_it_writes(db):
     assert head.query("SELECT count(*) FROM sqlite_schema WHERE name = 'more'") == [(0,)]
 
 
+def test_a_statement_returns_a_new_snapshot_and_leaves_its_parent(db):
+    base = db.head
+    child = base.execute("UPDATE users SET age = age + 1 WHERE id = ?", (1,))
+    other = base.execute("DELETE FROM users WHERE id = :id", {"id": 1})
+    assert base.query("SELECT age FROM users WHERE id = 1") == [(36,)]
+    assert child.query("SELECT age FROM users WHERE id = 1") == [(37,)]
+    assert other.query("SELECT age FROM users WHERE id = 1") == []
+    # Rows a statement returns are read and dropped.
+    last = child.execute("DELETE FROM users WHERE id > 1 RETURNING name")
+    assert last.query("SELECT name FROM users") == [("Ada",)]
+    # The head did not move.
+    assert db.head.same_as(base)
+
+
+def test_many_rows_go_in_one_transaction_or_not_at_all(db):
+    base = db.head
+    insert = "INSERT INTO users VALUES (?, ?, ?)"
+    child = base.executemany(insert, [(4, "Alan", 41), (5, "Barbara", None)])
+    assert child.query("SELECT count(*) FROM users") == [(5,)]
+    assert base.executemany(insert, iter([[6, "Kurt", 71]])).query(
+        "SELECT name FROM users WHERE id = 6"
+    ) == [("Kurt",)]
+    assert base.executemany(insert, []).query("SELECT count(*) FROM users") == [(3,)]
+    # The second row repeats a key: the first is not kept either.
+    with pytest.raises(forklite.SqliteError, match="UNIQUE constraint failed"):
+        base.executemany(insert, [(7, "Emmy", 53), (1, "Ada again", 0)])
+    with pytest.raises(ValueError, match="takes 3 parameters and 2 were given"):
+        base.executemany(insert, [(7, "Emmy", 53), (8, "John")])
+    assert base.query("SELECT count(*) FROM users") == [(3,)]
+
+
+def test_a_script_runs_in_one_transaction_or_not_at_all(db):
+    base = db.head
+    child = base.executescript(
+        """
+        CREATE TABLE notes(id INTEGER PRIMARY KEY, user INTEGER REFERENCES users, body TEXT);
+        INSERT INTO notes(user, body) VALUES (1, 'first; with a semicolon');
+        UPDATE users SET age = 0;
+        """
+    )
+    assert child.query("SELECT body FROM notes") == [("first; with a semicolon",)]
+    assert child.query("SELECT DISTINCT age FROM users") == [(0,)]
+    with pytest.raises(forklite.SqliteError, match="no such table: missing"):
+        base.executescript("DELETE FROM users; INSERT INTO missing VALUES (1);")
+    assert base.query("SELECT count(*) FROM users") == [(3,)]
+    # An empty script is a snapshot with the same content.
+    assert base.executescript("").query("SELECT count(*) FROM users") == [(3,)]
+    # One statement at a time everywhere else.
+    with pytest.raises(forklite.SqliteError):
+        base.execute("DELETE FROM users; DELETE FROM users")
+    # The transaction is the package's: a script cannot open one inside it.
+    with pytest.raises(forklite.SqliteError, match="within a transaction"):
+        base.executescript("BEGIN; DELETE FROM users;")
+    assert base.query("SELECT count(*) FROM users") == [(3,)]
+
+
+def test_promote_and_compare_and_promote(db):
+    base = db.head
+    one = base.execute("DELETE FROM users WHERE id = 1")
+    two = base.execute("DELETE FROM users WHERE id = 2")
+    assert not one.same_as(base) and not one.same_as(two)
+
+    assert db.promote(one).same_as(base)
+    assert db.head.same_as(one)
+    # The head moved since `base` was read, so this does nothing.
+    assert db.compare_and_promote(base, two) is False
+    assert db.head.same_as(one)
+    assert db.compare_and_promote(one, two) is True
+    assert db.head.same_as(two)
+    # Every version is still there to read.
+    assert base.query("SELECT count(*) FROM users") == [(3,)]
+    assert db.head.query("SELECT id FROM users ORDER BY id") == [(1,), (3,)]
+    with pytest.raises(TypeError):
+        db.promote(db)
+
+
+def test_a_database_round_trips_through_bytes_and_files(db, tmp_path):
+    child = db.head.execute("INSERT INTO users VALUES (4, 'Alan', 41)")
+    rows = child.query("SELECT * FROM users ORDER BY id")
+    data = child.to_bytes()
+    assert isinstance(data, bytes) and data.startswith(b"SQLite format 3\x00")
+    assert len(data) == child.page_count * 4096
+
+    assert forklite.loads(data).head.query("SELECT * FROM users ORDER BY id") == rows
+    stock = sqlite3.connect(":memory:")
+    stock.deserialize(data)
+    assert stock.execute("SELECT * FROM users ORDER BY id").fetchall() == rows
+    assert stock.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+    stock.close()
+
+    path = tmp_path / "out.db"
+    path.write_bytes(b"what was there before")
+    assert child.save(path) is None
+    assert path.read_bytes() == data
+    stock = sqlite3.connect(path)
+    assert stock.execute("SELECT * FROM users ORDER BY id").fetchall() == rows
+    stock.close()
+    assert forklite.load(path).head.query("SELECT * FROM users ORDER BY id") == rows
+    with pytest.raises(OSError):
+        child.save(tmp_path / "no such directory" / "out.db")
+
+
+def test_stats_say_what_the_pool_did():
+    db = forklite.loads(image())
+    before = db.stats()
+    assert set(before) == {
+        "live_pages",
+        "live_nodes",
+        "live_forks",
+        "promotions",
+        "pooled_connections",
+        "pool_opened",
+        "pool_reused",
+        "pool_discarded",
+    }
+    assert all(isinstance(value, int) for value in before.values())
+    head = db.head
+    for _ in range(5):
+        head.query("SELECT count(*) FROM users")
+    child = head.execute("DELETE FROM users")
+    db.promote(child)
+    after = db.stats()
+    # One connection serves every call after the first.
+    assert after["pool_opened"] - before["pool_opened"] == 1
+    assert after["pool_reused"] - before["pool_reused"] == 5
+    assert after["pooled_connections"] == 1
+    assert after["promotions"] - before["promotions"] == 1
+    # Without a pool every call opens a connection.
+    unpooled = forklite.loads(image(), pool_size=0)
+    unpooled.head.query("SELECT 1")
+    unpooled.head.query("SELECT 1")
+    assert unpooled.stats()["pool_opened"] == 2 and unpooled.stats()["pool_reused"] == 0
+
+
 def test_the_head_is_the_same_database_every_time(db):
     one, two = db.head, db.head
     assert one.query("SELECT name FROM users WHERE id = 3") == [("Edsger",)]
