@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use parking_lot::Mutex;
 use rusqlite::{Connection, OpenFlags, TransactionState, ffi};
 
+use crate::diff::{self, Diff};
 use crate::ffi::conn as raw;
 use crate::ffi::vfs::{self, ForkFile};
 use crate::page_table::{self, PageTable};
@@ -1114,6 +1115,43 @@ impl Snapshot {
             base: self.schema_id,
             shared: self.shared.clone(),
         })
+    }
+
+    /// What `other` holds and this snapshot does not, and the reverse: the
+    /// rows of `sqlite_schema` that differ, and for each table the rows
+    /// that were inserted, deleted and updated, by key. The snapshots may
+    /// be any two, of one database or of two.
+    ///
+    /// Both are attached to a connection opened for this call and compared
+    /// in SQL, table by table, at a cost that follows the size of the
+    /// tables and not what changed in them.
+    ///
+    /// What the first version does not do:
+    ///
+    /// - Tables are matched by name. A table that was renamed is one table
+    ///   removed and another added.
+    /// - A table with a rowid is compared by its rowid, also when it
+    ///   declares another primary key. `VACUUM` can give the rows of such a
+    ///   table new rowids, and they then all differ.
+    /// - A table that is new, or whose `CREATE TABLE` statement is not the
+    ///   one it was, is given whole: every row it has is in `inserted`. A
+    ///   table that is gone is in `schema_removed` alone.
+    /// - A virtual table is not compared. Its shadow tables are.
+    /// - The answer is held in memory, every changed row of it.
+    ///
+    /// Not part of the stable API.
+    #[doc(hidden)]
+    pub fn diff(&self, other: &Snapshot) -> Result<Diff, Error> {
+        let (conn, _first, _) = open_connection(self.table.clone(), &self.shared.opts)?;
+        // The second snapshot is a file of its own under a name that the
+        // attach takes, as the open of a connection takes its name.
+        let (id, name) = vfs::publish(ForkFile::new(other.table.clone()));
+        let attached = conn.execute(&format!("ATTACH DATABASE ?1 AS {}", diff::SECOND), [&name]);
+        vfs::unpublish(id);
+        attached?;
+        // Nothing here writes; this makes it a property of the connection.
+        conn.execute_batch("PRAGMA query_only=ON")?;
+        Ok(diff::compare(&conn)?)
     }
 
     /// True when both snapshots are the same version.

@@ -360,6 +360,24 @@ pub fn all() -> Vec<Step> {
             modes: &[Mode::Full],
         },
         Step {
+            // The long run of `tests/diff.rs`: 64 trees of snapshots.
+            name: "diff-long",
+            action: command(&[
+                "cargo",
+                "test",
+                "-p",
+                "forklite",
+                "--release",
+                "--locked",
+                "--test",
+                "diff",
+                "many_trees",
+                "--",
+                "--ignored",
+            ]),
+            modes: &[Mode::Full],
+        },
+        Step {
             name: "doc",
             action: Action::Command {
                 argv: &["cargo", "doc", "-p", "forklite", "--no-deps", "--locked"],

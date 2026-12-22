@@ -1,0 +1,659 @@
+//! `Snapshot::diff` against two things that do not share its code.
+//!
+//! **Round trip.** Every snapshot of a random tree has a twin, a stock
+//! SQLite database that ran the same SQL, as in `differential.rs`. The diff
+//! of two snapshots is applied by `apply`, below, to a copy of the twin of
+//! the first, which must then hold what the twin of the second holds: the
+//! same schema, the same rows under the same rowids. And back.
+//!
+//! **Another diff.** The two twins are put in one stock connection and
+//! compared with `EXCEPT`, table by table. The rows of the second that are
+//! not rows of the first must be the rows the diff calls inserted and
+//! updated, no more and no fewer, and the keys of the first that the second
+//! has not must be its deleted keys.
+//!
+//! The random SQL is that of `common`, which makes tables of every shape
+//! the diff tells apart. The cases written by hand are for what a random
+//! script does not write: values that differ in type alone or in the eyes
+//! of a collation, names that need quoting, a column called `rowid`.
+
+mod common;
+
+use std::collections::BTreeSet;
+
+use common::{Rng, create_table, deep_copy, dump, integrity, run, script};
+use forklite::rusqlite::backup::Backup;
+use forklite::rusqlite::types::Value;
+use forklite::rusqlite::{Connection, params_from_iter};
+use forklite::{Db, Diff, DiffRow, Error, Options, Snapshot, TableDiff};
+
+fn quoted(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+fn list(names: &[String]) -> String {
+    names.iter().map(|n| quoted(n)).collect::<Vec<_>>().join(", ")
+}
+
+fn strings(conn: &Connection, sql: &str) -> Vec<(String, String)> {
+    let mut stmt = conn.prepare(sql).unwrap();
+    stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect()
+}
+
+/// Makes `conn`, a stock database that holds what the first snapshot of
+/// `diff` held, hold what the second held.
+fn apply(conn: &Connection, diff: &Diff) {
+    let gone = |kind: &str, name: &str| {
+        diff.schema_removed.iter().any(|row| row.kind == kind && row.name == name)
+    };
+    // The indexes and triggers the database has. A trigger would fire on
+    // the changes below, and an index goes with its table when the table is
+    // made again; both come back at the end unless the diff removes them.
+    let had = strings(
+        conn,
+        "SELECT type || ' ' || name, sql FROM sqlite_schema \
+         WHERE type IN ('index', 'trigger') AND sql IS NOT NULL",
+    );
+    for (name, _) in strings(conn, "SELECT name, sql FROM sqlite_schema WHERE type = 'trigger'") {
+        conn.execute_batch(&format!("DROP TRIGGER {}", quoted(&name))).unwrap();
+    }
+    for row in &diff.schema_removed {
+        let name = quoted(&row.name);
+        match row.kind.as_str() {
+            "table" => conn.execute_batch(&format!("DROP TABLE {name}")).unwrap(),
+            "view" => conn.execute_batch(&format!("DROP VIEW {name}")).unwrap(),
+            "index" if row.sql.is_some() => {
+                conn.execute_batch(&format!("DROP INDEX IF EXISTS {name}")).unwrap();
+            }
+            _ => {}
+        }
+    }
+    for row in diff.schema_added.iter().filter(|row| row.kind == "table") {
+        conn.execute_batch(row.sql.as_deref().unwrap()).unwrap();
+    }
+    for table in &diff.tables {
+        let name = quoted(&table.name);
+        let key: Vec<String> = table.key.iter().map(|k| format!("{} = ?", quoted(k))).collect();
+        let mut delete =
+            conn.prepare(&format!("DELETE FROM {name} WHERE {}", key.join(" AND "))).unwrap();
+        // A row that changed is taken out and put back as it now is. What is
+        // left in between is rows the second snapshot has too, so no unique
+        // index is in the way of a row that goes in.
+        for key in table.deleted.iter().chain(table.updated.iter().map(|row| &row.key)) {
+            assert_eq!(delete.execute(params_from_iter(key)).unwrap(), 1, "{name}: {key:?}");
+        }
+        // The key is named too when it is not one of the columns: a rowid.
+        let own: Vec<String> =
+            table.key.iter().filter(|k| !table.columns.contains(k)).cloned().collect();
+        let width = own.len() + table.columns.len();
+        let mut insert = conn
+            .prepare(&format!(
+                "INSERT INTO {name}({}) VALUES ({})",
+                list(&[own.clone(), table.columns.clone()].concat()),
+                vec!["?"; width].join(", ")
+            ))
+            .unwrap();
+        for row in table.inserted.iter().chain(&table.updated) {
+            let key = if own.is_empty() { &[][..] } else { &row.key[..] };
+            insert.execute(params_from_iter(key.iter().chain(&row.values))).unwrap();
+        }
+    }
+    let wanted = had
+        .iter()
+        .filter(|(name, _)| {
+            let (kind, name) = name.split_once(' ').unwrap();
+            !gone(kind, name)
+        })
+        .map(|(_, sql)| sql.clone())
+        .chain(
+            diff.schema_added
+                .iter()
+                .filter(|row| row.kind != "table")
+                .filter_map(|row| row.sql.clone()),
+        );
+    let mut later = Vec::new();
+    for sql in wanted {
+        // What is there already, an index of a table that was not made
+        // again, is refused by name; a view may need a table made above.
+        if conn.execute_batch(&sql).is_err() {
+            later.push(sql);
+        }
+    }
+    let there: BTreeSet<String> =
+        strings(conn, "SELECT sql, name FROM sqlite_schema WHERE sql IS NOT NULL")
+            .into_iter()
+            .map(|(sql, _)| sql)
+            .collect();
+    for sql in later {
+        assert!(there.contains(&sql), "could not make `{sql}`");
+    }
+}
+
+/// The tables two stock databases both have under one statement, and for
+/// each the rows of the second that are not rows of the first and the keys
+/// of the first that are not keys of the second, by `EXCEPT`.
+type Excepted = Vec<(String, BTreeSet<String>, BTreeSet<String>)>;
+
+fn printed(rows: impl IntoIterator<Item = Vec<Value>>) -> BTreeSet<String> {
+    rows.into_iter().map(|row| format!("{row:?}")).collect()
+}
+
+fn values(conn: &Connection, sql: &str) -> Vec<Vec<Value>> {
+    let mut stmt = conn.prepare(sql).unwrap();
+    let width = stmt.column_count();
+    let mut rows = stmt.query([]).unwrap();
+    let mut out = Vec::new();
+    while let Some(row) = rows.next().unwrap() {
+        out.push((0..width).map(|i| row.get_unwrap::<_, Value>(i)).collect());
+    }
+    out
+}
+
+fn excepted(first: &Connection, second: &Connection) -> Excepted {
+    let mut both = deep_copy(first);
+    both.execute_batch("ATTACH DATABASE ':memory:' AS second").unwrap();
+    Backup::new_with_names(second, "main", &mut both, "second").unwrap().step(-1).unwrap();
+    let same = strings(
+        &both,
+        "SELECT a.name, a.sql FROM main.sqlite_schema a JOIN second.sqlite_schema b \
+         ON a.name = b.name AND a.sql = b.sql WHERE a.type = 'table' ORDER BY a.name",
+    );
+    let mut out = Vec::new();
+    for (name, sql) in same {
+        // As `common::dump` tells: the scripts write the clause this way.
+        let key = if sql.ends_with("WITHOUT ROWID") { "id" } else { "rowid" };
+        let all = if key == "id" { "*" } else { "rowid, *" };
+        let rows = values(
+            &both,
+            &format!("SELECT {all} FROM second.{name} EXCEPT SELECT {all} FROM main.{name}"),
+        );
+        let keys = values(
+            &both,
+            &format!("SELECT {key} FROM main.{name} EXCEPT SELECT {key} FROM second.{name}"),
+        );
+        out.push((name, printed(rows), printed(keys)));
+    }
+    out
+}
+
+/// What `diff` says of the same tables, in the same form.
+fn reported(diff: &Diff, tables: &Excepted) -> Excepted {
+    tables
+        .iter()
+        .map(|(name, _, _)| {
+            let Some(table) = diff.tables.iter().find(|table| &table.name == name) else {
+                return (name.clone(), BTreeSet::new(), BTreeSet::new());
+            };
+            let own = !table.columns.contains(&table.key[0]);
+            let rows = table.inserted.iter().chain(&table.updated).map(|row| {
+                let key = if own { row.key.clone() } else { Vec::new() };
+                [key, row.values.clone()].concat()
+            });
+            (name.clone(), printed(rows), printed(table.deleted.iter().cloned()))
+        })
+        .collect()
+}
+
+struct Node {
+    snapshot: Snapshot,
+    twin: Connection,
+}
+
+/// Checks the diff from node `from` to node `to` both ways.
+fn check(seed: u64, nodes: &[Node], from: usize, to: usize) {
+    let what = format!("seed {seed}, from node {from} to node {to}");
+    let (first, second) = (&nodes[from], &nodes[to]);
+    let diff = first.snapshot.diff(&second.snapshot).unwrap();
+
+    let copy = deep_copy(&first.twin);
+    apply(&copy, &diff);
+    let (made, wanted) = (dump(&copy).unwrap(), dump(&second.twin).unwrap());
+    for (ours, theirs) in made.iter().zip(&wanted) {
+        assert!(
+            ours == theirs,
+            "{what}: {} is not what the second snapshot has ({} rows against {})",
+            theirs.0,
+            ours.1.len(),
+            theirs.1.len()
+        );
+    }
+    assert_eq!(made.len(), wanted.len(), "{what}: not the same tables");
+    assert_eq!(integrity(&copy).unwrap(), "ok", "{what}");
+
+    let independent = excepted(&first.twin, &second.twin);
+    assert_eq!(reported(&diff, &independent), independent, "{what}");
+    // No row twice, and none both inserted and updated.
+    for table in &diff.tables {
+        let keys: Vec<_> = table.inserted.iter().chain(&table.updated).map(|r| &r.key).collect();
+        let distinct: BTreeSet<String> = keys.iter().map(|key| format!("{key:?}")).collect();
+        assert_eq!(keys.len(), distinct.len(), "{what}: {} names a key twice", table.name);
+    }
+    assert_eq!(diff.is_empty(), made == dump(&first.twin).unwrap(), "{what}: empty or not");
+}
+
+/// Grows a tree of snapshots from a root of four tables of `rows` rows and
+/// checks the diff of pairs of them: a parent and its child, and any two.
+fn explore(seed: u64, rows: u64, steps: u64) {
+    let mut rng = Rng(seed);
+    let db = Db::new(Options::default()).unwrap();
+    let twin = Connection::open_in_memory().unwrap();
+    // The three shapes of table the scripts make, each with rows from the
+    // start: a script makes the other two seldom and fills them slowly.
+    let columns = "k INTEGER, u INTEGER UNIQUE, v INTEGER, pad TEXT";
+    let mut setup = vec![
+        create_table(0),
+        create_table(1),
+        format!("CREATE TABLE t3(id INTEGER PRIMARY KEY, {columns}) WITHOUT ROWID"),
+        format!("CREATE TABLE t4(id INTEGER, {columns})"),
+    ];
+    for t in [0, 1, 3, 4] {
+        setup.push(format!("CREATE INDEX i{t}_k ON t{t}(k)"));
+        for id in 1..=rows {
+            setup.push(format!(
+                "INSERT INTO t{t} VALUES ({id}, {}, {}, {}, hex(zeroblob({})))",
+                id % 50,
+                id * 7 + t,
+                rng.below(1_000),
+                if rng.chance(5) { 1_500 + rng.below(2_000) } else { rng.below(160) }
+            ));
+        }
+    }
+    assert!(run(&twin, &setup).iter().all(|ok| *ok));
+    let (loaded, root) = db.head().apply(|tx| Ok(run(tx, &setup))).unwrap();
+    assert!(loaded.iter().all(|ok| *ok));
+
+    let mut nodes = vec![Node { snapshot: root, twin }];
+    for _ in 0..steps {
+        let parent = rng.below(nodes.len() as u64) as usize;
+        let twin = deep_copy(&nodes[parent].twin);
+        let snapshot = if rng.chance(70) {
+            // One transaction, as `Snapshot::apply` runs it.
+            let work = script(&mut rng);
+            twin.execute_batch("BEGIN").unwrap();
+            let expected = run(&twin, &work);
+            twin.execute_batch("COMMIT").unwrap();
+            let (outcome, snapshot) =
+                nodes[parent].snapshot.apply(|tx| Ok(run(tx, &work))).unwrap();
+            assert_eq!(outcome, expected, "seed {seed}");
+            snapshot
+        } else {
+            // Statements on their own on a fork, and now and then a VACUUM,
+            // which moves every row and gives a table without a key new
+            // rowids.
+            let fork = nodes[parent].snapshot.fork().unwrap();
+            for _ in 0..1 + rng.below(3) {
+                let work = script(&mut rng);
+                assert_eq!(run(fork.conn(), &work), run(&twin, &work), "seed {seed}");
+            }
+            if rng.chance(30) {
+                fork.conn().execute_batch("VACUUM").unwrap();
+                twin.execute_batch("VACUUM").unwrap();
+            }
+            fork.into_snapshot().unwrap()
+        };
+        nodes.push(Node { snapshot, twin });
+        let child = nodes.len() - 1;
+        check(seed, &nodes, parent, child);
+        check(seed, &nodes, child, parent);
+        let (one, other) =
+            (rng.below(nodes.len() as u64) as usize, rng.below(nodes.len() as u64) as usize);
+        check(seed, &nodes, one, other);
+    }
+}
+
+#[test]
+fn a_diff_applied_to_the_first_gives_the_second_and_agrees_with_except() {
+    for seed in 1..=12 {
+        explore(seed, 150, 40);
+    }
+}
+
+#[test]
+fn the_same_on_tables_of_several_levels() {
+    explore(101, 4_000, 12);
+}
+
+/// The long run: 64 seeds over all cores. `FORKLITE_FIRST_SEED` names
+/// another first seed, as for `differential.rs`.
+#[test]
+#[ignore = "takes a minute; run explicitly"]
+fn many_trees() {
+    let first: u64 = match std::env::var("FORKLITE_FIRST_SEED") {
+        Ok(text) => text.parse().unwrap_or_else(|why| {
+            panic!("FORKLITE_FIRST_SEED is `{text}`, which is not a seed: {why}")
+        }),
+        Err(_) => 2_000,
+    };
+    println!("seeds {first} to {}", first + 63);
+    let next = std::sync::atomic::AtomicU64::new(first);
+    let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let seed = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if seed >= first + 64 {
+                        break;
+                    }
+                    explore(seed, 150, 60);
+                }
+            });
+        }
+    });
+}
+
+// ---------------------------------------------------------------------
+// By hand.
+
+/// A database made by `setup`, and what `change` makes of it.
+fn two(setup: &str, change: &str) -> (Snapshot, Snapshot) {
+    let db = Db::new(Options::default()).unwrap();
+    let (_, first) = db.head().apply(|tx| tx.execute_batch(setup)).unwrap();
+    let (_, second) = first.apply(|tx| tx.execute_batch(change)).unwrap();
+    (first, second)
+}
+
+fn only_table(diff: &Diff) -> &TableDiff {
+    assert_eq!(diff.tables.len(), 1, "{diff:?}");
+    assert!(diff.schema_removed.is_empty() && diff.schema_added.is_empty(), "{diff:?}");
+    &diff.tables[0]
+}
+
+fn int(i: i64) -> Value {
+    Value::Integer(i)
+}
+
+fn text(s: &str) -> Value {
+    Value::Text(s.to_owned())
+}
+
+fn pairs(rows: &[DiffRow]) -> Vec<(Vec<Value>, Vec<Value>)> {
+    rows.iter().map(|row| (row.key.clone(), row.values.clone())).collect()
+}
+
+#[test]
+fn rows_of_a_table_with_a_rowid_are_told_apart_by_it() {
+    let (first, second) = two(
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, v);
+         INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd');",
+        "DELETE FROM t WHERE id = 2;
+         UPDATE t SET v = 'C' WHERE id = 3;
+         INSERT INTO t VALUES (9, 'new');",
+    );
+    let diff = first.diff(&second).unwrap();
+    let table = only_table(&diff);
+    assert_eq!((table.name.as_str(), &table.key[..]), ("t", &["rowid".to_owned()][..]));
+    assert_eq!(table.columns, ["id", "v"]);
+    assert_eq!(table.deleted, [[int(2)]]);
+    assert_eq!(pairs(&table.inserted), [(vec![int(9)], vec![int(9), text("new")])]);
+    assert_eq!(pairs(&table.updated), [(vec![int(3)], vec![int(3), text("C")])]);
+
+    // The other way round, what was inserted is deleted and the old value
+    // is the new one.
+    let back = second.diff(&first).unwrap();
+    let table = only_table(&back);
+    assert_eq!(table.deleted, [[int(9)]]);
+    assert_eq!(pairs(&table.inserted), [(vec![int(2)], vec![int(2), text("b")])]);
+    assert_eq!(pairs(&table.updated), [(vec![int(3)], vec![int(3), text("c")])]);
+}
+
+#[test]
+fn rows_of_a_table_without_a_rowid_are_told_apart_by_its_key_in_its_order() {
+    let (first, second) = two(
+        "CREATE TABLE w(a, b, c, PRIMARY KEY (c, a)) WITHOUT ROWID;
+         INSERT INTO w VALUES (1, 'x', 'k'), (2, 'y', 'k'), (1, 'z', 'j');",
+        "UPDATE w SET b = 'Y' WHERE a = 2;
+         DELETE FROM w WHERE c = 'j';
+         INSERT INTO w VALUES (0, 'n', 'k');",
+    );
+    let diff = first.diff(&second).unwrap();
+    let table = only_table(&diff);
+    assert_eq!(table.key, ["c", "a"]);
+    assert_eq!(table.columns, ["a", "b", "c"]);
+    assert_eq!(table.deleted, [[text("j"), int(1)]]);
+    assert_eq!(
+        pairs(&table.inserted),
+        [(vec![text("k"), int(0)], vec![int(0), text("n"), text("k")])]
+    );
+    assert_eq!(
+        pairs(&table.updated),
+        [(vec![text("k"), int(2)], vec![int(2), text("Y"), text("k")])]
+    );
+}
+
+#[test]
+fn two_equal_rows_of_a_table_without_a_key_are_two_rows() {
+    let (first, second) = two(
+        "CREATE TABLE n(v); INSERT INTO n VALUES ('same'), ('same'), ('same');",
+        "DELETE FROM n WHERE rowid = 2;",
+    );
+    let diff = first.diff(&second).unwrap();
+    let table = only_table(&diff);
+    assert_eq!(table.deleted, [[int(2)]]);
+    assert!(table.inserted.is_empty() && table.updated.is_empty());
+}
+
+#[test]
+fn a_value_that_changed_type_or_case_or_to_null_has_changed() {
+    let (first, second) = two(
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, v, name TEXT COLLATE NOCASE);
+         INSERT INTO t VALUES (1, 1, 'a'), (2, 1, 'a'), (3, 'x', 'a'), (4, NULL, 'a'),
+                              (5, 0, 'a'), (6, 1, 'same'), (7, NULL, NULL), (8, 2, 'a');",
+        "UPDATE t SET v = 1.0 WHERE id = 1;
+         UPDATE t SET v = '1' WHERE id = 2;
+         UPDATE t SET v = x'78' WHERE id = 3;
+         UPDATE t SET v = 0 WHERE id = 4;
+         UPDATE t SET v = NULL WHERE id = 5;
+         UPDATE t SET v = 1, name = 'same' WHERE id = 6;
+         UPDATE t SET name = NULL WHERE id = 7;
+         UPDATE t SET name = 'A' WHERE id = 8;",
+    );
+    let diff = first.diff(&second).unwrap();
+    let table = only_table(&diff);
+    let updated: Vec<(Value, Value, Value)> = table
+        .updated
+        .iter()
+        .map(|row| (row.key[0].clone(), row.values[1].clone(), row.values[2].clone()))
+        .collect();
+    assert_eq!(
+        updated,
+        [
+            (int(1), Value::Real(1.0), text("a")),
+            (int(2), text("1"), text("a")),
+            (int(3), Value::Blob(vec![0x78]), text("a")),
+            (int(4), int(0), text("a")),
+            (int(5), Value::Null, text("a")),
+            // Rows 6 and 7 were written and did not change.
+            (int(8), int(2), text("A")),
+        ]
+    );
+    assert!(table.deleted.is_empty() && table.inserted.is_empty());
+}
+
+#[test]
+fn what_was_written_back_as_it_was_is_no_difference() {
+    let (first, second) = two(
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, v);
+         INSERT INTO t VALUES (1, 'a'), (2, 'b');
+         CREATE TABLE gone(x); INSERT INTO gone VALUES (1);",
+        "DELETE FROM t; INSERT INTO t VALUES (2, 'b'), (1, 'a');
+         DROP TABLE gone; CREATE TABLE gone(x); INSERT INTO gone VALUES (1);",
+    );
+    assert!(!first.ptr_eq(&second));
+    let diff = first.diff(&second).unwrap();
+    assert!(diff.is_empty(), "{diff:?}");
+    assert_eq!(diff, Diff::default());
+}
+
+#[test]
+fn a_change_of_schema_is_the_rows_of_the_schema_that_differ() {
+    let (first, second) = two(
+        "CREATE TABLE kept(id INTEGER PRIMARY KEY, v); INSERT INTO kept VALUES (1, 'a');
+         CREATE TABLE wider(id INTEGER PRIMARY KEY, v); INSERT INTO wider VALUES (1, 'a'), (2, 'b');
+         CREATE TABLE dropped(id INTEGER PRIMARY KEY, u UNIQUE); INSERT INTO dropped VALUES (1, 1);
+         CREATE INDEX old_index ON kept(v);",
+        "ALTER TABLE wider ADD COLUMN extra DEFAULT 'd';
+         DROP TABLE dropped;
+         DROP INDEX old_index;
+         CREATE TABLE made(k TEXT PRIMARY KEY, v) WITHOUT ROWID; INSERT INTO made VALUES ('p', 1);
+         CREATE INDEX new_index ON kept(v, id);
+         CREATE VIEW seen AS SELECT v FROM kept;
+         CREATE TRIGGER fires AFTER INSERT ON kept BEGIN DELETE FROM made; END;",
+    );
+    let diff = first.diff(&second).unwrap();
+    let names = |rows: &[forklite::SchemaRow]| -> Vec<String> {
+        rows.iter().map(|row| format!("{} {} on {}", row.kind, row.name, row.table)).collect()
+    };
+    assert_eq!(
+        names(&diff.schema_removed),
+        [
+            "index old_index on kept",
+            "index sqlite_autoindex_dropped_1 on dropped",
+            "table dropped on dropped",
+            "table wider on wider",
+        ]
+    );
+    assert_eq!(
+        names(&diff.schema_added),
+        [
+            "index new_index on kept",
+            "table made on made",
+            "table wider on wider",
+            "trigger fires on kept",
+            "view seen on seen",
+        ]
+    );
+    let autoindex = &diff.schema_removed[1];
+    assert_eq!(autoindex.sql, None);
+    assert_eq!(
+        diff.schema_added[2].sql.as_deref(),
+        Some("CREATE TABLE wider(id INTEGER PRIMARY KEY, v, extra DEFAULT 'd')")
+    );
+
+    // A table that is new and one whose statement changed are given whole;
+    // one that is gone has no rows to give, and `kept` has none that differ.
+    let tables: Vec<&str> = diff.tables.iter().map(|table| table.name.as_str()).collect();
+    assert_eq!(tables, ["made", "wider"]);
+    assert_eq!(pairs(&diff.tables[0].inserted), [(vec![text("p")], vec![text("p"), int(1)])]);
+    let wider = &diff.tables[1];
+    assert_eq!(wider.columns, ["id", "v", "extra"]);
+    assert_eq!(
+        pairs(&wider.inserted),
+        [
+            (vec![int(1)], vec![int(1), text("a"), text("d")]),
+            (vec![int(2)], vec![int(2), text("b"), text("d")]),
+        ]
+    );
+    assert!(wider.deleted.is_empty() && wider.updated.is_empty());
+}
+
+#[test]
+fn a_column_called_rowid_does_not_hide_the_rowid() {
+    let (first, second) = two(
+        "CREATE TABLE t(rowid TEXT, v); INSERT INTO t VALUES ('one', 1), ('two', 2);",
+        "UPDATE t SET v = 20 WHERE rowid = 'two';",
+    );
+    let diff = first.diff(&second).unwrap();
+    let table = only_table(&diff);
+    assert_eq!(table.key, ["_rowid_"]);
+    assert_eq!(pairs(&table.updated), [(vec![int(2)], vec![text("two"), int(20)])]);
+
+    // With the three names taken there is nothing to tell the rows by.
+    let (first, second) = two(
+        "CREATE TABLE hidden(rowid, _rowid_, OID); INSERT INTO hidden VALUES (1, 2, 3);",
+        "UPDATE hidden SET oid = 4;",
+    );
+    let Err(Error::Sqlite(why)) = first.diff(&second) else {
+        panic!("a table that hides its rowid was compared")
+    };
+    assert!(why.to_string().contains("table hidden has a column for every name"), "{why}");
+}
+
+#[test]
+fn names_that_need_quotes_are_quoted() {
+    let (first, second) = two(
+        r#"CREATE TABLE "a ""b"" c"("select" INTEGER PRIMARY KEY, "two words", "x""y");
+           INSERT INTO "a ""b"" c" VALUES (1, 'a', 'b');
+           CREATE TABLE "order"("group" TEXT, "from" TEXT, PRIMARY KEY ("from", "group")) WITHOUT ROWID;
+           INSERT INTO "order" VALUES ('g', 'f');"#,
+        r#"UPDATE "a ""b"" c" SET "two words" = 'A', "x""y" = 'B';
+           INSERT INTO "order" VALUES ('g2', 'f');"#,
+    );
+    let diff = first.diff(&second).unwrap();
+    assert_eq!(diff.tables.len(), 2);
+    assert_eq!(diff.tables[0].name, r#"a "b" c"#);
+    assert_eq!(diff.tables[0].columns, ["select", "two words", r#"x"y"#]);
+    assert_eq!(
+        pairs(&diff.tables[0].updated),
+        [(vec![int(1)], vec![int(1), text("A"), text("B")])]
+    );
+    assert_eq!(diff.tables[1].key, ["from", "group"]);
+    assert_eq!(
+        pairs(&diff.tables[1].inserted),
+        [(vec![text("f"), text("g2")], vec![text("g2"), text("f")])]
+    );
+}
+
+#[test]
+fn a_value_on_overflow_pages_that_kept_its_length_has_changed() {
+    let (first, second) = two(
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, pad TEXT);
+         INSERT INTO t VALUES (1, hex(zeroblob(20000))), (2, hex(zeroblob(20000)));",
+        "UPDATE t SET pad = replace(pad, '0', '7') WHERE id = 2;",
+    );
+    let diff = first.diff(&second).unwrap();
+    let table = only_table(&diff);
+    assert_eq!(table.updated.len(), 1);
+    assert_eq!(table.updated[0].key, [int(2)]);
+    assert_eq!(table.updated[0].values[1], text(&"7".repeat(40_000)));
+}
+
+#[test]
+fn the_counter_of_an_autoincrement_table_is_a_row_like_any_other() {
+    let (first, second) = two(
+        "CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT, v); INSERT INTO t(v) VALUES ('a');",
+        "INSERT INTO t(v) VALUES ('b'); DELETE FROM t WHERE v = 'b';",
+    );
+    let diff = first.diff(&second).unwrap();
+    let table = only_table(&diff);
+    assert_eq!(table.name, "sqlite_sequence");
+    assert_eq!(pairs(&table.updated), [(vec![int(1)], vec![text("t"), int(2)])]);
+}
+
+#[test]
+fn snapshots_of_two_databases_are_compared_like_any_two() {
+    let make = |v: &str| {
+        let db = Db::new(Options::default()).unwrap();
+        let sql =
+            format!("CREATE TABLE t(id INTEGER PRIMARY KEY, v); INSERT INTO t VALUES (1, '{v}')");
+        db.head().apply(|tx| tx.execute_batch(&sql)).unwrap().1
+    };
+    let (first, second, third) = (make("a"), make("b"), make("a"));
+    let diff = first.diff(&second).unwrap();
+    assert_eq!(pairs(&only_table(&diff).updated), [(vec![int(1)], vec![int(1), text("b")])]);
+    // The same rows in pages that are not shared.
+    assert!(!first.ptr_eq(&third));
+    assert!(first.diff(&third).unwrap().is_empty());
+}
+
+#[test]
+fn a_snapshot_does_not_differ_from_itself_and_a_diff_changes_nothing() {
+    let (first, second) = two(
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, v); INSERT INTO t VALUES (1, 'a');",
+        "INSERT INTO t VALUES (2, 'b');",
+    );
+    assert!(first.diff(&first).unwrap().is_empty());
+    assert!(first.diff(&first.clone()).unwrap().is_empty());
+    // A transaction that wrote nothing gives the pages it was given.
+    let (_, idle) =
+        second.apply(|tx| tx.query_row("SELECT count(*) FROM t", [], |_| Ok(()))).unwrap();
+    assert!(second.diff(&idle).unwrap().is_empty());
+
+    let before = (first.export_bytes(), second.export_bytes());
+    let once = first.diff(&second).unwrap();
+    assert_eq!(first.diff(&second).unwrap(), once);
+    assert_eq!((first.export_bytes(), second.export_bytes()), before);
+    let seen: i64 =
+        second.read(|c| c.query_row("SELECT count(*) FROM t", [], |r| r.get(0))).unwrap();
+    assert_eq!(seen, 2);
+}
