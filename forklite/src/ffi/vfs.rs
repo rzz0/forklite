@@ -42,14 +42,39 @@ const _: () = assert!(PAGE_SIZE == 4096);
 /// What a file charged is given back when the file is cut, closed, or
 /// pointed at other contents.
 ///
-/// A connection is used by one thread at a time, so its files charge in
-/// turn. The counters are atomics because the files are shared.
+/// The files of a connection do not always charge in turn. With worker
+/// threads (`PRAGMA threads`) SQLite's sorter writes its runs from several
+/// threads at once, each to a nameless file of the connection. So the
+/// counts are behind one lock, and a write holds it from its look at the
+/// room that is left to its charge: two writes cannot both take the last
+/// granule. The lock is taken with a file's own lock held, or with none,
+/// and never the other way round.
 pub(crate) struct Budget {
-    limit: AtomicU64,
-    held: AtomicU64,
-    peak: AtomicU64,
-    written: AtomicU64,
-    refused: AtomicBool,
+    counts: Mutex<Counts>,
+}
+
+struct Counts {
+    limit: u64,
+    held: u64,
+    peak: u64,
+    written: u64,
+    refused: bool,
+}
+
+impl Counts {
+    /// Granules a write may still allocate.
+    fn room(&self) -> u64 {
+        self.limit.saturating_sub(self.held)
+    }
+
+    fn take(&mut self, granules: u64) {
+        self.held = self.held.saturating_add(granules);
+        self.peak = self.peak.max(self.held);
+    }
+
+    fn give_back(&mut self, granules: u64) {
+        self.held = self.held.saturating_sub(granules);
+    }
 }
 
 /// What one call did with its budget.
@@ -66,11 +91,13 @@ pub(crate) struct Spent {
 impl Budget {
     fn new() -> Arc<Self> {
         Arc::new(Budget {
-            limit: AtomicU64::new(u64::MAX),
-            held: AtomicU64::new(0),
-            peak: AtomicU64::new(0),
-            written: AtomicU64::new(0),
-            refused: AtomicBool::new(false),
+            counts: Mutex::new(Counts {
+                limit: u64::MAX,
+                held: 0,
+                peak: 0,
+                written: 0,
+                refused: false,
+            }),
         })
     }
 
@@ -78,39 +105,30 @@ impl Budget {
     /// reached is forgotten. Its files hold nothing by now, unless a
     /// temporary file of its is still open.
     pub(crate) fn begin(&self, limit: u64) {
-        self.limit.store(limit, Ordering::Relaxed);
-        self.peak.store(self.held(), Ordering::Relaxed);
-        self.written.store(0, Ordering::Relaxed);
-        self.refused.store(false, Ordering::Relaxed);
+        let mut counts = self.counts.lock();
+        counts.limit = limit;
+        counts.peak = counts.held;
+        counts.written = 0;
+        counts.refused = false;
     }
 
     /// Granules the files hold now.
     pub(crate) fn held(&self) -> u64 {
-        self.held.load(Ordering::Relaxed)
+        self.counts.lock().held
     }
 
     /// What the call did since `begin`.
     pub(crate) fn spent(&self) -> Spent {
-        Spent {
-            peak: self.peak.load(Ordering::Relaxed),
-            written: self.written.load(Ordering::Relaxed),
-            refused: self.refused.load(Ordering::Relaxed),
-        }
-    }
-
-    /// Granules a write may still allocate.
-    fn room(&self) -> u64 {
-        self.limit.load(Ordering::Relaxed).saturating_sub(self.held())
+        let counts = self.counts.lock();
+        Spent { peak: counts.peak, written: counts.written, refused: counts.refused }
     }
 
     fn take(&self, granules: u64) {
-        let held = self.held().saturating_add(granules);
-        self.held.store(held, Ordering::Relaxed);
-        self.peak.fetch_max(held, Ordering::Relaxed);
+        self.counts.lock().take(granules);
     }
 
     fn give_back(&self, granules: u64) {
-        self.held.store(self.held().saturating_sub(granules), Ordering::Relaxed);
+        self.counts.lock().give_back(granules);
     }
 }
 
@@ -199,18 +217,21 @@ impl ForkFile {
                 Err(_) => ffi::SQLITE_FULL,
             };
         };
-        let room = budget.room();
+        // Held until the write is charged: another file of the connection,
+        // written by another thread, waits here and then sees what is left.
+        let mut counts = budget.counts.lock();
+        let room = counts.room();
         let mut left = room;
         let done = table.write_within(at, data, &mut left);
         let took = room.saturating_sub(left);
         self.charged.fetch_add(took, Ordering::Relaxed);
-        budget.take(took);
+        counts.take(took);
         let covered = u64::try_from(data.len().div_ceil(PAGE_SIZE)).unwrap_or(u64::MAX);
-        budget.written.fetch_add(covered, Ordering::Relaxed);
+        counts.written = counts.written.saturating_add(covered);
         match done {
             Ok(true) => ffi::SQLITE_OK,
             Ok(false) => {
-                budget.refused.store(true, Ordering::Relaxed);
+                counts.refused = true;
                 ffi::SQLITE_FULL
             }
             Err(_) => ffi::SQLITE_FULL,
@@ -1204,6 +1225,62 @@ mod tests {
 
     fn spent(peak: u64, written: u64, refused: bool) -> Spent {
         Spent { peak, written, refused }
+    }
+
+    /// SQLite's sorter writes its runs from worker threads, each to a file
+    /// of its own, and the files of a connection share one budget.
+    #[test]
+    #[cfg_attr(
+        all(miri, windows),
+        ignore = "a thread that waits for the lock parks, which Miri cannot do on Windows"
+    )]
+    fn files_written_from_several_threads_never_hold_more_than_the_limit() {
+        const THREADS: usize = 8;
+        let (limit, pages, rounds) = if cfg!(miri) { (5, 3, 2) } else { (64, 40, 200) };
+        let vfs = budgeted_vfs(limit);
+        let budget = &vfs.budget;
+        let page = vec![0x5A; PAGE_SIZE];
+        for _ in 0..rounds {
+            // No file is closed before every write is over: a closed file
+            // gives its pages back, and they would be allocated again.
+            let all_written = std::sync::Barrier::new(THREADS);
+            let (allocated, most) = std::thread::scope(|scope| {
+                let writers: Vec<_> = (0..THREADS)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            let mut file = Handle::opened_on(&vfs);
+                            let (mut mine, mut most) = (0_u64, 0_u64);
+                            for n in 0..pages {
+                                if file.write(page_at(n), &page) == ffi::SQLITE_OK {
+                                    mine += 1;
+                                }
+                                most = most.max(budget.held());
+                            }
+                            // Nothing above fails the test: a thread that
+                            // did not come here would leave the others
+                            // waiting for it.
+                            all_written.wait();
+                            // The file is closed with the handle, and gives
+                            // back what it allocated.
+                            (mine, most)
+                        })
+                    })
+                    .collect();
+                writers
+                    .into_iter()
+                    .map(|writer| writer.join().unwrap())
+                    .fold((0_u64, 0_u64), |(allocated, most), (mine, seen)| {
+                        (allocated + mine, most.max(seen))
+                    })
+            });
+            // Every writer wanted more than its share, so the limit was
+            // reached and never passed, and a page was charged once.
+            assert!(most <= limit, "the files held {most} pages with a limit of {limit}");
+            assert_eq!(allocated, limit, "pages the files allocated, against the limit");
+            assert_eq!(budget.spent().peak, limit);
+            assert_eq!(budget.held(), 0, "every file is closed");
+            budget.begin(limit);
+        }
     }
 
     #[test]
