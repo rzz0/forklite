@@ -157,11 +157,16 @@ class Harness:
         snapshot, twin = self.nodes[at]
         expected = twin_dump(twin)
         self.compare(f"node {at}, pooled read", dump(snapshot.query), expected)
-        check = snapshot.query("PRAGMA integrity_check")
-        if check != [("ok",)]:
-            self.fail(f"node {at}: integrity_check says {check}")
+        # A policy refuses the check to the SQL of a pooled call. Under one
+        # the new connection of the fork makes it, which is under none.
+        trusted = self.options["policy"] == "trusted"
+        check = snapshot.query("PRAGMA integrity_check") if trusted else None
         with snapshot.fork() as fork:
             self.compare(f"node {at}, new connection", dump(fork.query), expected)
+            if not trusted:
+                check = fork.query("PRAGMA integrity_check")
+        if check != [("ok",)]:
+            self.fail(f"node {at}: integrity_check says {check}")
         # The image, read by a SQLite that is not this package's.
         stock = sqlite3.connect(":memory:")
         stock.deserialize(snapshot.to_bytes())
@@ -393,32 +398,45 @@ def explore(seed, rows, steps, max_nodes, **options):
 FIRST = int(os.environ.get("FORKLITE_FIRST_SEED", "0"))
 
 
+# Every run is made twice: with no policy, where the integrity check is on
+# the pooled connection, and under the policy a database has unless it is
+# opened with another. Every statement of a run is one that policy allows,
+# so it has to succeed or fail as it does on the twin, which has none.
+POLICIES = pytest.mark.parametrize("policy", ["trusted", "dml_ddl"])
+
+
+@POLICIES
 @pytest.mark.parametrize("seed", [FIRST + n for n in (1, 2, 3)])
-def test_snapshots_match_twins_with_a_connection_pool(seed):
-    db = explore(seed, rows=120, steps=120, max_nodes=20, pool_size=4)
+def test_snapshots_match_twins_with_a_connection_pool(seed, policy):
+    db = explore(seed, rows=120, steps=120, max_nodes=20, pool_size=4, policy=policy)
     stats = db.stats()
     assert stats["pool_reused"] > stats["pool_opened"], stats
 
 
+@POLICIES
 @pytest.mark.parametrize("seed", [FIRST + n for n in (11, 12)])
-def test_snapshots_match_twins_with_a_pool_of_one(seed):
+def test_snapshots_match_twins_with_a_pool_of_one(seed, policy):
     # Every pooled call reuses the same connection, so each has to drop the
     # pages cached by the one before, and a statement the connection kept
     # compiled meets a schema it was not compiled for.
-    explore(seed, rows=120, steps=120, max_nodes=20, pool_size=1)
+    explore(seed, rows=120, steps=120, max_nodes=20, pool_size=1, policy=policy)
 
 
+@POLICIES
 @pytest.mark.parametrize("seed", [FIRST + 21])
-def test_snapshots_match_twins_without_a_pool(seed):
-    db = explore(seed, rows=120, steps=100, max_nodes=20, pool_size=0, lookaside=False)
+def test_snapshots_match_twins_without_a_pool(seed, policy):
+    db = explore(
+        seed, rows=120, steps=100, max_nodes=20, pool_size=0, lookaside=False, policy=policy
+    )
     assert db.stats()["pool_reused"] == 0
 
 
+@POLICIES
 @pytest.mark.parametrize("seed", [FIRST + 31])
-def test_snapshots_match_twins_when_the_cache_spills(seed):
+def test_snapshots_match_twins_when_the_cache_spills(seed, policy):
     # Eight pages of cache: dirty pages reach the page table in the middle of
     # a transaction, so rollbacks have to restore them from the journal.
-    explore(seed, rows=120, steps=100, max_nodes=20, pool_size=2, cache_pages=8)
+    explore(seed, rows=120, steps=100, max_nodes=20, pool_size=2, cache_pages=8, policy=policy)
 
 
 def test_a_cached_statement_sees_columns_added_since_it_was_compiled():

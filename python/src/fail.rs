@@ -26,6 +26,13 @@ create_exception!(
     "The bytes are not a database this package can load."
 );
 
+create_exception!(
+    forklite,
+    LimitError,
+    Error,
+    "A statement returned more rows or more bytes than its database hands to Python."
+);
+
 /// A failure met while the interpreter lock is released. It becomes a Python
 /// exception once the lock is held again.
 pub(crate) enum Fail {
@@ -34,6 +41,8 @@ pub(crate) enum Fail {
     Closed(&'static str),
     /// The caller passed something that does not fit the statement.
     Usage(String),
+    /// The statement returned more than the database hands to Python.
+    Limit(String),
 }
 
 impl From<forklite::Error> for Fail {
@@ -63,6 +72,7 @@ impl From<Fail> for PyErr {
             Fail::Lib(e) => Error::new_err(e.to_string()),
             Fail::Closed(what) => ClosedError::new_err(what),
             Fail::Usage(what) => PyValueError::new_err(what),
+            Fail::Limit(what) => LimitError::new_err(what),
         }
     }
 }
@@ -101,5 +111,6 @@ pub(crate) fn add_to(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("ClosedError", py.get_type::<ClosedError>())?;
     m.add("TransactionOpenError", py.get_type::<TransactionOpenError>())?;
     m.add("InvalidImageError", py.get_type::<InvalidImageError>())?;
+    m.add("LimitError", py.get_type::<LimitError>())?;
     Ok(())
 }

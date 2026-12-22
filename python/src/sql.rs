@@ -7,6 +7,56 @@ use forklite::rusqlite::{Connection, Statement};
 use crate::fail::Fail;
 use crate::values::{Cell, Params, Table};
 
+/// The most one statement may return to Python: what `max_rows` and
+/// `max_bytes` of a database say. `None` is no bound.
+///
+/// The bytes of a result are eight for each value, NULL included, and the
+/// length of each text and blob. That is the size of what SQLite returned,
+/// not of the Python objects made from it.
+#[derive(Clone, Copy)]
+pub(crate) struct Limits {
+    pub(crate) rows: Option<u64>,
+    pub(crate) bytes: Option<u64>,
+}
+
+impl Limits {
+    /// For a connection that is the caller's own.
+    pub(crate) const NONE: Limits = Limits { rows: None, bytes: None };
+}
+
+/// What a result has so far, held to its limits.
+struct Returned {
+    limits: Limits,
+    rows: u64,
+    bytes: u64,
+}
+
+impl Returned {
+    /// One more row. It is refused before any of it is copied.
+    fn row(&mut self) -> Result<(), Fail> {
+        self.rows = self.rows.saturating_add(1);
+        match self.limits.rows {
+            Some(most) if self.rows > most => Err(Fail::Limit(format!(
+                "the statement returned more than {most} rows, the most this database hands to                  Python (max_rows)"
+            ))),
+            _ => Ok(()),
+        }
+    }
+
+    /// One more value, with `content` bytes of text or blob. It is refused
+    /// before it is copied.
+    fn value(&mut self, content: usize) -> Result<(), Fail> {
+        let content = u64::try_from(content).unwrap_or(u64::MAX);
+        self.bytes = self.bytes.saturating_add(8).saturating_add(content);
+        match self.limits.bytes {
+            Some(most) if self.bytes > most => Err(Fail::Limit(format!(
+                "the statement returned more than {most} bytes, the most this database hands to                  Python (max_bytes)"
+            ))),
+            _ => Ok(()),
+        }
+    }
+}
+
 fn bind(stmt: &mut Statement<'_>, params: &Params) -> Result<(), Fail> {
     let wanted = stmt.parameter_count();
     match params {
@@ -42,12 +92,21 @@ fn bind(stmt: &mut Statement<'_>, params: &Params) -> Result<(), Fail> {
 }
 
 /// Prepares, binds and steps one statement to its end, and keeps its rows.
-pub(crate) fn query(conn: &Connection, sql: &str, params: &Params) -> Result<Table, Fail> {
+/// A statement that returns more than `limits` is stopped at the row or the
+/// value that is one too many, and nothing of it is returned.
+pub(crate) fn query(
+    conn: &Connection,
+    sql: &str,
+    params: &Params,
+    limits: Limits,
+) -> Result<Table, Fail> {
     let mut stmt = conn.prepare_cached(sql)?;
     bind(&mut stmt, params)?;
     let mut rows = stmt.raw_query();
     let mut out = Vec::new();
+    let mut returned = Returned { limits, rows: 0, bytes: 0 };
     while let Some(row) = rows.next()? {
+        returned.row()?;
         // The width is read from the row and not from the statement before
         // it ran. A cached statement compiled before a change of the schema
         // is compiled again by SQLite on its first step, and only then does
@@ -55,7 +114,12 @@ pub(crate) fn query(conn: &Connection, sql: &str, params: &Params) -> Result<Tab
         let width = row.as_ref().column_count();
         let mut cells = Vec::with_capacity(width);
         for at in 0..width {
-            cells.push(match row.get_ref(at)? {
+            let value = row.get_ref(at)?;
+            returned.value(match value {
+                ValueRef::Text(bytes) | ValueRef::Blob(bytes) => bytes.len(),
+                ValueRef::Null | ValueRef::Integer(_) | ValueRef::Real(_) => 0,
+            })?;
+            cells.push(match value {
                 ValueRef::Null => Cell::Null,
                 ValueRef::Integer(n) => Cell::Integer(n),
                 ValueRef::Real(x) => Cell::Real(x),

@@ -101,9 +101,14 @@ def test_a_script_runs_in_one_transaction_or_not_at_all(db):
     with pytest.raises(forklite.SqliteError):
         base.execute("DELETE FROM users; DELETE FROM users")
     # The transaction is the package's: a script cannot open one inside it.
-    with pytest.raises(forklite.SqliteError, match="within a transaction"):
+    # The policy refuses the statement, and with no policy SQLite does.
+    with pytest.raises(forklite.SqliteError, match="not authorized"):
         base.executescript("BEGIN; DELETE FROM users;")
     assert base.query("SELECT count(*) FROM users") == [(3,)]
+    trusted = forklite.loads(image(), policy="trusted").head
+    with pytest.raises(forklite.SqliteError, match="within a transaction"):
+        trusted.executescript("BEGIN; DELETE FROM users;")
+    assert trusted.query("SELECT count(*) FROM users") == [(3,)]
 
 
 def test_promote_and_compare_and_promote(db):

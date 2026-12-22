@@ -180,7 +180,9 @@ def test_an_open_transaction_keeps_a_connection_and_returns_it(db):
 
 
 def test_sql_that_ends_the_transaction_itself_keeps_nothing(db):
-    base = db.head
+    # Under a policy SQL cannot end the transaction: test_policy.py. This is
+    # a database that trusts its SQL.
+    base = forklite.loads(db.head.to_bytes(), policy="trusted").head
     # The transaction is the package's to end. SQL that ends it leaves
     # nothing for `commit` to commit, and the call says so.
     tx = base.begin()
