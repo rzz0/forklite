@@ -1,5 +1,6 @@
 //! Running a step and keeping what it printed.
 
+use crate::python;
 use crate::sqlite;
 use crate::steps::{Action, Step};
 use std::fs::{self, File};
@@ -39,6 +40,8 @@ pub fn step(root: &Path, step: &Step, log: &Path) -> Exit {
         Action::TrunkBuild => sqlite::trunk_build(root, &mut log),
         Action::WithTrunk { argv } => sqlite::with_trunk(root, argv, &mut log),
         Action::NewSeeds { argv } => sqlite::new_seeds(root, argv, &mut log),
+        Action::NewVenv => python::new_venv(root, &mut log),
+        Action::InVenv { argv, env } => python::in_venv(root, argv, env, &mut log),
     }
 }
 

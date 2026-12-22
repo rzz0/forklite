@@ -45,6 +45,22 @@ macro_rules! cargo_fuzz {
     };
 }
 
+/// The version of maturin that builds the wheel, named here and nowhere
+/// else.
+macro_rules! maturin {
+    () => {
+        "maturin==1.16.0"
+    };
+}
+
+/// The version of pytest that runs the tests of the Python package, named
+/// here and nowhere else.
+macro_rules! pytest {
+    () => {
+        "pytest==9.2.0"
+    };
+}
+
 /// How long `fuzz` runs a target, as libFuzzer takes it. Five minutes show
 /// that the target builds and find what is easy to find; a longer run is
 /// `cargo fuzz run <target>` by hand.
@@ -102,11 +118,16 @@ pub enum Mode {
     TrunkSqlite,
     /// The long differential run on seeds taken from the clock.
     Seeds,
+    /// The Python package: the extension formatted and linted, the wheel
+    /// built, installed in a new virtual environment and tested there. It
+    /// needs a Python from 3.11 on, and the network for the two tools it
+    /// installs in the environment.
+    Python,
 }
 
 impl Mode {
     #[cfg(test)]
-    pub const ALL: [Mode; 12] = [
+    pub const ALL: [Mode; 13] = [
         Mode::Fast,
         Mode::Full,
         Mode::Msrv,
@@ -119,6 +140,7 @@ impl Mode {
         Mode::NewestSqlite,
         Mode::TrunkSqlite,
         Mode::Seeds,
+        Mode::Python,
     ];
 
     pub fn name(self) -> &'static str {
@@ -135,6 +157,7 @@ impl Mode {
             Mode::NewestSqlite => "sqlite-newest",
             Mode::TrunkSqlite => "sqlite-trunk",
             Mode::Seeds => "seeds",
+            Mode::Python => "python",
         }
     }
 
@@ -192,6 +215,11 @@ pub enum Action {
     WithTrunk { argv: &'static [&'static str] },
     /// One program with `FORKLITE_FIRST_SEED` taken from the clock.
     NewSeeds { argv: &'static [&'static str] },
+    /// A new virtual environment under `target/python`, in place of what the
+    /// run before left there: its environment and the wheel it built.
+    NewVenv,
+    /// The Python of that environment with these arguments.
+    InVenv { argv: &'static [&'static str], env: &'static [(&'static str, &'static str)] },
 }
 
 /// A command with what it sets in the environment before it.
@@ -226,6 +254,14 @@ impl Step {
             Action::NewSeeds { argv } => {
                 format!("FORKLITE_FIRST_SEED=<from the clock> {}", typed(argv, &[]))
             }
+            Action::NewVenv => {
+                format!("a new virtual environment in {}", crate::python::VENV)
+            }
+            Action::InVenv { argv, env } => {
+                let mut words = vec!["python"];
+                words.extend_from_slice(argv);
+                format!("in {}: {}", crate::python::VENV, typed(&words, env))
+            }
         }
     }
 }
@@ -235,6 +271,18 @@ const fn command(argv: &'static [&'static str]) -> Action {
 }
 
 const BOTH: &[Mode] = &[Mode::Fast, Mode::Full];
+
+/// The lints of the Python extension. The selftest plants a fault for it.
+pub const PYTHON_CLIPPY: &[&str] = &[
+    "cargo",
+    "clippy",
+    "--manifest-path",
+    "python/Cargo.toml",
+    "--locked",
+    "--",
+    "-D",
+    "warnings",
+];
 
 pub fn all() -> Vec<Step> {
     vec![
@@ -735,6 +783,86 @@ pub fn all() -> Vec<Step> {
             },
             modes: &[Mode::Seeds],
         },
+        Step {
+            name: "python-fmt",
+            action: command(&[
+                "cargo",
+                "fmt",
+                "--manifest-path",
+                "python/Cargo.toml",
+                "--",
+                "--check",
+            ]),
+            modes: &[Mode::Python],
+        },
+        Step {
+            // The extension starts with the lint levels of the library.
+            name: "python-clippy",
+            action: command(PYTHON_CLIPPY),
+            modes: &[Mode::Python],
+        },
+        Step { name: "python-venv", action: Action::NewVenv, modes: &[Mode::Python] },
+        Step {
+            name: "python-tools",
+            action: Action::InVenv {
+                argv: &[
+                    "-m",
+                    "pip",
+                    "install",
+                    "--disable-pip-version-check",
+                    maturin!(),
+                    pytest!(),
+                ],
+                env: &[],
+            },
+            modes: &[Mode::Python],
+        },
+        Step {
+            // The wheel a user gets: optimized, from the lock file.
+            name: "python-wheel",
+            action: Action::InVenv {
+                argv: &[
+                    "-m",
+                    "maturin",
+                    "build",
+                    "--release",
+                    "--locked",
+                    "--manifest-path",
+                    "python/Cargo.toml",
+                    "--out",
+                    crate::python::WHEELS,
+                ],
+                env: &[],
+            },
+            modes: &[Mode::Python],
+        },
+        Step {
+            // From the directory of the wheel and from nowhere else, so
+            // what is installed is what the step above built.
+            name: "python-install",
+            action: Action::InVenv {
+                argv: &[
+                    "-m",
+                    "pip",
+                    "install",
+                    "--disable-pip-version-check",
+                    "--no-index",
+                    "--find-links",
+                    crate::python::WHEELS,
+                    "forklite",
+                ],
+                env: &[],
+            },
+            modes: &[Mode::Python],
+        },
+        Step {
+            name: "python-test",
+            action: Action::InVenv {
+                argv: &["-m", "pytest", "-p", "no:cacheprovider", "python/tests"],
+                env: &[(crate::python::TESTS_THE_WHEEL, "1")],
+            },
+            modes: &[Mode::Python],
+        },
     ]
 }
 
@@ -791,6 +919,49 @@ mod tests {
         );
     }
 
+    /// The tests of the Python package mean something only on the wheel the
+    /// run built: in an environment made by the run, with the wheel
+    /// installed from the directory it was built in and from no index, and
+    /// told so, so that the test of where the package came from runs.
+    #[test]
+    fn the_python_tests_run_on_the_wheel_the_run_built() {
+        let steps = for_mode(Mode::Python);
+        let at = |name: &str| steps.iter().position(|s| s.name == name).unwrap();
+        let argv = |name: &str| match &steps[at(name)].action {
+            Action::InVenv { argv, .. } => *argv,
+            _ => panic!("{name} does not run in the environment"),
+        };
+        assert!(matches!(steps[at("python-venv")].action, Action::NewVenv));
+        let order =
+            ["python-venv", "python-tools", "python-wheel", "python-install", "python-test"];
+        assert!(order.windows(2).all(|pair| at(pair[0]) < at(pair[1])), "{order:?}");
+
+        let wheels = crate::python::WHEELS;
+        let wheel = argv("python-wheel");
+        assert!(wheel.windows(2).any(|pair| pair == ["--out", wheels]), "{wheel:?}");
+        assert!(wheel.contains(&"--locked") && wheel.contains(&"--release"), "{wheel:?}");
+        let install = argv("python-install");
+        assert!(install.windows(2).any(|pair| pair == ["--find-links", wheels]), "{install:?}");
+        assert!(install.contains(&"--no-index"), "{install:?}");
+
+        let Action::InVenv { env, .. } = &steps[at("python-test")].action else { unreachable!() };
+        assert_eq!(*env, [(crate::python::TESTS_THE_WHEEL, "1")]);
+        assert_eq!(
+            steps[at("python-test")].command_line(),
+            "in target/python/venv: FORKLITE_TESTS_THE_WHEEL=\"1\" python -m pytest -p \
+             no:cacheprovider python/tests"
+        );
+        assert_eq!(
+            steps[at("python-install")].command_line(),
+            "in target/python/venv: python -m pip install --disable-pip-version-check --no-index \
+             --find-links target/python/wheels forklite"
+        );
+        // Each tool the run installs is held to one version.
+        for tool in argv("python-tools").iter().filter(|word| !word.starts_with('-')).skip(2) {
+            assert!(tool.contains("=="), "{tool} is not held to a version");
+        }
+    }
+
     #[test]
     fn msrv_is_the_rust_version_of_the_manifest() {
         let manifest = concat!(env!("CARGO_MANIFEST_DIR"), "/../Cargo.toml");
@@ -834,6 +1005,7 @@ mod tests {
             Mode::Mutants,
             Mode::NewestSqlite,
             Mode::Seeds,
+            Mode::Python,
         ] {
             assert!(mode.unsupported("windows", "x86_64").is_none(), "{}", mode.name());
         }
