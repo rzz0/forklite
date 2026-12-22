@@ -7,6 +7,9 @@ value, this package must store and return too: same type, same bits.
 import math
 import sqlite3
 import struct
+import types
+from collections import ChainMap, OrderedDict, UserDict, defaultdict
+from collections.abc import Mapping
 
 import pytest
 from hypothesis import given, settings
@@ -102,6 +105,189 @@ def test_named_parameters_bind_as_in_the_standard_module(named):
     ours = SNAPSHOT.query(sql, named)
     theirs = STOCK.execute(sql, named).fetchall()
     assert exactly(ours) == exactly(theirs)
+
+
+class Frozen(Mapping):
+    """A mapping with the three methods `Mapping` asks for and no other."""
+
+    def __init__(self, named):
+        self._named = dict(named)
+
+    def __getitem__(self, name):
+        return self._named[name]
+
+    def __iter__(self):
+        return iter(self._named)
+
+    def __len__(self):
+        return len(self._named)
+
+
+def chained(named):
+    """`named` in two layers, the front one hiding a value of the back one."""
+    front = dict(list(named.items())[:1])
+    return ChainMap(front, {**named, **dict.fromkeys(front, "hidden")})
+
+
+# The mappings that are not a `dict`. The standard module takes none of them.
+MAPPINGS = [types.MappingProxyType, Frozen, chained, UserDict]
+
+
+def named_by(wrap):
+    return getattr(wrap, "__name__", repr(wrap))
+
+
+@pytest.mark.parametrize("wrap", MAPPINGS, ids=named_by)
+@settings(max_examples=50, deadline=None)
+@given(named=st.dictionaries(st.sampled_from(["a", "b", "c"]), VALUES, min_size=3, max_size=3))
+def test_a_mapping_that_is_no_dict_binds_as_the_dict_binds_in_the_standard_module(wrap, named):
+    sql = "SELECT :a, @b, $c, :a"
+    ours = SNAPSHOT.query(sql, wrap(named))
+    theirs = STOCK.execute(sql, named).fetchall()
+    assert exactly(ours) == exactly(theirs)
+
+
+SELECT = "SELECT :b AS b, :a AS a"
+INSERT = "INSERT INTO t VALUES (:a, :b)"
+READ = "SELECT a, b FROM t ORDER BY rowid"
+
+
+def through_every_method(wrap):
+    """What each method that takes parameters does with the mappings `wrap`
+    makes, on each of the three objects that have it. The keys are in
+    another order than the names of the statements, and no value is a key."""
+    base = forklite.Database().head.execute("CREATE TABLE t(a, b)")
+    one = wrap({"b": 2, "a": 1})
+    many = [wrap({"b": 4, "a": 3}), wrap({"a": 5, "b": 6})]
+    seen = {
+        "Snapshot.query": base.query(SELECT, one),
+        "Snapshot.query_dicts": base.query_dicts(SELECT, one),
+        "Snapshot.execute": base.execute(INSERT, one).query(READ),
+        "Snapshot.executemany": base.executemany(INSERT, many).query(READ),
+    }
+    with base.begin() as tx:
+        seen["Transaction.query"] = tx.query(SELECT, one)
+        seen["Transaction.query_dicts"] = tx.query_dicts(SELECT, one)
+        seen["Transaction.execute"] = (tx.execute(INSERT, one), tx.query(READ))
+        seen["Transaction.executemany"] = (tx.executemany(INSERT, many), tx.query(READ))
+    seen["Transaction.snapshot"] = tx.snapshot.query(READ)
+    with base.fork() as fork:
+        seen["Fork.query"] = fork.query(SELECT, one)
+        seen["Fork.query_dicts"] = fork.query_dicts(SELECT, one)
+        seen["Fork.execute"] = (fork.execute(INSERT, one), fork.query(READ))
+        seen["Fork.executemany"] = (fork.executemany(INSERT, many), fork.query(READ))
+        seen["Fork.snapshot"] = fork.snapshot().query(READ)
+    assert base.query(READ) == []
+    return seen
+
+
+@pytest.mark.parametrize("wrap", [dict, *MAPPINGS], ids=named_by)
+def test_a_mapping_binds_by_name_in_every_method_of_every_object(wrap):
+    one, three = [(1, 2)], [(1, 2), (3, 4), (5, 6)]
+    assert through_every_method(wrap) == {
+        "Snapshot.query": [(2, 1)],
+        "Snapshot.query_dicts": [{"b": 2, "a": 1}],
+        "Snapshot.execute": one,
+        "Snapshot.executemany": three[1:],
+        "Transaction.query": [(2, 1)],
+        "Transaction.query_dicts": [{"b": 2, "a": 1}],
+        "Transaction.execute": (1, one),
+        "Transaction.executemany": (2, three),
+        "Transaction.snapshot": three,
+        "Fork.query": [(2, 1)],
+        "Fork.query_dicts": [{"b": 2, "a": 1}],
+        "Fork.execute": (1, one),
+        "Fork.executemany": (2, three),
+        "Fork.snapshot": three,
+    }
+
+
+def every_method(base, tx, fork):
+    """Each method that takes parameters, on each object, as `call(sql, params)`."""
+    calls = {}
+    for name, thing in (("Snapshot", base), ("Transaction", tx), ("Fork", fork)):
+        calls[f"{name}.query"] = thing.query
+        calls[f"{name}.query_dicts"] = thing.query_dicts
+        calls[f"{name}.execute"] = thing.execute
+        calls[f"{name}.executemany"] = lambda sql, params, thing=thing: thing.executemany(
+            sql, [params]
+        )
+    return calls
+
+
+@pytest.mark.parametrize("wrap", [dict, *MAPPINGS], ids=named_by)
+def test_a_mapping_that_does_not_fit_the_statement_is_refused_as_a_dict_is(wrap):
+    base = forklite.Database().head.execute("CREATE TABLE t(a, b)")
+    with base.begin() as tx, base.fork() as fork:
+        for name, call in every_method(base, tx, fork).items():
+            # A name the statement has and the mapping does not.
+            with pytest.raises(ValueError, match="no value was given for parameter :b"):
+                call(INSERT, wrap({"a": 1}))
+            with pytest.raises(ValueError, match="no value was given for parameter :a"):
+                call(INSERT, wrap({}))
+            # A parameter without a name is not looked up by its place.
+            with pytest.raises(ValueError, match="has no name"):
+                call("SELECT ?", wrap({"a": 1}))
+            # A key that is not a name, and a value that cannot be bound.
+            with pytest.raises(TypeError):
+                call("SELECT :a", wrap({"a": 1, 2: 3}))
+            with pytest.raises(TypeError, match="cannot bind a value of type object"):
+                call("SELECT :a", wrap({"a": object()}))
+            # Nothing was written, and the transaction and the fork go on.
+            assert tx.query(READ) == fork.query(READ) == [], name
+        assert tx.is_open and not fork.closed
+    assert base.query(READ) == tx.snapshot.query(READ) == []
+
+
+@pytest.mark.parametrize("wrap", [dict, *MAPPINGS], ids=named_by)
+def test_a_key_the_statement_does_not_name_is_not_an_error(wrap):
+    base = forklite.Database().head
+    more = {"c": 3, "b": 2, "a": 1}
+    with base.begin() as tx, base.fork() as fork:
+        for name, call in every_method(base, tx, fork).items():
+            result = call(SELECT, wrap(more))
+            if name.endswith(".query"):
+                assert result == [(2, 1)], name
+            if name.endswith(".query_dicts"):
+                assert result == [{"b": 2, "a": 1}], name
+            # A statement without parameters takes a mapping of any size.
+            call("SELECT 1", wrap(more))
+            call("SELECT 1", wrap({}))
+
+
+def test_a_subclass_of_dict_is_read_as_the_dict_it_is():
+    class Loud(dict):
+        def __getitem__(self, name):
+            return "from __getitem__"
+
+        def __iter__(self):
+            return iter(["a", "b", "never stored"])
+
+        def __missing__(self, name):
+            return "from __missing__"
+
+    sql = "SELECT :a, :b"
+    for named in (OrderedDict(b=2, a=1), defaultdict(int, b=2, a=1), Loud(b=2, a=1)):
+        assert SNAPSHOT.query(sql, named) == [(1, 2)]
+    # What the subclass would answer for a key it does not hold is not asked.
+    for named in (defaultdict(int, a=1), Loud(a=1)):
+        with pytest.raises(ValueError, match="no value was given for parameter :b"):
+            SNAPSHOT.query(sql, named)
+
+
+def test_an_iterable_of_strings_that_is_no_mapping_binds_by_position():
+    sql = "SELECT :a, :b"
+    named = {"b": 2, "a": 1}
+    in_order = [("b", "a")]
+    assert SNAPSHOT.query(sql, ["b", "a"]) == in_order
+    assert SNAPSHOT.query(sql, ("b", "a")) == in_order
+    assert SNAPSHOT.query(sql, iter("ba")) == in_order
+    # The keys of a dict are a set of strings and not a mapping.
+    assert SNAPSHOT.query(sql, named.keys()) == in_order
+    # A string or bytes alone is refused: it would bind its characters.
+    for alone in ("ba", b"ba"):
+        with pytest.raises(TypeError, match="not a string"):
+            SNAPSHOT.query(sql, alone)
 
 
 @pytest.mark.parametrize("value", [2**63, -(2**63) - 1, 2**200])

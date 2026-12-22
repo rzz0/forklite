@@ -356,8 +356,8 @@ impl Snapshot {
     /// Runs one statement and returns its rows as a list of tuples.
     /// Anything the statement writes is discarded.
     ///
-    /// `params` is a sequence for `?` placeholders or a dict for named
-    /// ones.
+    /// `params` is a sequence for `?` placeholders or a mapping for named
+    /// ones: a dict, or any other `collections.abc.Mapping`.
     #[pyo3(signature = (sql, params=None))]
     fn query<'py>(
         &self,

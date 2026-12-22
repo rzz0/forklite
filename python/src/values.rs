@@ -7,8 +7,9 @@
 use forklite::rusqlite::types::Value;
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
+use pyo3::sync::PyOnceLock;
 use pyo3::types::{
-    PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple,
+    PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple, PyType,
 };
 
 /// The parameters of one statement.
@@ -49,7 +50,14 @@ fn is_memoryview(item: &Bound<'_, PyAny>) -> PyResult<bool> {
     Ok(item.get_type().name()? == "memoryview")
 }
 
-/// The parameters of a statement: nothing, a dict for named ones, or any
+/// Whether `params` is a `collections.abc.Mapping`: a subclass of it, or a
+/// class registered with it, as `types.MappingProxyType` is.
+fn is_mapping(params: &Bound<'_, PyAny>) -> PyResult<bool> {
+    static MAPPING: PyOnceLock<Py<PyType>> = PyOnceLock::new();
+    params.is_instance(MAPPING.import(params.py(), "collections.abc", "Mapping")?)
+}
+
+/// The parameters of a statement: nothing, a mapping for named ones, or any
 /// other iterable for positional ones.
 pub(crate) fn to_params(params: Option<&Bound<'_, PyAny>>) -> PyResult<Params> {
     let Some(params) = params.filter(|params| !params.is_none()) else {
@@ -68,6 +76,23 @@ pub(crate) fn to_params(params: Option<&Bound<'_, PyAny>>) -> PyResult<Params> {
         return Err(PyTypeError::new_err(
             "parameters must be a sequence or a dict, not a string; write (value,) for one value",
         ));
+    }
+    // A mapping that is not a dict binds by name as a dict does. Iterating
+    // it would bind its keys in the place of its values, for any statement
+    // that happens to take as many parameters as it has keys. It is copied
+    // whole, through the two methods every mapping has, as nothing of
+    // Python is in reach once the statement is prepared and its names are
+    // known. A tuple and a list, which nearly every call passes, are not
+    // asked what they are.
+    let plain = params.is_exact_instance_of::<PyTuple>() || params.is_exact_instance_of::<PyList>();
+    if !plain && is_mapping(params)? {
+        let mut out = Vec::new();
+        for name in params.try_iter()? {
+            let name = name?;
+            let value = params.get_item(&name)?;
+            out.push((name.extract::<String>()?, to_value(&value)?));
+        }
+        return Ok(Params::Named(out));
     }
     let mut out = Vec::new();
     for item in params.try_iter()? {
