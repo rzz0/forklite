@@ -22,6 +22,9 @@ moving to a new major version of `rusqlite` counts as a breaking change.
   crate.
 - `Stats` has three new fields that say what the connection pool of a
   database did: `pool_opened`, `pool_reused` and `pool_discarded`.
+- The name a connection's file is opened under can be opened once. Before,
+  a second open of it during the first, by an `ATTACH` in SQL running on
+  another thread, put two connections on one file.
 - `PageTable::changed_pages` lists the pages two tables do not share, at a
   cost that follows what was written and not the size of the file.
 - `Snapshot::begin` opens a transaction on a pooled connection and hands it
