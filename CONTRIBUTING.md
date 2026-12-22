@@ -76,6 +76,14 @@ unsafe code and the oracle tests) until the owner puts the label
 `owner-approved` on it. `cargo xtask guard-pr` shows what a branch touches
 before it is pushed.
 
+`main` itself is held by a ruleset of the repository, which nobody bypasses:
+it changes only through a pull request, merged by rebase, with `gate` green;
+it cannot be deleted or force-pushed, and its history stays linear. A pull
+request does not have to be up to date with `main` to merge: the run of
+`main` after each merge checks the combination. `.github/rulesets/main.json`
+is the ruleset as GitHub exports it, to compare with what is live and to
+import again.
+
 The library's own rules are lints. `forklite/src/lib.rs` denies `unwrap`,
 `expect`, `panic!`, printing, an `unsafe` block without a `SAFETY` comment or
 with more than one unsafe operation, and the calls listed in
