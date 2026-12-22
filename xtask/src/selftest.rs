@@ -235,6 +235,14 @@ pub const CASES: &[Case] = &[
         CLIPPY_LIB,
         &["missing documentation for a function"],
     ),
+    // The Python extension, held to the same levels.
+    case(
+        "an `unwrap` in the Python extension",
+        "python/src/lib.rs",
+        Plant::Append("\npub fn planted_unwrap(x: Option<u8>) -> u8 {\n    x.unwrap()\n}\n"),
+        steps::PYTHON_CLIPPY,
+        &["used `unwrap()` on an `Option` value", "could not compile `forklite-python`"],
+    ),
     // The public surface and the format.
     case(
         "a public method of `Db` made private",
@@ -273,8 +281,8 @@ pub const CASES: &[Case] = &[
         "a job the gate no longer waits for",
         ".github/workflows/ci.yml",
         Plant::Replace(
-            "needs: [verify, msrv, miri, asan, tsan, deny, guard, selftest]",
-            "needs: [verify, msrv, asan, tsan, deny, guard, selftest]",
+            "needs: [verify, msrv, miri, asan, tsan, deny, guard, selftest, python]",
+            "needs: [verify, msrv, asan, tsan, deny, guard, selftest, python]",
         ),
         GATE_NEEDS,
         &["the_gate_needs_every_other_job ... FAILED"],

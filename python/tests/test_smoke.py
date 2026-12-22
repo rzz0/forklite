@@ -1,8 +1,25 @@
 """The package imports, and the SQLite inside it is the one it was built with."""
 
+import os
 import re
+import sysconfig
+from pathlib import Path
+
+import pytest
 
 import forklite
+
+
+@pytest.mark.skipif(
+    "FORKLITE_TESTS_THE_WHEEL" not in os.environ,
+    reason="run by hand, on a build in place; `cargo xtask python` runs it",
+)
+def test_the_package_is_the_wheel_that_was_installed():
+    # `cargo xtask python` builds a wheel and installs it in an environment
+    # it made. A package imported from the source tree would make every other
+    # test here a test of something no user gets.
+    installed = Path(sysconfig.get_paths()["platlib"]).resolve()
+    assert Path(forklite.__file__).resolve().is_relative_to(installed), forklite.__file__
 
 
 def test_the_package_says_which_sqlite_it_carries():

@@ -126,6 +126,21 @@ jobs:
       - run: rustup toolchain install
       - run: cargo xtask selftest
 
+  python:
+    # `just python`: the Python package as a user gets it. The extension is
+    # formatted and linted, the wheel is built from the lock file, installed
+    # in a virtual environment the run makes, and tested there with pytest.
+    # On the Python the runner comes with.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - run: rustup toolchain install
+      - run: cargo xtask python
+
   gate:
     # The one check for branch protection to require. It passes only when
     # every other job ended in `success`, so jobs can be added or renamed
@@ -134,7 +149,7 @@ jobs:
     # abandoned, or any result it adds later, fails. A test in xtask/ holds
     # `needs` equal to the list of the other jobs.
     if: always()
-    needs: [verify, msrv, miri, asan, tsan, deny, guard, selftest]
+    needs: [verify, msrv, miri, asan, tsan, deny, guard, selftest, python]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0

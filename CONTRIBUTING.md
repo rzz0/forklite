@@ -34,8 +34,19 @@ toolchain each of the first four needs. The two sanitizers run on Linux
 x86-64 only, and say so elsewhere instead of passing. `just deny` holds every
 crate in `Cargo.lock` to `deny.toml`: no known advisory, a licence on the
 list, crates.io as the only source, one version of each crate. It needs the
-network, and its first run compiles cargo-deny. A job named `gate` succeeds
-only when every other job did.
+network, and its first run compiles cargo-deny.
+
+`just python` (`cargo xtask python`) checks the Python package of `python/`,
+on Linux and Windows for every pull request. It formats and lints the
+extension, which starts with the lint levels of the library, builds the
+wheel from `python/Cargo.lock`, installs it in a virtual environment it
+makes under `target/python`, and runs pytest there, so the tests are of the
+wheel and not of the source tree. It needs a Python from 3.11 on, and the
+network: maturin and pytest are installed in that environment, each at the
+version `xtask/src/steps.rs` names. To work on the bindings by hand,
+`maturin develop` in `python/` builds the extension in place.
+
+A job named `gate` succeeds only when every other job did.
 
 Five slower checks run every week and when their subject changes, and no
 merge waits for any of them (`.github/workflows/weekly.yml`).

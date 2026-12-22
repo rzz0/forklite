@@ -80,6 +80,13 @@ seeds:
 selftest:
     cargo xtask selftest
 
+# The Python package as a user gets it: the extension formatted and linted,
+# the wheel built, installed in a new virtual environment under target/ and
+# tested there with pytest. Needs a Python from 3.11 on, and the network for
+# the tools it installs in that environment. A job of CI.
+python:
+    cargo xtask python
+
 # The timing claims as ratios measured in one run, each against its threshold
 # in bench/gate.toml. Builds the benchmarks in release mode and generates two
 # datasets under data/ the first time. Not part of verify: a shared machine

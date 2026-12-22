@@ -8,6 +8,11 @@ repository = "https://github.com/rzz0/forklite"
 rust-version = "1.95"
 publish = false
 
+# A workspace of its own, wherever the tree is: cargo otherwise looks for one
+# in every directory above, and a copy of the repository under `target/`
+# finds the repository's.
+[workspace]
+
 [lib]
 name = "_forklite"
 crate-type = ["cdylib"]
