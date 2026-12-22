@@ -22,6 +22,10 @@ moving to a new major version of `rusqlite` counts as a breaking change.
   crate.
 - `Stats` has three new fields that say what the connection pool of a
   database did: `pool_opened`, `pool_reused` and `pool_discarded`.
+- `Snapshot::page_count` reads the count from the size of the database.
+  It went through the walk that counts what a table holds alone, which on
+  a snapshot that shares nothing visits every page. The number returned is
+  the same. `PageTable::page_count` is the same count on a table.
 - `PageTable::changed_pages` lists the pages two tables do not share, at a
   cost that follows what was written and not the size of the file.
 - `Error` has a new variant, `MainReplaced`. `Fork::snapshot`,

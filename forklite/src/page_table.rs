@@ -505,6 +505,12 @@ impl PageTable {
         self.size
     }
 
+    /// File size in pages, the last one counted whole when the file ends
+    /// inside it. Read from the size: no node of the tree is visited.
+    pub fn page_count(&self) -> u64 {
+        ByteOffset(self.size).granules()
+    }
+
     /// True when both tables are the same version: same root node, same size.
     pub fn ptr_eq(&self, other: &PageTable) -> bool {
         self.size == other.size && self.root.ptr_eq(&other.root)
@@ -631,8 +637,7 @@ impl PageTable {
 
     /// Counts what this table owns exclusively. Walks only unshared nodes.
     pub fn stats(&self) -> TableStats {
-        let mut stats =
-            TableStats { total_pages: ByteOffset(self.size).granules(), ..TableStats::default() };
+        let mut stats = TableStats { total_pages: self.page_count(), ..TableStats::default() };
         self.root.collect(&mut stats);
         stats
     }
@@ -830,6 +835,32 @@ mod tests {
         let levels = (1..).find(|h| 1u64 << (h * FANOUT_BITS) >= 1000).unwrap();
         assert_eq!(stats.unique_nodes, levels as usize);
         assert_eq!(stats.total_pages, 1000);
+    }
+
+    #[test]
+    fn the_pages_of_a_file_are_counted_from_its_size() {
+        let mut table = PageTable::new();
+        assert_eq!(table.page_count(), 0, "an empty file");
+        table.write_at(0, &[1]).unwrap();
+        assert_eq!(table.page_count(), 1, "one byte");
+        table.write_at(0, &vec![1; PAGE_SIZE]).unwrap();
+        assert_eq!(table.page_count(), 1, "one page exactly");
+        table.write_at(P, &[1]).unwrap();
+        assert_eq!(table.page_count(), 2, "one byte into the second page");
+        // A write far past the end: the pages between hold nothing and are
+        // pages of the file all the same.
+        table.write_at(10 * P, &[1]).unwrap();
+        assert_eq!(table.page_count(), 11, "a file with a hole");
+        table.truncate(3 * P + 1).unwrap();
+        assert_eq!(table.page_count(), 4, "cut inside the fourth page");
+        table.truncate(3 * P).unwrap();
+        assert_eq!(table.page_count(), 3, "cut at the end of the third");
+        // What a table shares has no part in it.
+        let shared = table.clone();
+        assert_eq!((shared.page_count(), table.page_count()), (3, 3));
+        assert_eq!(table.stats().total_pages, 3);
+        table.truncate(0).unwrap();
+        assert_eq!((shared.page_count(), table.page_count()), (3, 0));
     }
 
     #[test]

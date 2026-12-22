@@ -317,6 +317,7 @@ impl World {
             prop_assert_eq!(table.size(), model.size, "size of table {}", at);
             let stats = table.stats();
             prop_assert_eq!(stats.total_pages, model.size.div_ceil(P));
+            prop_assert_eq!(table.page_count(), model.size.div_ceil(P));
             prop_assert_eq!(stats.unique_pages, model.unique_pages(), "unique pages of {}", at);
             unique_nodes += stats.unique_nodes;
             // Every page that exists, with the byte before it and the byte
