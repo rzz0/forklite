@@ -232,3 +232,106 @@ fn a_failing_connect_hook_fails_the_fork() -> Result<(), Error> {
     assert_eq!(db.stats().live_forks, 0);
     Ok(())
 }
+
+/// The three counters of `Stats` that say what the pool did, as a tuple:
+/// connections opened, calls served by an idle connection, connections
+/// closed as unfit.
+fn pool_counts(db: &Db) -> (u64, u64, u64) {
+    let stats = db.stats();
+    (stats.pool_opened, stats.pool_reused, stats.pool_discarded)
+}
+
+#[test]
+fn the_pool_counts_what_it_opens_and_what_it_reuses() -> Result<(), Error> {
+    let db = Db::new(Options { pool_size: 1, ..Options::default() })?;
+    assert_eq!(pool_counts(&db), (0, 0, 0));
+    let head = db.head();
+    for _ in 0..6 {
+        head.read(|c| c.query_row("SELECT 1", [], |r| r.get::<_, i64>(0)))?;
+    }
+    // One connection, opened by the first read and used by the other five.
+    assert_eq!(pool_counts(&db), (1, 5, 0));
+
+    // `apply` goes through the same pool, and a failed closure that was
+    // rolled back leaves the connection fit for the next call.
+    let (_, next) = head.apply(|tx| tx.execute_batch("CREATE TABLE t(v)"))?;
+    assert!(next.apply(|tx| tx.execute_batch("SELECT * FROM no_such_table")).is_err());
+    assert_eq!(pool_counts(&db), (1, 7, 0));
+
+    // A fork has a connection of its own, which the pool does not count.
+    let _forks = forks();
+    drop(head.fork()?);
+    assert_eq!(pool_counts(&db), (1, 7, 0));
+    Ok(())
+}
+
+#[test]
+fn a_connection_left_unfit_is_counted_as_discarded() -> Result<(), Error> {
+    let (db, base) = db_with_pool(1)?;
+    let before = pool_counts(&db);
+    assert_eq!(before, (1, 0, 0));
+
+    // A temporary table lives in the connection, so the connection is
+    // closed after the call and the next call opens another.
+    base.read(|c| c.execute_batch("CREATE TEMP TABLE scratch(x)"))?;
+    assert_eq!(pool_counts(&db), (1, 1, 1));
+    assert_eq!(sum(&base)?, 60);
+    assert_eq!(pool_counts(&db), (2, 1, 1));
+
+    // So is one whose `read` changed the schema, and one left in a
+    // transaction.
+    base.read(|c| c.execute_batch("CREATE TABLE scratch(x)"))?;
+    assert_eq!(pool_counts(&db), (2, 2, 2));
+    base.read(|c| c.execute_batch("BEGIN; UPDATE t SET v = -1;"))?;
+    assert_eq!(pool_counts(&db), (3, 2, 3));
+    assert_eq!(sum(&base)?, 60);
+    assert_eq!(pool_counts(&db), (4, 2, 3));
+    Ok(())
+}
+
+#[test]
+fn a_pool_of_zero_reuses_nothing_and_discards_nothing() -> Result<(), Error> {
+    let (db, base) = db_with_pool(0)?;
+    for _ in 0..4 {
+        assert_eq!(sum(&base)?, 60);
+    }
+    // The setup of `db_with_pool` made one call and this test four. Every
+    // connection was closed after its call, which is what a pool without
+    // room does, and none of them was unfit.
+    assert_eq!(pool_counts(&db), (5, 0, 0));
+    Ok(())
+}
+
+#[test]
+fn a_full_pool_closes_a_fit_connection_without_counting_it() -> Result<(), Error> {
+    let (db, base) = db_with_pool(1)?;
+    // Two calls at once need two connections, and the pool keeps one.
+    base.read(|_| sum(&base).map_err(|_| forklite::rusqlite::Error::InvalidQuery))?;
+    let stats = db.stats();
+    assert_eq!((stats.pool_opened, stats.pool_reused, stats.pool_discarded), (2, 1, 0));
+    assert_eq!(stats.pooled_connections, 1);
+    Ok(())
+}
+
+#[test]
+fn every_pooled_call_is_counted_once() -> Result<(), Error> {
+    let (db, base) = db_with_pool(3)?;
+    let calls_before = {
+        let (opened, reused, _) = pool_counts(&db);
+        opened + reused
+    };
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            let base = base.clone();
+            scope.spawn(move || {
+                for _ in 0..50 {
+                    assert_eq!(sum(&base).unwrap(), 60);
+                }
+            });
+        }
+    });
+    let (opened, reused, discarded) = pool_counts(&db);
+    assert_eq!(opened + reused - calls_before, 200);
+    assert_eq!(discarded, 0);
+    Ok(())
+}
