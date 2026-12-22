@@ -201,15 +201,23 @@ the call fails with `SQLITE_MISUSE` and the connection is closed. A fork
 carries no policy and is opened as the hook leaves it.
 
 A policy does not bound how long a statement runs. `Options::deadline`,
-hidden as well and independent of the policy, does: the time the SQL of one
-`apply` or `read` may take, and the SQL of a transaction from `begin` from
-the moment it is handed out. A progress handler reads a clock that is set
-when a connection is handed to a call, and SQLite stops the statement that is
-running when the time is up, with `SQLITE_INTERRUPT`. The handler does not
-look at the clock while the library runs a statement of its own, so a commit
-or a rollback is never what is stopped, and the connection goes back to the
-pool. Code of the caller that is not inside SQLite is not stopped, and a
-`Fork` has no deadline.
+hidden as well and independent of the policy, does: the time one `apply` or
+`read` has for its SQL, and a transaction from `begin`, on the clock and from
+the moment the connection is handed out. A progress handler reads a clock
+that is set then, and SQLite stops the statement that is running when the
+time is up, with `SQLITE_INTERRUPT`. The handler does not look at the clock
+while the library runs a statement of its own, so a commit or a rollback is
+never what is stopped, and the connection goes back to the pool. A `Fork` has
+no deadline.
+
+The deadline stops a statement that runs long, and is not a bound on the
+call. SQLite calls the handler once every thousand instructions of a
+prepared statement, counted over all of its runs, so a statement short
+enough to end before it is asked completes after the time is up, and a call
+made of short statements alone, a long script of them included, is not
+stopped. The clock runs while the caller's own code does: that code is not
+stopped, and the time it takes between two statements counts against the
+SQL that follows.
 
 Nothing bounds yet how many pages a call writes. Two things a policy refuses
 that a reader may want: an R-tree

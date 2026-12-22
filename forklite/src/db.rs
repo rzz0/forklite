@@ -369,15 +369,31 @@ pub struct Options {
     /// Not part of the stable API.
     #[doc(hidden)]
     pub policy: Policy,
-    /// How long the SQL of one [`Snapshot::apply`] or [`Snapshot::read`]
-    /// may run, and the SQL of one transaction from [`Snapshot::begin`]
-    /// from the moment it is handed out. The statement that is running
-    /// when the time is up fails with SQLite's `SQLITE_INTERRUPT`, and so
-    /// does each statement the call runs after it; the call then ends as it
-    /// does on any other error of its SQL. The time the library takes to
-    /// commit or to roll back is not counted, and neither is time the
-    /// caller's own code spends outside SQLite, which nothing here can
-    /// stop. `None`, the default, is no deadline. A [`Fork`] has none.
+    /// How long one [`Snapshot::apply`] or [`Snapshot::read`] has for its
+    /// SQL, and one transaction from [`Snapshot::begin`], on the clock and
+    /// from the moment the connection is handed to it. It stops a
+    /// statement that runs long. It does not bound the call.
+    ///
+    /// SQLite asks the clock as a statement runs, once every thousand
+    /// instructions of its virtual machine, counted for each prepared
+    /// statement over all of its runs. Once the time is up a statement that
+    /// is asked fails with SQLite's `SQLITE_INTERRUPT`, an error of the
+    /// call's SQL like any other. So:
+    ///
+    /// - A statement that is running when the time is up is stopped within
+    ///   a thousand instructions, which take microseconds.
+    /// - A statement the call runs afterwards is stopped when it is first
+    ///   asked, and not before. One short enough to end by then completes.
+    ///   One that is kept prepared and run again and again fails on the run
+    ///   in which it is asked. A call made of short statements alone is not
+    ///   stopped, a long script of them included.
+    /// - The clock does not stop while the caller's own code runs between
+    ///   two statements, so that time counts. The code itself is never
+    ///   stopped, only the SQL it runs once the time is up.
+    /// - The statements the library runs for itself are not asked: a commit
+    ///   or a rollback is never what is stopped.
+    ///
+    /// `None`, the default, is no deadline. A [`Fork`] has none.
     ///
     /// Not part of the stable API.
     #[doc(hidden)]

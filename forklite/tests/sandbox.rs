@@ -709,6 +709,45 @@ fn the_statements_of_the_library_are_not_held_to_the_deadline() {
     assert_eq!((stats.pool_opened, stats.pool_discarded), (1, 0));
 }
 
+/// The deadline is a time on the clock, from the moment a connection is
+/// handed to a call. What the caller's own code takes between two
+/// statements counts, and a statement SQLite does not ask about, because it
+/// ends within a thousand instructions, is not stopped at all.
+#[test]
+fn the_time_of_a_call_runs_while_its_own_code_does() {
+    // Long enough to be asked about many times, and over in milliseconds.
+    let brief = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 20000) \
+                 SELECT count(*) FROM c";
+    let rows = |conn: &Connection| conn.query_row(brief, [], |row| row.get::<_, i64>(0));
+    let base = fixture(Options { deadline: Some(BUDGET), ..Options::default() });
+    assert_eq!(base.read(rows).unwrap(), 20_000);
+    let late = base.read(|conn| {
+        std::thread::sleep(BUDGET * 2);
+        // Not asked about: it runs to its end after the time is up.
+        assert_eq!(count(conn)?, 2);
+        rows(conn)
+    });
+    assert!(late.as_ref().is_err_and(is_interrupt), "{late:?}");
+    // The next call has its own time.
+    assert_eq!(base.read(rows).unwrap(), 20_000);
+
+    // A script of statements that are each too short to be asked about
+    // runs to its end with no time at all.
+    let none = fixture(Options { deadline: Some(Duration::ZERO), ..Options::default() });
+    let script: String = (0..2_000).map(|_| "INSERT INTO t(v) VALUES ('x');").collect();
+    let ((), after) = none.apply(|tx| tx.execute_batch(&script)).unwrap();
+    assert_eq!(after.read(count).unwrap(), 2_002);
+    // One of them kept prepared is asked about on some run, and stopped.
+    let stopped_at = none.apply(|tx| {
+        let mut insert = tx.prepare_cached("INSERT INTO t(v) VALUES ('x')")?;
+        for run in 0..100_000 {
+            insert.execute([]).inspect_err(|_| assert!(run > 0, "stopped on its first run"))?;
+        }
+        Ok(())
+    });
+    assert!(stopped_at.as_ref().is_err_and(is_interrupt), "{:?}", stopped_at.err());
+}
+
 #[test]
 fn without_a_deadline_a_long_statement_runs_to_its_end() {
     let base = fixture(Options::default());
