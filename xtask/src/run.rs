@@ -5,7 +5,7 @@ use crate::sqlite;
 use crate::steps::{Action, Step};
 use std::fs::{self, File};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::SystemTime;
 
@@ -120,7 +120,7 @@ pub fn command(
 
 /// Packs the library, unpacks it in the temporary directory and runs its
 /// tests there. Inside the repository cargo would treat the unpacked crate
-/// as a stray member of this workspace.
+/// as a stray member of this workspace. `unpacked_dir` says which directory.
 fn packaged_crate(root: &Path, log: &mut File) -> Exit {
     let packages = root.join("target").join("package");
     // Archives of earlier versions would make "the archive" ambiguous.
@@ -155,7 +155,7 @@ fn packaged_crate(root: &Path, log: &mut File) -> Exit {
         return Exit::NotRun(format!("unexpected archive name {}", archive.display()));
     };
 
-    let unpacked = std::env::temp_dir().join("forklite-packaged-crate");
+    let unpacked = unpacked_dir(&std::env::temp_dir(), root);
     if unpacked.exists()
         && let Err(e) = fs::remove_dir_all(&unpacked)
     {
@@ -198,13 +198,46 @@ fn packaged_crate(root: &Path, log: &mut File) -> Exit {
     let Some(target) = target.to_str() else {
         return Exit::NotRun(format!("{} is not valid UTF-8", target.display()));
     };
-    command(
+    let tested = command(
         root,
         &["cargo", "test", "--manifest-path", manifest],
         &[("CARGO_TARGET_DIR", target)],
         None,
         log,
-    )
+    );
+    // A checkout that is deleted never runs again to clear its directory,
+    // and worktrees come and go. After a pass there is nothing left to read
+    // in the files, so they go now; after a failure they stay, and the next
+    // run of this checkout clears them. Not removing them fails nothing.
+    if tested.passed()
+        && let Err(e) = fs::remove_dir_all(&unpacked)
+    {
+        let _ = writeln!(log, "left {} behind: {e}", unpacked.display());
+    }
+    tested
+}
+
+/// Where the archive of the checkout at `root` is unpacked: a directory of
+/// `temp` that no other checkout uses.
+///
+/// Several checkouts of this repository run the full verification on one
+/// machine at the same time, one worktree each. With one name for all of
+/// them, a run that started deleted the files another was compiling, and
+/// that one failed on a crate with no source in it.
+///
+/// The name comes from the path of the checkout and not from the process, so
+/// a checkout has one directory however often it runs: a run clears what the
+/// one before it left, including one that was killed, and nothing piles up.
+/// Two runs in one checkout share it, as they share `target/verify`.
+fn unpacked_dir(temp: &Path, root: &Path) -> PathBuf {
+    // FNV-1a, 64 bits, written out: the standard library does not promise
+    // the same hash from one release to the next, and a name that changed
+    // with the toolchain would leave the old directory behind.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in root.as_os_str().as_encoded_bytes() {
+        hash = (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    temp.join(format!("forklite-packaged-crate-{hash:016x}"))
 }
 
 /// Sets the modification time of every file under `dir` to `when`. Returns
@@ -250,6 +283,34 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// Two checkouts of the repository on one machine, each running the
+    /// full verification, as the worktrees under `.claude/worktrees` do.
+    #[test]
+    fn each_checkout_unpacks_into_a_directory_of_its_own() {
+        let temp = Path::new("tmp");
+        let main = Path::new("repo");
+        let worktrees = main.join(".claude").join("worktrees");
+        let roots = [main.to_path_buf(), worktrees.join("one"), worktrees.join("two")];
+        let dirs: Vec<PathBuf> = roots.iter().map(|root| unpacked_dir(temp, root)).collect();
+
+        for (at, dir) in dirs.iter().enumerate() {
+            for other in dirs.iter().skip(at.saturating_add(1)) {
+                assert_ne!(dir, other, "two checkouts share a directory");
+            }
+            // Straight under the temporary directory, so inside no checkout:
+            // there cargo would take it for a member of the workspace.
+            assert_eq!(dir.parent(), Some(temp), "{}", dir.display());
+            for root in &roots {
+                assert!(!dir.starts_with(root), "{} is inside {}", dir.display(), root.display());
+            }
+        }
+        // The same checkout gets the same directory every time, which is how
+        // a run clears what an earlier one left.
+        for (root, dir) in roots.iter().zip(&dirs) {
+            assert_eq!(&unpacked_dir(temp, root), dir);
+        }
     }
 
     #[test]
