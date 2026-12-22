@@ -45,10 +45,11 @@ database file and from its bytes; `Snapshot.save` and `Snapshot.to_bytes` go
 the other way. `forklite.sqlite_version()` is the version of the SQLite that
 is compiled in.
 
-Parameters are a sequence for `?` or a dict for `:name`, `@name` and `$name`.
-Values are `None`, `int`, `float`, `str` and `bytes`, as in the standard
-`sqlite3` module. Rows are lists of tuples; `query_dicts` gives dicts keyed by
-column name.
+Parameters are a sequence for `?` or a mapping for `:name`, `@name` and
+`$name`: a dict, or any other `collections.abc.Mapping`, such as a
+`types.MappingProxyType` or a `ChainMap`. Values are `None`, `int`, `float`,
+`str` and `bytes`, as in the standard `sqlite3` module. Rows are lists of
+tuples; `query_dicts` gives dicts keyed by column name.
 
 Every error the package raises is a `forklite.Error`: `SqliteError` for what
 SQLite reports, `InvalidImageError` for bytes that are not a database it can
