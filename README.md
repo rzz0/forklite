@@ -298,7 +298,8 @@ snapshots used before and will use after. Three things follow:
 - `changes()` and `total_changes()` are not reset: they may still count
   statements of the previous user.
 - Temporary tables and attached databases work, but a connection that has
-  them is closed instead of reused.
+  them is closed instead of reused. What can be attached is under
+  [Limits](#limits).
 
 `Snapshot::fork` gives you a connection of your own with none of these rules.
 
@@ -312,9 +313,21 @@ snapshots used before and will use after. Three things follow:
   first. WAL-mode files must be converted before import
   (`PRAGMA journal_mode=DELETE`). Export is a plain, non-atomic write: use a
   new file name, never a database that something else has open.
+- `ATTACH` and `VACUUM INTO` open their file with the VFS of the fork, which
+  holds no file of the disk, so a plain path fails with "unable to open
+  database". `ATTACH ':memory:'` and `ATTACH ''` work as usual. A file of
+  the disk is reached by a URI that names the VFS of the operating system,
+  `unix` or `win32`:
+
+  ```sql
+  ATTACH 'file:///data/other.db?vfs=unix' AS other;
+  VACUUM INTO 'file:///data/copy.db?vfs=unix';
+  ```
+
 - A fork isolates data, not the machine. SQL that runs in a closure has the
-  rights of the process: it can `ATTACH` any file the process can reach and
-  write files with `VACUUM INTO`. The library installs no authorizer, so do
+  rights of the process: with such a URI it can `ATTACH` any file the
+  process can reach and write files with `VACUUM INTO`. That a plain path
+  is refused protects nothing. The library installs no authorizer, so do
   not run SQL from an untrusted source, such as text produced by a model,
   without checking it first.
 - Connection reuse is checked against independent copies by a test suite,
