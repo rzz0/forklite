@@ -1540,6 +1540,16 @@ impl Snapshot {
     ///   first table. A snapshot with no table counts as UTF-8 when it is
     ///   the one `diff` is called on, and as any encoding when it is
     ///   `other`.
+    /// - A table whose key and columns are more than 2000 together is not
+    ///   compared: one with a rowid and 2000 columns, or one whose 1001
+    ///   columns are all in its key. A row is given as both, SQLite gives a
+    ///   row 2000 values at most, and every diff whose second snapshot has
+    ///   such a table fails with its `too many columns in result set`,
+    ///   whether or not the table changed.
+    /// - Text that is not valid UTF-8 is not given. When a row or a key the
+    ///   answer has to hold has such a text, the call fails with an error
+    ///   and gives no part of the answer; in rows that do not differ it is
+    ///   no obstacle. A query with `CAST(.. AS BLOB)` reads such bytes.
     /// - The answer is held in memory, every changed row of it.
     ///
     /// Not part of the stable API.
