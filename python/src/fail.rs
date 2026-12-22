@@ -11,7 +11,13 @@ create_exception!(
     forklite,
     ClosedError,
     Error,
-    "The transaction has ended, and can no longer be used."
+    "The transaction has ended or the fork is closed, and can no longer be used."
+);
+create_exception!(
+    forklite,
+    TransactionOpenError,
+    Error,
+    "The SQL of the fork has a transaction open, so the fork has no committed state to give."
 );
 create_exception!(
     forklite,
@@ -51,6 +57,9 @@ impl From<Fail> for PyErr {
             }
             // `OSError` and its subclasses, as `open` raises them.
             Fail::Lib(forklite::Error::Io(e)) => PyErr::from(e),
+            Fail::Lib(e @ forklite::Error::TransactionOpen) => {
+                TransactionOpenError::new_err(e.to_string())
+            }
             Fail::Lib(e) => Error::new_err(e.to_string()),
             Fail::Closed(what) => ClosedError::new_err(what),
             Fail::Usage(what) => PyValueError::new_err(what),
@@ -90,6 +99,7 @@ pub(crate) fn add_to(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("Error", py.get_type::<Error>())?;
     m.add("SqliteError", py.get_type::<SqliteError>())?;
     m.add("ClosedError", py.get_type::<ClosedError>())?;
+    m.add("TransactionOpenError", py.get_type::<TransactionOpenError>())?;
     m.add("InvalidImageError", py.get_type::<InvalidImageError>())?;
     Ok(())
 }

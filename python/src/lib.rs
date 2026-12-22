@@ -40,6 +40,7 @@
 )]
 
 mod fail;
+mod fork;
 mod sql;
 mod transaction;
 mod values;
@@ -52,6 +53,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyBytes, PyDict, PyList};
 
 use crate::fail::{Fail, back, through};
+use crate::fork::Fork;
 use crate::transaction::Transaction;
 use crate::values::{Table, to_many, to_params};
 
@@ -90,6 +92,14 @@ impl Database {
     #[getter]
     fn head(&self) -> Snapshot {
         Snapshot { snapshot: self.db.head() }
+    }
+
+    /// Opens a writable branch of the head with a connection of its own.
+    /// The same as `head.fork()`.
+    fn fork(&self, py: Python<'_>) -> PyResult<Fork> {
+        let db = &self.db;
+        let fork = py.detach(|| db.fork()).map_err(Fail::Lib)?;
+        Ok(Fork::opened(fork))
     }
 
     /// Makes `winner` the head and returns the head it replaces.
@@ -289,6 +299,16 @@ impl Snapshot {
         Ok(Transaction::begun(tx))
     }
 
+    /// Opens a writable branch of this snapshot with a connection of its
+    /// own, for work that holds a connection or changes its settings.
+    /// Close it, or use it in a `with` block. For one unit of work `execute`
+    /// and `begin` are faster: they reuse connections.
+    fn fork(&self, py: Python<'_>) -> PyResult<Fork> {
+        let snapshot = &self.snapshot;
+        let fork = py.detach(|| snapshot.fork()).map_err(Fail::Lib)?;
+        Ok(Fork::opened(fork))
+    }
+
     /// The database as the bytes of a SQLite database file.
     fn to_bytes<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
         let snapshot = &self.snapshot;
@@ -326,6 +346,7 @@ fn _forklite(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Database>()?;
     m.add_class::<Snapshot>()?;
     m.add_class::<Transaction>()?;
+    m.add_class::<Fork>()?;
     m.add_function(wrap_pyfunction!(load, m)?)?;
     m.add_function(wrap_pyfunction!(loads, m)?)?;
     m.add_function(wrap_pyfunction!(sqlite_version, m)?)?;

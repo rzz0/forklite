@@ -15,16 +15,22 @@ every page the statement did not write.
         left = tx.query("SELECT count(*) FROM users")
     other = tx.snapshot
     db.promote(child)
+
+``execute`` and ``begin`` run on connections the database keeps and reuses.
+A :class:`Fork` is a branch with a connection of its own, for work that holds
+one or changes its settings.
 """
 
 from ._forklite import (
     ClosedError,
     Database,
     Error,
+    Fork,
     InvalidImageError,
     Snapshot,
     SqliteError,
     Transaction,
+    TransactionOpenError,
     __version__,
     load,
     loads,
@@ -35,10 +41,12 @@ __all__ = [
     "ClosedError",
     "Database",
     "Error",
+    "Fork",
     "InvalidImageError",
     "Snapshot",
     "SqliteError",
     "Transaction",
+    "TransactionOpenError",
     "__version__",
     "load",
     "loads",
