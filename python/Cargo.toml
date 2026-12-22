@@ -1,0 +1,28 @@
+[package]
+name = "forklite-python"
+version = "0.1.1"
+description = "Python bindings for forklite"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/rzz0/forklite"
+rust-version = "1.95"
+publish = false
+
+[lib]
+name = "_forklite"
+crate-type = ["cdylib"]
+
+[dependencies]
+forklite = { path = "../forklite" }
+# One wheel per platform serves every Python from 3.11 on.
+pyo3 = { version = "0.30", features = ["abi3-py311"] }
+
+# As in the workspace: SQLite is C, and an unoptimized engine makes the
+# tests take many times longer.
+[profile.dev.package.libsqlite3-sys]
+opt-level = 3
+
+[profile.release]
+opt-level = 3
+codegen-units = 1
+lto = "thin"
