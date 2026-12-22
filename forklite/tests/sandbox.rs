@@ -25,15 +25,22 @@
 //! the second part hold both halves: the library's own statements pass,
 //! the same statements from a caller do not, and a connection goes back to
 //! the pool whatever its call was refused.
+//!
+//! The third part runs the statements of the table once more, through each
+//! pooled call and beside a stock database: what a call keeps is what the
+//! policy let through, and a refusal leaves the snapshot and the connection
+//! as they were.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use forklite::rusqlite::backup::Backup;
 use forklite::rusqlite::config::DbConfig;
 use forklite::rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use forklite::rusqlite::limits::Limit;
+use forklite::rusqlite::types::Value;
 use forklite::rusqlite::{Connection, ErrorCode};
 use forklite::{Db, Error, Options, Policy, Snapshot};
 
@@ -587,6 +594,209 @@ fn the_pool_stays_warm_under_a_policy() {
             (1, calls - 1, 0),
             "{policy:?}"
         );
+    }
+}
+
+// ---------------------------------------------------------------------
+// What a statement leaves behind, refused or not.
+
+fn rows_of(conn: &Connection, sql: &str) -> forklite::rusqlite::Result<Vec<Vec<Value>>> {
+    let mut stmt = conn.prepare(sql)?;
+    let width = stmt.column_count();
+    let mut rows = stmt.query([])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        out.push((0..width).map(|i| row.get(i)).collect::<forklite::rusqlite::Result<_>>()?);
+    }
+    Ok(out)
+}
+
+/// Everything a database holds: the rows of its schema, and the rows of
+/// each table, the tables a module keeps for itself among them, with their
+/// rowids where a table has them.
+fn held(conn: &Connection) -> Vec<(String, Vec<Vec<Value>>)> {
+    let schema =
+        rows_of(conn, "SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY type, name")
+            .unwrap();
+    let mut out = Vec::new();
+    for object in &schema {
+        let (Value::Text(kind), Value::Text(name)) = (&object[0], &object[1]) else { continue };
+        if kind != "table" {
+            continue;
+        }
+        let rows = rows_of(conn, &format!("SELECT rowid, * FROM \"{name}\" ORDER BY rowid"))
+            .or_else(|_| {
+                let all = format!("SELECT * FROM \"{name}\"");
+                let width = conn.prepare(&all)?.column_count();
+                let order: Vec<String> = (1..=width).map(|i| i.to_string()).collect();
+                rows_of(conn, &format!("{all} ORDER BY {}", order.join(", ")))
+            })
+            .unwrap_or_else(|why| panic!("{name}: {why}"));
+        out.push((name.clone(), rows));
+    }
+    out.push(("sqlite_schema".to_owned(), schema));
+    out
+}
+
+/// A stock database with what `twin` holds, copied by the backup API.
+fn copy_of(twin: &Connection) -> Connection {
+    let mut copy = Connection::open_in_memory().unwrap();
+    Backup::new(twin, &mut copy).unwrap().step(-1).unwrap();
+    copy
+}
+
+/// The tables of the fixture that every preset reads.
+const PLAIN: &str = "SELECT 't', id, v FROM t UNION ALL SELECT 'u', a, b FROM u \
+                     UNION ALL SELECT 's', id, v FROM s ORDER BY 1, 2, 3";
+
+/// Every statement of the two tables above, under every preset, in each of
+/// the three pooled calls, against a stock SQLite database that is given
+/// what the policy let through and nothing else.
+///
+/// - **The refusal has a name.** What the line does not allow fails with
+///   SQLite's refusal in `apply` and on a transaction from `begin`, as the
+///   test of the table holds for `read`.
+/// - **A call keeps all of its work or none.** A `read` keeps nothing. An
+///   `apply` whose statement is refused gives no snapshot, and one whose
+///   statement runs gives what the stock database holds after the same
+///   statement. A transaction from `begin` writes a row, runs the
+///   statement, writes another and commits: what it gives is the stock
+///   database with the two rows, and with the statement where it ran. A
+///   refused statement leaves no trace and does not end the transaction.
+/// - **The snapshot the calls were made on does not change**, and neither
+///   does what the next pooled call reads of it. The first is read on a new
+///   connection, with everything the database holds and the integrity
+///   check. The second is read on the connection the call before gave back,
+///   which is where a transaction left open or a page left in a cache would
+///   show.
+/// - **No connection is lost to a refusal.** The only connections closed
+///   are those of a `read` that changed the schema, which only the widest
+///   preset allows.
+#[test]
+fn a_statement_keeps_what_its_call_keeps_and_nothing_else() {
+    const BEFORE: &str = "INSERT INTO t(v) VALUES ('before')";
+    const AFTER: &str = "INSERT INTO u VALUES ('after', 1)";
+    let twin = stock();
+    let (as_made, plain) = (held(&twin), rows_of(&twin, PLAIN).unwrap());
+    let lines: Vec<(&str, Least)> =
+        ACTIONS.iter().map(|line| (line.sql, line.least)).chain(MORE.iter().copied()).collect();
+
+    for policy in PRESETS {
+        let db = Db::new(Options { policy, ..Options::default() }).unwrap();
+        let fork = db.fork().unwrap();
+        fork.conn().execute_batch(FIXTURE).unwrap();
+        let base = fork.into_snapshot().unwrap();
+        let writes = allows(policy, Least::Dml);
+        let same = |what: &str, snapshot: &Snapshot, expected: &Connection| {
+            let fork = snapshot.fork().unwrap();
+            assert_eq!(held(fork.conn()), held(expected), "{policy:?}: {what}");
+        };
+        let unchanged = |what: &str| {
+            let pooled = base.read(|conn| rows_of(conn, PLAIN)).unwrap();
+            assert_eq!(pooled, plain, "{policy:?}: the next pooled read after {what}");
+            let fork = base.fork().unwrap();
+            assert_eq!(held(fork.conn()), as_made, "{policy:?}: the snapshot after {what}");
+        };
+        let refused = |what: &str, sql: &str, why: &Error| {
+            // Inside a transaction SQLite may fail a statement before it
+            // asks: one that cannot run in a transaction, one about
+            // something temporary that cannot exist here. Then the stock
+            // database fails it too.
+            let stock = copy_of(&twin);
+            stock.execute_batch("BEGIN").unwrap();
+            assert!(
+                is_refusal(why) || stock.execute_batch(sql).is_err(),
+                "{policy:?}: `{sql}` {what}: {why}"
+            );
+        };
+
+        for (sql, least) in &lines {
+            let allowed = allows(policy, *least);
+
+            let closed = db.stats().pool_discarded;
+            let _ = base.read(|conn| conn.execute_batch(sql));
+            unchanged(&format!("a read of `{sql}`"));
+            // A `read` has no transaction of the library's around it. One
+            // that changed the schema, or left a transaction of its own
+            // open, which a savepoint does, costs its connection: it is
+            // closed and not reused. The stock database says which
+            // statements those are.
+            let stock = copy_of(&twin);
+            let cookie = |conn: &Connection| {
+                conn.query_row("PRAGMA schema_version", [], |row| row.get::<_, i64>(0)).unwrap()
+            };
+            let before = cookie(&stock);
+            let closes = allowed
+                && stock.execute_batch(sql).is_ok()
+                && (!stock.is_autocommit() || cookie(&stock) != before);
+            let closed_by_read = db.stats().pool_discarded - closed;
+            assert_eq!(closed_by_read, u64::from(closes), "{policy:?}: a read of `{sql}`");
+
+            match base.apply(|tx| tx.execute_batch(sql)) {
+                Ok(((), next)) => {
+                    assert!(allowed, "{policy:?}: `{sql}` ran in apply");
+                    let expected = copy_of(&twin);
+                    expected.execute_batch(&format!("BEGIN; {sql}; COMMIT")).unwrap();
+                    same(&format!("apply of `{sql}`"), &next, &expected);
+                }
+                Err(why) => {
+                    assert!(!allowed, "{policy:?}: `{sql}` in apply: {why}");
+                    refused("in apply", sql, &why);
+                }
+            }
+            unchanged(&format!("an apply of `{sql}`"));
+
+            for end in ["commit", "rollback", "drop"] {
+                let mut open = base.begin().unwrap();
+                let expected = copy_of(&twin);
+                // The statement in between may have dropped the table this
+                // one writes to. Then both fail.
+                let both = |more: &str| {
+                    let here = open.conn().unwrap().execute_batch(more).is_ok();
+                    let there = expected.execute_batch(more).is_ok();
+                    assert_eq!(here, there, "{policy:?}: `{more}` with `{sql}`");
+                };
+                if writes {
+                    both(BEFORE);
+                }
+                match open.conn().unwrap().execute_batch(sql) {
+                    Ok(()) => {
+                        assert!(allowed, "{policy:?}: `{sql}` ran in a transaction");
+                        expected.execute_batch(sql).unwrap();
+                    }
+                    Err(why) => {
+                        assert!(!allowed, "{policy:?}: `{sql}` in a transaction: {why}");
+                        refused("in a transaction", sql, &Error::Sqlite(why));
+                    }
+                }
+                assert!(!open.conn().unwrap().is_autocommit(), "{policy:?}: `{sql}` ended it");
+                if writes {
+                    both(AFTER);
+                }
+                match end {
+                    "commit" => {
+                        let next = open.commit().unwrap();
+                        same(&format!("a transaction with `{sql}`"), &next, &expected);
+                    }
+                    "rollback" => open.rollback(),
+                    _ => drop(open),
+                }
+                unchanged(&format!("a transaction with `{sql}`, then {end}"));
+            }
+            assert_eq!(
+                db.stats().pool_discarded,
+                closed + closed_by_read,
+                "{policy:?}: `{sql}` cost a connection"
+            );
+        }
+
+        let check: String = base
+            .fork()
+            .unwrap()
+            .conn()
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(check, "ok", "{policy:?}");
     }
 }
 

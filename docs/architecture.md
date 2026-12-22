@@ -236,7 +236,7 @@ the module's.
 | `tests/faults.rs` | the cases of `tests/model.rs`, drawn from a fixed seed, on the library with one mechanism taken away at a time: the cache reset, the schema identity, the clean-connection check, the rowid reset, the unbinding of an idle connection, the `expected` of `compare_and_promote`, the new schema id after a schema change in `apply` and in a fork, the refusal to freeze a fork in a write transaction. Each must fail within a fixed number of cases, and with nothing taken away the same cases pass |
 | `tests/cost.rs` | what operations cost, on counters and at two database sizes with the same bounds: a head, a clone and a fork allocate nothing; a read leaves nothing behind; a one-row step costs at most two pages and two paths of the page tree, a ten-row step eleven; a read 300 steps from the base reads the pages a read one step from it does; a thousand steps and reads open no connection, and neither do a thousand transactions that were handed out, committed or abandoned; a schema change opens one; a diff of a snapshot with itself, with a clone or with what a transaction that wrote nothing gave opens no connection and reads no page, and a diff of two snapshots that differ opens one and leaves nothing; a thousand live snapshots cost what they changed and nothing once dropped. With connections opened on every call, or left bound while idle, or with an abandoned transaction that is not rolled back, it fails. Needs the cargo feature `probe` |
 | `tests/diff.rs` | `Snapshot::diff` on pairs of snapshots of random trees, a parent and its child and any two, against two things that do not share its code: the diff applied to a stock copy of the first snapshot's twin gives what the second's twin holds, schema and rows and rowids, and back; and the twins compared by `EXCEPT` in stock SQLite give the same rows and keys. The trees start from tables of the three shapes with rows and grow by the SQL of `tests/common/mod.rs`, with `VACUUM` now and then. Cases written by hand for what that SQL does not write: a value that changed type, case under a collation, or to `NULL`; names that need quotes; a column called `rowid`; a table that hides its rowid, which is refused. 64 trees in the long run |
-| `tests/sandbox.rs` | the policy against a table of its own: every action code of the bundled `sqlite3.h`, every function and every pragma of the engine has a line, or the test fails; each statement of the table asks stock SQLite about the action its line names; each runs under every preset and is refused exactly where its line says, virtual tables, renames, triggers and tables of SQLite's own included. `apply` and `begin` work under every preset and a statement cannot end their transaction; thirty-odd calls, refused ones among them, open one connection and discard none; the settings behind the authorizer are read back, also after an `on_connect` that unset them. With the authorizer taken away the table fails and the settings still stop a write under `ReadOnly` and an attach under every preset. With a deadline, a statement that never ends is stopped within its budget in `read`, `apply` and `begin`, the call that follows has its own time on the same connection, and two thousand rounds of calls with a budget of nothing lose no connection, which they do if the library's own statements are held to the clock |
+| `tests/sandbox.rs` | the policy against a table of its own: every action code of the bundled `sqlite3.h`, every function and every pragma of the engine has a line, or the test fails; each statement of the table asks stock SQLite about the action its line names; each runs under every preset and is refused exactly where its line says, virtual tables, renames, triggers and tables of SQLite's own included. `apply` and `begin` work under every preset and a statement cannot end their transaction; thirty-odd calls, refused ones among them, open one connection and discard none; the settings behind the authorizer are read back, also after an `on_connect` that unset them. With the authorizer taken away the table fails and the settings still stop a write under `ReadOnly` and an attach under every preset. With a deadline, a statement that never ends is stopped within its budget in `read`, `apply` and `begin`, the call that follows has its own time on the same connection, and two thousand rounds of calls with a budget of nothing lose no connection, which they do if the library's own statements are held to the clock. Every statement of the table runs again through `read`, `apply` and a transaction from `begin` that is committed, rolled back and dropped, beside a stock database that is given what the policy let through: what a call gives equals it, a refusal leaves no trace, the snapshot the calls were made on and the next pooled read of it do not change, and no connection is closed but that of a `read` that changed the schema or left a savepoint open |
 | `tests/escape.rs` | a recorder in the place of every VFS of the platform, the default first, that opens, deletes and loads nothing and writes down what it was asked for. On a database with no policy an `ATTACH` or a `VACUUM INTO` through a VFS of the platform and the load of an extension are recorded; under every preset nothing is, for those and for every other way SQL has to a file or to code, on a connection whose `on_connect` turned extension loading on; and with no policy the library's own work, temporary files and `VACUUM` included, leaves the record empty. With the authorizer taken away the record stays empty under every preset as well, which it does not if extension loading is left as `on_connect` set it |
 | `tests/schema_reuse.rs` | trees of branches whose schemas diverge, compared node by node with independent copies: statement results, schema rows, table contents, `PRAGMA integrity_check`; pools of 0, 1 and 16 |
 | `tests/pool.rs`, `promotion.rs`, `stress.rs`, `leak.rs`, `smoke.rs` | pool rules, head promotion, 12-thread stress, live-object counters back to zero, API basics |
@@ -256,3 +256,60 @@ registration of the VFS call into SQLite and are left to AddressSanitizer.
 The sanitizers cover the Rust side only: SQLite is C and is not instrumented. The variant matrix of
 [correctness.md](correctness.md) is compared with its record by the test suite, in CI as
 anywhere else. The benchmarks are not part of CI; they were run on Windows and on Linux.
+
+### A statement under a policy: what is held, and what is not
+
+Three questions about a statement that a policy refuses, or that fails under
+one, and what the tests answer to each.
+
+**Is it refused, and by name?**
+
+- Held: the 33 action codes of the header and 49 more statements run under
+  each preset through `read`, and each runs or fails with SQLite's refusal
+  (`SQLITE_AUTH`, or "not authorized to use function") exactly where its
+  line says (`sandbox.rs`). The same lines run through `apply` and on a
+  transaction from `begin`: one that is not allowed fails there with the
+  refusal, or with an error stock SQLite gives the same statement inside a
+  transaction, as it does to `VACUUM`. Every function and every pragma of
+  the engine is compiled under each preset and is allowed or refused as its
+  list says. The ways SQL has to a file or to code are refused by name in
+  `read`, fail in `apply` and `begin`, and reach nothing (`escape.rs`).
+- Not held: the statements are written by hand. Nothing generates SQL to
+  look for one that gets past the table. No test registers a function or a
+  module in `on_connect` to see it refused.
+
+**Is the snapshot the call was made on still what it was?**
+
+- Held: after each of those lines in each of the three calls, the snapshot
+  is read on a new connection and holds what a stock database made from the
+  same statements holds: the rows of the schema and of every table, those a
+  module keeps for itself included, with their rowids; and it passes the
+  integrity check (`sandbox.rs`). What an `apply` or a committed transaction
+  gives is compared the same way with the stock database after the
+  statements the policy let through, so a refused statement leaves no
+  trace, and a transaction goes on after one. Trees of snapshots made under
+  `DmlDdl` by random scripts equal their twins (`differential.rs`).
+- Not held as closely: after a statement the deadline stopped, only the
+  number of rows of one table is compared. The integrity check is never made
+  on the pooled connection under a policy, which refuses it.
+
+**What becomes of the connection?**
+
+- Held: the pooled read that follows each call, on the connection the call
+  gave back, shows the three plain tables of the fixture as the stock
+  database has them, which is where a transaction left open or a page left
+  in a cache would show. A refusal in `read`, `apply` or `begin`, a
+  transaction rolled back or dropped, and a statement stopped by the
+  deadline cost no connection: the counters of the pool say one was opened
+  and none closed. With a transaction that is abandoned and not rolled
+  back, or a connection counted as clean while one is open, these fail.
+- Two things do cost a connection, and the test names them from what stock
+  SQLite does with the statement. A `read` has no transaction of the
+  library's around it. One whose SQL changed the schema, which `DmlDdl`
+  allows, or left a savepoint open, which `Dml` allows, gives back a
+  connection that is closed and not reused. Nothing of the call is kept
+  either way; the next call opens a connection.
+- Not held: that next read compares three tables and not the whole
+  database, because the preset that only reads cannot read every table of
+  the fixture. No test runs a policy under a schema identity other than the
+  default one.
