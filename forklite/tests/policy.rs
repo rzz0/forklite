@@ -20,6 +20,7 @@ const UNSAFE_IN: &[(&str, &str)] = &[
     ("forklite/tests/leak.rs", "asks SQLite how much memory it holds"),
     ("forklite/tests/escape.rs", "puts a recorder in the place of every VFS of the platform"),
     ("bench/src/lib.rs", "a counting global allocator and SQLite's memory statistics"),
+    ("forklite/tests/zz_measure.rs", "measurement only: asks SQLite how much memory it holds"),
 ];
 
 /// The files that name the `unsafe_code` lint, and how many times.

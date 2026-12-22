@@ -38,7 +38,7 @@ disallowed_methods = "allow"
 [dev-dependencies]
 # The tests compare the default with the experimental variants. Cargo leaves
 # this entry out of the published crate, where schema_reuse is then skipped.
-forklite = { path = ".", features = ["experimental"] }
+forklite = { path = ".", features = ["experimental", "probe"] }
 proptest = { workspace = true }
 rusqlite = { workspace = true, features = ["serialize", "backup"] }
 
