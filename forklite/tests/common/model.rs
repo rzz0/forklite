@@ -229,6 +229,9 @@ enum Op {
     /// committed after one change of schema. The two snapshots they give
     /// have the parent and the schema cookie in common, and not the schema.
     TxSiblings { at: usize, kinds: [u8; 2] },
+    /// The same of two forks: both open on one snapshot, one change of
+    /// schema each, and each frozen with `Fork::into_snapshot`.
+    ForkSiblings { at: usize, kinds: [u8; 2] },
 }
 
 struct Version {
@@ -823,6 +826,33 @@ impl Model {
                 self.verify(first)?;
                 self.verify(at)
             }
+            Op::ForkSiblings { at, kinds } => {
+                let at = at % versions;
+                let mut open = Vec::new();
+                for kind in kinds {
+                    let fork = ok(self.versions[at].snapshot.fork(), "fork")?;
+                    open.push((fork, deep_copy(&self.versions[at].twin), schema_change(kind)));
+                }
+                // Both are open before either changes anything.
+                for (fork, twin, change) in &open {
+                    let (ours, model) = (
+                        fork.conn().execute_batch(change).is_ok(),
+                        twin.execute_batch(change).is_ok(),
+                    );
+                    ensure!(
+                        ours == model,
+                        "`{change}` on a fork: {ours} here and {model} in the model"
+                    );
+                }
+                let first = self.versions.len();
+                for (fork, twin, _) in open {
+                    self.add(ok(fork.into_snapshot(), "into_snapshot")?, twin)?;
+                }
+                // As for the transactions: the first after the second, and
+                // then the snapshot both were forked from.
+                self.verify(first)?;
+                self.verify(at)
+            }
         }
     }
 
@@ -974,5 +1004,7 @@ fn op() -> impl Strategy<Value = Op> {
         2 => (position(), any::<bool>())
             .prop_map(|(tx, rollback)| Op::TxAbandon { tx, rollback }),
         2 => (position(), any::<[u8; 2]>()).prop_map(|(at, kinds)| Op::TxSiblings { at, kinds }),
+        2 => (position(), any::<[u8; 2]>())
+            .prop_map(|(at, kinds)| Op::ForkSiblings { at, kinds }),
     ]
 }
