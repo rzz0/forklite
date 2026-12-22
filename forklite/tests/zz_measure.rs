@@ -1,7 +1,6 @@
 //! Measurement only, never to be merged: what one call holds and writes, by
 //! `temp_store`. It fails on purpose at its end, so that a CI runner prints
 //! the table.
-#![allow(unsafe_code)]
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
