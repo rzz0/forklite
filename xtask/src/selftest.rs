@@ -88,6 +88,9 @@ const GATE_NEEDS: &[&str] =
 /// Without `--locked`, unlike the step of `cargo xtask deny`: the lock file
 /// of the copy has to follow the planted dependency for the check to see it.
 const DENY_SOURCES: &[&str] = &["cargo", "deny", "check", "sources"];
+/// The same for the lock file of the Python extension.
+const DENY_SOURCES_PYTHON: &[&str] =
+    &["cargo", "deny", "--manifest-path", "python/Cargo.toml", "check", "sources"];
 /// The guard of pull requests, on the commits after [`SOUND`].
 const GUARD_PR: &[&str] = &["cargo", "xtask", "guard-pr"];
 
@@ -243,6 +246,20 @@ pub const CASES: &[Case] = &[
         steps::PYTHON_CLIPPY,
         &["used `unwrap()` on an `Option` value", "could not compile `forklite-python`"],
     ),
+    case(
+        "an `unsafe` block in the Python extension, with the lint switched off above it",
+        "python/src/lib.rs",
+        Plant::Append(
+            "\n#[allow(unsafe_code)]\npub fn planted_unsafe(p: *const u8) -> u8 {\n    \
+             // SAFETY: planted.\n    unsafe { *p }\n}\n",
+        ),
+        POLICY,
+        &[
+            "unsafe_is_written_only_in_the_listed_files ... FAILED",
+            "the_lint_is_named_only_where_it_is_set ... FAILED",
+            "python/src/lib.rs: 1",
+        ],
+    ),
     // The public surface and the format.
     case(
         "a public method of `Db` made private",
@@ -275,6 +292,13 @@ pub const CASES: &[Case] = &[
         Plant::GitDependency,
         CLIPPY_LIB,
         &["Cargo.lock because --locked was passed"],
+    ),
+    case(
+        "a dependency of the Python extension taken from a git repository",
+        "python/Cargo.toml",
+        Plant::GitDependency,
+        DENY_SOURCES_PYTHON,
+        &["source-not-allowed"],
     ),
     // The gate.
     case(
@@ -577,7 +601,7 @@ pub fn run(root: &Path, filter: Option<&str>) -> Result<bool, String> {
 
     // The version of cargo-deny that the `deny` command uses, installed the
     // way that command installs it.
-    if checks.contains(&DENY_SOURCES) {
+    if checks.contains(&DENY_SOURCES) || checks.contains(&DENY_SOURCES_PYTHON) {
         let install = steps::all()
             .into_iter()
             .find_map(|step| match step.action {

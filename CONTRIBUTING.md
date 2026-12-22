@@ -32,9 +32,9 @@ recipes of their own and run for every pull request too: `just msrv`,
 `just miri`, `just asan`, `just tsan` and `just deny`. rustup installs the
 toolchain each of the first four needs. The two sanitizers run on Linux
 x86-64 only, and say so elsewhere instead of passing. `just deny` holds every
-crate in `Cargo.lock` to `deny.toml`: no known advisory, a licence on the
-list, crates.io as the only source, one version of each crate. It needs the
-network, and its first run compiles cargo-deny.
+crate in `Cargo.lock` and in `python/Cargo.lock` to `deny.toml`: no known
+advisory, a licence on the list, crates.io as the only source, one version
+of each crate. It needs the network, and its first run compiles cargo-deny.
 
 `just python` (`cargo xtask python`) checks the Python package of `python/`,
 on Linux and Windows for every pull request. It formats and lints the

@@ -579,6 +579,26 @@ pub fn all() -> Vec<Step> {
             modes: &[Mode::Deny],
         },
         Step {
+            // The Python extension is a crate outside the workspace, with a
+            // lock file of its own and crates the workspace does not have.
+            // The same rules: cargo-deny finds `deny.toml` in the directory
+            // above the manifest.
+            name: "deny-python",
+            action: command(&[
+                "cargo",
+                "deny",
+                "--manifest-path",
+                "python/Cargo.toml",
+                "--locked",
+                "check",
+                "advisories",
+                "bans",
+                "licenses",
+                "sources",
+            ]),
+            modes: &[Mode::Deny],
+        },
+        Step {
             // Does nothing when this version is already installed. A first
             // install compiles the tool, which takes minutes.
             name: "mutants-tool",
