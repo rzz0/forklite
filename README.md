@@ -324,7 +324,9 @@ snapshots used before and will use after. Three things follow:
   plans differ, results do not).
 - Connection reuse was tested with the SQLite that `rusqlite` bundles
   (3.55), and part of what it relies on is how SQLite behaves, not what it
-  documents. Rerun the tests after any SQLite upgrade.
+  documents. On any other SQLite version, such as a system library linked in
+  place of the bundled one, creating a database fails with
+  `Error::UnsupportedSqlite`.
 
 ## Related work
 

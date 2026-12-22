@@ -237,7 +237,9 @@ impl Fault {
 /// With the feature, `FORKLITE_CACHE_RESET` (`fcntl`, `counter`, `none`) and
 /// `FORKLITE_SCHEMA_IDENTITY` (`lineage`, `cookie`, `reload`, `unique`,
 /// `unique-checked`, `hash`, `lineage-reload`) change the defaults for a
-/// whole process.
+/// whole process, and `FORKLITE_ANY_SQLITE=1` makes the default of
+/// `Options::linked_sqlite` a tested version, which takes the check of the
+/// SQLite version out of the way.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Experiment {
@@ -253,11 +255,7 @@ impl Default for Experiment {
 
     #[cfg(feature = "experimental")]
     fn default() -> Self {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "the one place that reads the environment, compiled only with `experimental`"
-        )]
-        let var = |name: &str| std::env::var(name).unwrap_or_default();
+        let var = environment;
         Experiment {
             cache_reset: match var("FORKLITE_CACHE_RESET").as_str() {
                 "counter" => CacheReset::Counter,
@@ -275,6 +273,34 @@ impl Default for Experiment {
             },
         }
     }
+}
+
+/// The value of an environment variable, empty when it is not set.
+#[cfg(feature = "experimental")]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the one place that reads the environment, compiled only with `experimental`"
+)]
+fn environment(name: &str) -> String {
+    std::env::var(name).unwrap_or_default()
+}
+
+/// The SQLite versions connection reuse was tested with, as
+/// `sqlite3_libversion_number` writes them: every patch release of 3.55.
+///
+/// Part of what reuse relies on is how SQLite behaves and not what it
+/// documents (docs/correctness.md, assumptions A1 to A3), so a version the
+/// tests did not run on is refused.
+const TESTED_SQLITE: std::ops::RangeInclusive<i32> = 3_055_000..=3_055_999;
+
+/// `3055001` as `3.55.1`.
+fn sqlite_version_text(number: i32) -> String {
+    format!("{}.{}.{}", number / 1_000_000, number / 1_000 % 1_000, number % 1_000)
+}
+
+/// `Ok` when `linked` is a version the tests ran on.
+fn check_sqlite_version(linked: i32) -> Result<(), Error> {
+    if TESTED_SQLITE.contains(&linked) { Ok(()) } else { Err(Error::UnsupportedSqlite { linked }) }
 }
 
 fn schema_cookie(table: &PageTable) -> u32 {
@@ -315,6 +341,14 @@ pub struct Options {
     #[cfg(feature = "experimental")]
     #[doc(hidden)]
     pub fault: Fault,
+    /// The SQLite version to check in place of the one linked into the
+    /// process, as `sqlite3_libversion_number` writes it; `None` checks the
+    /// linked one. For testing the check, and for running the tests on a
+    /// SQLite that is not accepted yet. Present only with the cargo feature
+    /// `experimental`.
+    #[cfg(feature = "experimental")]
+    #[doc(hidden)]
+    pub linked_sqlite: Option<i32>,
 }
 
 impl Options {
@@ -347,6 +381,20 @@ impl Options {
     fn has(&self, fault: Fault) -> bool {
         self.fault() == fault
     }
+
+    /// The version the check of the SQLite version is made on: the linked
+    /// one, unless the crate was built with the `experimental` feature and
+    /// the options name another.
+    fn sqlite_version(&self) -> i32 {
+        #[cfg(feature = "experimental")]
+        {
+            self.linked_sqlite.unwrap_or_else(rusqlite::version_number)
+        }
+        #[cfg(not(feature = "experimental"))]
+        {
+            rusqlite::version_number()
+        }
+    }
 }
 
 impl Default for Options {
@@ -360,6 +408,11 @@ impl Default for Options {
             experiment: Experiment::default(),
             #[cfg(feature = "experimental")]
             fault: Fault::None,
+            #[cfg(feature = "experimental")]
+            linked_sqlite: match environment("FORKLITE_ANY_SQLITE").as_str() {
+                "" | "0" => None,
+                _ => Some(*TESTED_SQLITE.start()),
+            },
         }
     }
 }
@@ -373,6 +426,7 @@ impl fmt::Debug for Options {
             .field("on_connect", &self.on_connect.as_ref().map(|_| "set"))
             .field("experiment", &self.experiment())
             .field("fault", &self.fault())
+            .field("sqlite_version", &self.sqlite_version())
             .finish()
     }
 }
@@ -408,7 +462,11 @@ pub struct ForkStats {
 }
 
 /// What can go wrong in this crate.
+///
+/// More variants may be added in a minor version, so a `match` on this type
+/// needs a wildcard arm.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum Error {
     /// SQLite or `rusqlite` reported an error.
     Sqlite(rusqlite::Error),
@@ -420,6 +478,19 @@ pub enum Error {
     TooLarge,
     /// Reading or writing a database file failed.
     Io(std::io::Error),
+    /// The SQLite linked into the process is not a version this release was
+    /// tested with, so no database is created.
+    ///
+    /// Connection reuse relies in part on behaviour SQLite does not
+    /// document, which the tests establish version by version. The SQLite
+    /// that `rusqlite` bundles at the version this crate asks for is always
+    /// accepted. A system SQLite linked in its place, or a later
+    /// `libsqlite3-sys`, may not be.
+    UnsupportedSqlite {
+        /// The version found, as `sqlite3_libversion_number` writes it:
+        /// `3055000` is 3.55.0.
+        linked: i32,
+    },
 }
 
 impl fmt::Display for Error {
@@ -432,6 +503,14 @@ impl fmt::Display for Error {
             Error::InvalidImage(why) => write!(f, "invalid database image: {why}"),
             Error::TooLarge => write!(f, "database exceeds the maximum size of 512 GiB"),
             Error::Io(e) => write!(f, "io: {e}"),
+            Error::UnsupportedSqlite { linked } => write!(
+                f,
+                "SQLite {} is linked into the process; this version of forklite was tested \
+                 with SQLite {} to {} and creates no database on any other",
+                sqlite_version_text(*linked),
+                sqlite_version_text(*TESTED_SQLITE.start()),
+                sqlite_version_text(*TESTED_SQLITE.end()),
+            ),
         }
     }
 }
@@ -768,6 +847,7 @@ impl Db {
     }
 
     fn with_table(mut table: PageTable, opts: Options) -> Result<Db, Error> {
+        check_sqlite_version(opts.sqlite_version())?;
         vfs::register().map_err(|rc| {
             Error::Sqlite(rusqlite::Error::SqliteFailure(
                 ffi::Error::new(rc),

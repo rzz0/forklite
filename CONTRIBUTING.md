@@ -190,8 +190,17 @@ compares, some of them incorrect on purpose, are behind the cargo feature
 
 Connection reuse depends in part on behaviour SQLite does not document: when
 it keeps a parsed schema and when it reads the file again
-([docs/correctness.md](docs/correctness.md), assumptions A1 to A3). After
-changing the `rusqlite` or `libsqlite3-sys` version, run every suite above.
+([docs/correctness.md](docs/correctness.md), assumptions A1 to A3). The
+library therefore accepts only the SQLite versions in `TESTED_SQLITE`
+(`forklite/src/db.rs`) and fails with `Error::UnsupportedSqlite` on any
+other. To accept a new version:
+
+1. Run every suite above against it, the longer runs included. With the
+   cargo feature `experimental`, which the tests turn on,
+   `FORKLITE_ANY_SQLITE=1` takes the version check out of the way.
+2. If every cell of the matrix is as recorded, widen `TESTED_SQLITE` and say
+   so in the changelog. If a cell moved, that is a finding: write it up in
+   `docs/correctness.md` before deciding anything.
 
 ## Benchmarks
 

@@ -100,6 +100,17 @@ file, and the VFS answered the next such read with a value that cannot match.
 That way rests on how the pager is written and not on anything SQLite
 documents, so it is now only one of the variants the test matrix compares.
 
+**Tested SQLite versions only.** The file control removes the dependence on
+the pager. What remains is in the next paragraph and in
+[correctness.md](correctness.md): when SQLite keeps a parsed schema and when
+it reads the file again are observed behaviour, established by tests on the
+versions they ran on. So a database is created only if the SQLite linked into
+the process is one of those versions (every patch release of 3.55 in this
+release); otherwise creation fails with `Error::UnsupportedSqlite`. The
+SQLite that `rusqlite` bundles at the version this crate asks for is in
+range. The check matters for a build that links a system SQLite or a later
+`libsqlite3-sys`.
+
 **Schema.** Dropping the page cache does not make SQLite parse the schema
 again; it keeps the schema it parsed until it sees another schema cookie, and
 sibling branches that each changed the schema once carry the same cookie.
