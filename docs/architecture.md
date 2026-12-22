@@ -65,6 +65,17 @@ connections run with `journal_mode=MEMORY`, `synchronous=OFF` and
   Existing snapshots and forks keep their own roots, so no connection ever
   sees a root change underneath it.
 
+`Snapshot::diff` says what differs between two snapshots: the rows of
+`sqlite_schema`, and for each table the rows inserted, deleted and updated,
+by key (`forklite/src/diff.rs`). It opens a connection of its own on the
+first snapshot, attaches the second to it as a second file of the VFS, and
+compares table with table in SQL, so SQLite does the reading and the cost
+follows the size of the tables. A table with a rowid is compared by rowid
+and a table without one by its primary key, as SQLite's `sqldiff` does
+unless told otherwise; tables are matched by name, and one that is new or
+whose statement changed is given whole. It is hidden from the documentation
+and not part of the stable API.
+
 In a search, a tree node is a `Snapshot`. Expanding a node is
 `snapshot.apply(..)`, pruning is dropping it, and choosing the winner is
 `db.promote(..)`. Connections in use equal the number of worker threads, not
@@ -148,6 +159,7 @@ cannot detect it.
 | `tests/model_concurrent.rs` | eight threads, each deriving children from shared snapshots through `apply` and through forks and checking them, and the parent again, against its own copy of a twin; the first turns all on one snapshot, with pools of 0, 1, 3 and 16 connections; then the same run on the library with a mechanism taken away, which has to fail. Runs under ThreadSanitizer in CI |
 | `tests/faults.rs` | the cases of `tests/model.rs`, drawn from a fixed seed, on the library with one mechanism taken away at a time: the cache reset, the schema identity, the clean-connection check, the rowid reset, the unbinding of an idle connection, the `expected` of `compare_and_promote`, the new schema id after a schema change in `apply` and in a fork, the refusal to freeze a fork in a write transaction. Each must fail within a fixed number of cases, and with nothing taken away the same cases pass |
 | `tests/cost.rs` | what operations cost, on counters and at two database sizes with the same bounds: a head, a clone and a fork allocate nothing; a read leaves nothing behind; a one-row step costs at most two pages and two paths of the page tree, a ten-row step eleven; a read 300 steps from the base reads the pages a read one step from it does; a thousand steps and reads open no connection, and neither do a thousand transactions that were handed out, committed or abandoned; a schema change opens one; a thousand live snapshots cost what they changed and nothing once dropped. With connections opened on every call, or left bound while idle, or with an abandoned transaction that is not rolled back, it fails. Needs the cargo feature `probe` |
+| `tests/diff.rs` | `Snapshot::diff` on pairs of snapshots of random trees, a parent and its child and any two, against two things that do not share its code: the diff applied to a stock copy of the first snapshot's twin gives what the second's twin holds, schema and rows and rowids, and back; and the twins compared by `EXCEPT` in stock SQLite give the same rows and keys. The trees start from tables of the three shapes with rows and grow by the SQL of `tests/common/mod.rs`, with `VACUUM` now and then. Cases written by hand for what that SQL does not write: a value that changed type, case under a collation, or to `NULL`; names that need quotes; a column called `rowid`; a table that hides its rowid, which is refused. 64 trees in the long run |
 | `tests/schema_reuse.rs` | trees of branches whose schemas diverge, compared node by node with independent copies: statement results, schema rows, table contents, `PRAGMA integrity_check`; pools of 0, 1 and 16 |
 | `tests/pool.rs`, `promotion.rs`, `stress.rs`, `leak.rs`, `smoke.rs` | pool rules, head promotion, 12-thread stress, live-object counters back to zero, API basics |
 | unit tests in `page_table.rs` | the tree against a plain vector model, with every page whose bytes differ between two files among the pages `changed_pages` lists; how many nodes that walk looks into, counted; also run under Miri, the random cases fewer and shorter there |

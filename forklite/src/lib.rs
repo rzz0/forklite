@@ -63,6 +63,7 @@
 )]
 
 mod db;
+mod diff;
 mod ffi;
 pub mod page_table;
 #[doc(hidden)]
@@ -75,9 +76,12 @@ pub use db::{CacheReset, Experiment, Fault, SchemaIdentity};
 // stable API.
 #[doc(hidden)]
 pub use db::OpenTransaction;
+// What `Snapshot::diff` answers. Not part of the stable API.
 pub use db::{
     ConnectHook, Db, Error, Fork, ForkId, ForkStats, HeadMoved, Options, Snapshot, Stats,
 };
+#[doc(hidden)]
+pub use diff::{Diff, DiffRow, SchemaRow, TableDiff};
 pub use rusqlite;
 
 /// Compiles and runs the Rust examples in the README as tests. The manifest
