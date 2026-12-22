@@ -1,6 +1,9 @@
 [workspace]
 resolver = "3"
 members = ["forklite", "bench", "xtask"]
+# The Python extension has a manifest and a lock file of its own: it needs a
+# Python when it is built, which the Rust workspace should not.
+exclude = ["python"]
 
 [workspace.package]
 edition = "2024"
