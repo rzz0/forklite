@@ -6,7 +6,7 @@
 //! together in three ways:
 //!
 //! - **Nothing is missing.** The action codes are read from the header of
-//!   the SQLite that is bundled, and the functions from the engine itself.
+//!   the SQLite that is linked, and the functions from the engine itself.
 //!   One that has no line here fails the test: a new code or function is
 //!   refused by the library until somebody decides what it is, and this is
 //!   where that somebody finds out.
@@ -27,7 +27,7 @@
 //! the pool whatever its call was refused.
 
 use std::collections::BTreeSet;
-use std::process::Command;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -262,28 +262,55 @@ const MORE: &[(&str, Least)] = &[
     ("CREATE TABLE temp.n(a)", Least::Never),
 ];
 
-/// `sqlite3.h` of the SQLite that `libsqlite3-sys` bundles, found where
-/// cargo keeps the crate.
-fn bundled_header() -> String {
-    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
-    let out = Command::new(cargo)
-        .args(["metadata", "--format-version", "1", "--offline"])
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .output()
-        .expect("cargo metadata runs");
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    let metadata = String::from_utf8(out.stdout).unwrap();
-    // The manifest of each package is a string of its own; this is JSON,
-    // where a backslash of a Windows path is written twice.
-    let manifest = metadata
-        .split("\"manifest_path\":\"")
-        .skip(1)
-        .filter_map(|rest| rest.split('"').next())
-        .map(|path| path.replace("\\\\", "/"))
-        .find(|path| path.contains("/libsqlite3-sys-"))
-        .expect("libsqlite3-sys is a dependency");
-    let header = manifest.replace("Cargo.toml", "sqlite3/sqlite3.h");
-    std::fs::read_to_string(&header).unwrap_or_else(|why| panic!("{header}: {why}"))
+/// The directories of `dir`, or none when it cannot be read.
+fn directories(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+    entries.filter_map(Result::ok).map(|entry| entry.path()).filter(|path| path.is_dir()).collect()
+}
+
+/// `sqlite3.h` of the SQLite these tests are linked with.
+///
+/// The bundled SQLite has its header in the source of `libsqlite3-sys`,
+/// which cargo keeps under its home, and a SQLite that pkg-config found has
+/// it beside the library. Cargo is not asked where the crate is: `cargo
+/// metadata` wants every package of the lock file on disk, those of other
+/// platforms too, and a machine that built only for itself does not have
+/// them. The header that names the version of the engine is the engine's.
+fn header_of_the_engine() -> String {
+    let mut places = Vec::new();
+    let home = std::env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::home_dir().map(|home| home.join(".cargo")));
+    if let Some(home) = home {
+        for registry in directories(&home.join("registry").join("src")) {
+            for package in directories(&registry) {
+                let name = package.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+                if name.starts_with("libsqlite3-sys-") {
+                    places.push(package.join("sqlite3").join("sqlite3.h"));
+                }
+            }
+        }
+    }
+    for dir in std::env::var_os("PKG_CONFIG_PATH").iter().flat_map(std::env::split_paths) {
+        // `<prefix>/lib/pkgconfig`, with the header in `<prefix>/include`.
+        if let Some(prefix) = dir.parent().and_then(Path::parent) {
+            places.push(prefix.join("include").join("sqlite3.h"));
+        }
+    }
+    let version = format!("\"{}\"", forklite::rusqlite::version());
+    let of_the_engine = |text: &str| {
+        text.lines().any(|line| {
+            let mut words = line.split_whitespace();
+            words.next() == Some("#define")
+                && words.next() == Some("SQLITE_VERSION")
+                && words.next() == Some(version.as_str())
+        })
+    };
+    places
+        .iter()
+        .filter_map(|place| std::fs::read_to_string(place).ok())
+        .find(|text| of_the_engine(text))
+        .unwrap_or_else(|| panic!("no sqlite3.h of SQLite {version} among {places:?}"))
 }
 
 /// The action codes the header defines, name and number.
@@ -303,8 +330,8 @@ fn codes_of(header: &str) -> BTreeSet<(String, i32)> {
 }
 
 #[test]
-fn every_action_code_of_the_bundled_header_has_a_line() {
-    let header = codes_of(&bundled_header());
+fn every_action_code_of_the_header_has_a_line() {
+    let header = codes_of(&header_of_the_engine());
     let lines: BTreeSet<(String, i32)> =
         ACTIONS.iter().map(|line| (line.name.to_owned(), line.code)).collect();
     assert_eq!(lines.len(), ACTIONS.len(), "a code has two lines");
@@ -732,7 +759,7 @@ const PRAGMAS_THAT_READ: &[&str] = &[
 const REFUSED_PRAGMAS: &[&str] = &[
     "analysis_limit", "auto_vacuum", "automatic_index", "busy_timeout", "cache_size",
     "cache_spill", "case_sensitive_like", "cell_size_check", "checkpoint_fullfsync",
-    "compile_options", "count_changes", "data_store_directory", "database_list",
+    "compile_options", "count_changes", "database_list",
     "default_cache_size", "defer_foreign_keys", "empty_result_callbacks", "full_column_names",
     "fullfsync", "function_list", "hard_heap_limit", "ignore_check_constraints",
     "incremental_vacuum", "integrity_check", "journal_mode", "journal_size_limit",
@@ -741,6 +768,15 @@ const REFUSED_PRAGMAS: &[&str] = &[
     "secure_delete", "short_column_names", "shrink_memory", "soft_heap_limit", "synchronous",
     "temp_store", "temp_store_directory", "threads", "trusted_schema", "wal_autocheckpoint",
     "wal_checkpoint", "writable_schema",
+];
+
+/// Pragmas that SQLite has on one platform only, each about a place of the
+/// host. Refused where they are.
+const REFUSED_PRAGMAS_OF_ONE_PLATFORM: &[&str] = &[
+    // Windows.
+    "data_store_directory",
+    // macOS.
+    "lock_proxy_file",
 ];
 
 #[test]
@@ -765,7 +801,8 @@ fn every_pragma_of_the_engine_is_allowed_or_refused_on_purpose() {
     for name in &engine {
         let asks = PRAGMAS_THAT_ASK.contains(&name.as_str());
         let reads = PRAGMAS_THAT_READ.contains(&name.as_str());
-        let never = REFUSED_PRAGMAS.contains(&name.as_str());
+        let never = REFUSED_PRAGMAS.contains(&name.as_str())
+            || REFUSED_PRAGMAS_OF_ONE_PLATFORM.contains(&name.as_str());
         if u8::from(asks) + u8::from(reads) + u8::from(never) != 1 {
             unknown.push(name.clone());
             continue;
@@ -782,9 +819,13 @@ fn every_pragma_of_the_engine_is_allowed_or_refused_on_purpose() {
         "the engine has pragmas that are in none of the three lists of this file, or in two: \
          {unknown:?}. The library refuses them; decide what each is, here and in src/policy.rs"
     );
-    for name in PRAGMAS_THAT_ASK.iter().chain(PRAGMAS_THAT_READ).chain(REFUSED_PRAGMAS) {
-        assert!(engine.iter().any(|known| known == name), "the engine has no pragma {name}");
-    }
+    let gone: Vec<_> = PRAGMAS_THAT_ASK
+        .iter()
+        .chain(PRAGMAS_THAT_READ)
+        .chain(REFUSED_PRAGMAS)
+        .filter(|name| !engine.iter().any(|known| known == *name))
+        .collect();
+    assert!(gone.is_empty(), "the engine has no pragma of these names: {gone:?}");
 }
 
 // ---------------------------------------------------------------------
@@ -903,6 +944,17 @@ const REFUSED_FUNCTIONS: &[(&str, &str)] = &[
     ("rtreenode", "reads a node of a tree it is given as bytes"),
 ];
 
+/// Functions the bundled SQLite is built without and another build has:
+/// those of mathematics and the percentiles. The library names the functions
+/// it allows, so these are refused where they are.
+#[rustfmt::skip]
+const REFUSED_FUNCTIONS_OF_OTHER_BUILDS: &[&str] = &[
+    "acos", "acosh", "asin", "asinh", "atan", "atan2", "atanh", "ceil", "ceiling", "cos", "cosh",
+    "degrees", "exp", "floor", "ln", "log", "log10", "log2", "median", "mod", "percentile",
+    "percentile_cont", "percentile_disc", "pi", "pow", "power", "radians", "sin", "sinh", "sqrt",
+    "tan", "tanh", "trunc",
+];
+
 /// Every function the engine has, with a number of arguments it takes;
 /// negative for one that takes any number.
 fn functions_of_the_engine() -> Vec<(String, i64)> {
@@ -933,7 +985,8 @@ fn every_function_of_the_engine_is_allowed_or_refused_on_purpose() {
     let mut compiled = 0;
     for (name, arguments) in &engine {
         let allowed = FUNCTIONS.contains(&name.as_str());
-        let refused = REFUSED_FUNCTIONS.iter().any(|(refused, _)| refused == name);
+        let refused = REFUSED_FUNCTIONS.iter().any(|(refused, _)| refused == name)
+            || REFUSED_FUNCTIONS_OF_OTHER_BUILDS.contains(&name.as_str());
         assert!(!(allowed && refused), "{name} is in both lists");
         if !allowed && !refused {
             unknown.push(name.clone());
@@ -954,9 +1007,12 @@ fn every_function_of_the_engine_is_allowed_or_refused_on_purpose() {
          library refuses them; decide what each is, here and in src/policy.rs"
     );
     let known: BTreeSet<&str> = engine.iter().map(|(name, _)| name.as_str()).collect();
-    for name in FUNCTIONS.iter().chain(REFUSED_FUNCTIONS.iter().map(|(name, _)| name)) {
-        assert!(known.contains(name), "{name} is listed and the engine has no such function");
-    }
+    let gone: Vec<_> = FUNCTIONS
+        .iter()
+        .chain(REFUSED_FUNCTIONS.iter().map(|(name, _)| name))
+        .filter(|name| !known.contains(*name))
+        .collect();
+    assert!(gone.is_empty(), "the engine has no function of these names: {gone:?}");
     // Most calls compile whole, so "not refused" is not "failed some other way".
     assert!(compiled * 10 >= FUNCTIONS.len() * 7, "{compiled} of {} compiled", FUNCTIONS.len());
 }
