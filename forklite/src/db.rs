@@ -435,8 +435,13 @@ impl fmt::Debug for Options {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct ForkId(u64);
 
-/// Process-wide memory numbers plus this database's promotion count.
+/// Process-wide memory numbers, plus this database's promotion count and
+/// what its connection pool has done.
+///
+/// More fields may be added in a minor version, so this type cannot be
+/// built or matched field by field outside the crate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Stats {
     /// 4 KiB pages allocated in this process, across every database.
     pub live_pages: usize,
@@ -448,10 +453,26 @@ pub struct Stats {
     pub promotions: u64,
     /// Idle connections waiting in this database's pool.
     pub pooled_connections: usize,
+    /// Times a pooled call on this database ([`Snapshot::apply`],
+    /// [`Snapshot::read`]) had to open a new connection.
+    pub pool_opened: u64,
+    /// Times a pooled call on this database was served by an idle
+    /// connection. Next to `pool_opened` this shows whether the pool helps.
+    pub pool_reused: u64,
+    /// Times a connection of this database was closed because it was unfit
+    /// for reuse: a call left it with temporary objects, an attached
+    /// database, an open transaction or a held lock, a `read` changed the
+    /// schema, or SQLite did not purge its cache. A connection closed
+    /// because the pool was full, or has no room at all, is not counted.
+    pub pool_discarded: u64,
 }
 
 /// Memory a fork owns exclusively, which dropping it would free.
+///
+/// More fields may be added in a minor version, so this type cannot be
+/// built or matched field by field outside the crate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ForkStats {
     /// Pages no snapshot or other fork shares.
     pub unique_pages: usize,
@@ -677,6 +698,23 @@ impl Lease {
 struct Pool {
     idle: Mutex<Vec<Lease>>,
     capacity: usize,
+    /// What `Stats` reports: connections opened for a pooled call, pooled
+    /// calls served by an idle connection, connections closed as unfit.
+    opened: AtomicU64,
+    reused: AtomicU64,
+    discarded: AtomicU64,
+}
+
+impl Pool {
+    fn new(capacity: usize) -> Pool {
+        Pool {
+            idle: Mutex::new(Vec::new()),
+            capacity,
+            opened: AtomicU64::new(0),
+            reused: AtomicU64::new(0),
+            discarded: AtomicU64::new(0),
+        }
+    }
 }
 
 struct Shared {
@@ -726,6 +764,7 @@ impl Shared {
                     // The cache may still hold pages of the snapshot this
                     // connection served before. Returning here drops the
                     // lease, which closes the connection.
+                    self.pool.discarded.fetch_add(1, Ordering::Relaxed);
                     return Err(Error::Sqlite(rusqlite::Error::SqliteFailure(
                         ffi::Error::new(rc),
                         Some(PURGE_REFUSED.to_owned()),
@@ -748,9 +787,11 @@ impl Shared {
             if !self.opts.has(Fault::StaleRowid) {
                 raw::clear_last_insert_rowid(&lease.conn);
             }
+            self.pool.reused.fetch_add(1, Ordering::Relaxed);
             return Ok(lease);
         }
         let (conn, file, _) = open_connection(snapshot.table.clone(), &self.opts)?;
+        self.pool.opened.fetch_add(1, Ordering::Relaxed);
         Ok(Lease {
             conn,
             file,
@@ -766,12 +807,14 @@ impl Shared {
             return;
         }
         if !self.opts.has(Fault::DirtyConnection) && !lease.is_reusable() {
+            self.pool.discarded.fetch_add(1, Ordering::Relaxed);
             return;
         }
         // A `read` closure may have changed the schema; `apply` records such
         // a change in `freeze`. The connection then no longer matches the
         // schema id it is filed under.
         if schema_cookie(&lease.file.table.lock()) != lease.cookie {
+            self.pool.discarded.fetch_add(1, Ordering::Relaxed);
             return;
         }
         // An idle connection must not keep any snapshot's pages alive. Its
@@ -854,7 +897,7 @@ impl Db {
                 Some("could not register the forklite VFS".to_owned()),
             ))
         })?;
-        let pool = Pool { idle: Mutex::new(Vec::new()), capacity: opts.pool_size };
+        let pool = Pool::new(opts.pool_size);
         let schema_id = match opts.experiment().schema_identity {
             SchemaIdentity::ContentHash => {
                 let (conn, _file, _id) = open_connection(table.clone(), &opts)?;
@@ -932,6 +975,9 @@ impl Db {
             live_forks: LIVE_FORKS.load(Ordering::Relaxed),
             promotions: self.inner.promotions.load(Ordering::Relaxed),
             pooled_connections: self.inner.shared.pool.idle.lock().len(),
+            pool_opened: self.inner.shared.pool.opened.load(Ordering::Relaxed),
+            pool_reused: self.inner.shared.pool.reused.load(Ordering::Relaxed),
+            pool_discarded: self.inner.shared.pool.discarded.load(Ordering::Relaxed),
         }
     }
 }

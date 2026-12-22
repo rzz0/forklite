@@ -46,8 +46,10 @@ fn a_refused_purge_is_an_error_and_closes_the_connection() -> Result<(), Error> 
         }
         other => panic!("not SQLite's result code: {other:?}"),
     }
-    // The connection was closed, not returned.
-    assert_eq!(db.stats().pooled_connections, 0);
+    // The connection was closed, not returned, and the pool says so.
+    let stats = db.stats();
+    assert_eq!(stats.pooled_connections, 0);
+    assert_eq!((stats.pool_opened, stats.pool_reused, stats.pool_discarded), (1, 0, 1));
 
     // The call after that opens a connection of its own and answers right:
     // the refused update changed nothing.

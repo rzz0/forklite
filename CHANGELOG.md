@@ -17,6 +17,11 @@ moving to a new major version of `rusqlite` counts as a breaking change.
   is not a version this release was tested with (every patch release of
   3.55). The bundled SQLite is one of them; a system SQLite or a later
   `libsqlite3-sys` may not be.
+- **Breaking:** `Stats` and `ForkStats` are now `#[non_exhaustive]`: they can
+  be read field by field, and cannot be built or matched in full outside the
+  crate.
+- `Stats` has three new fields that say what the connection pool of a
+  database did: `pool_opened`, `pool_reused` and `pool_discarded`.
 - Tests: every cell of the variant matrix is compared with its record on each
   run, and the long differential run takes its first seed from
   `FORKLITE_FIRST_SEED`.
