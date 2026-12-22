@@ -535,6 +535,55 @@ fn what_is_temporary_is_counted_and_only_under_a_quota_is_it_in_files() {
     assert!(!run(Call::Apply, &head, &twin, &[EVERY_ROW.to_owned()]).refused);
 }
 
+/// With worker threads SQLite's sorter writes its runs from several threads
+/// at once, each to a file of its own. The files charge to one quota, and
+/// two of them must not both take its last page.
+///
+/// Only a trusted call can ask for worker threads: a policy sets their
+/// limit to none and refuses the pragma.
+#[test]
+fn a_sort_on_worker_threads_stays_within_the_quota() {
+    let _alone = alone();
+    let image = image();
+    let seeded = held(&twin());
+    for (quota, threads) in [(64_u64, 4), (64, 8), (512, 8)] {
+        for round in 0..30 {
+            let (db, head) = open(&image, options(Some(quota), 8, Policy::Trusted));
+            let (before, fresh) = (live_pages(), db.stats());
+            let (sorted, most) = watching(|| {
+                head.read(|conn| {
+                    conn.execute_batch(&format!("PRAGMA threads={threads}"))?;
+                    let mut stmt = conn.prepare(BIG_SORT)?;
+                    let mut rows = stmt.query([])?;
+                    while rows.next()?.is_some() {}
+                    Ok(())
+                })
+            });
+            let what = format!("quota {quota}, {threads} threads, round {round}");
+            assert!(sorted.is_err_and(full), "{what}: the sort does not fit");
+            let over = u64::try_from(most.saturating_sub(before)).unwrap();
+            assert!(over <= quota, "{what}: {over} pages alive beyond the snapshot");
+            let stats = db.stats();
+            assert_eq!(stats.quota_peak_pages, quota, "{what}");
+            assert_eq!(stats.quota_refused, 1, "{what}");
+            assert_eq!(live_pages(), before, "{what}: the files of the sort are closed");
+            connection_is_accounted_for(&db, fresh);
+            // The snapshot is what it was, and the next call is served.
+            assert_eq!(held_by(&head), seeded, "{what}");
+            let rows: i64 = head
+                .read(|conn| conn.query_row("SELECT count(*) FROM t", [], |r| r.get(0)))
+                .unwrap();
+            assert_eq!(rows, 4000, "{what}");
+        }
+    }
+    // The pragma is what a policy refuses.
+    for policy in [Policy::ReadOnly, Policy::Dml, Policy::DmlDdl] {
+        let (_db, head) = open(&image, options(Some(64), 8, policy));
+        let asked = head.read(|conn| conn.execute_batch("PRAGMA threads=4"));
+        assert!(asked.is_err_and(|e| is_denied(&e)), "{policy:?} lets a call ask for threads");
+    }
+}
+
 #[test]
 fn savepoints_are_refused_under_a_quota_and_only_there() {
     let _alone = alone();
