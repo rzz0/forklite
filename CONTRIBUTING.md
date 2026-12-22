@@ -24,10 +24,11 @@ its exit code and time, and the end of the output of any that failed.
 `just evidence` prints that file. The steps are listed in
 `xtask/src/steps.rs`, and the full run needs `tar`.
 
-CI runs `just evidence` on Linux and Windows for every pull request. Nothing
-runs on macOS now: GitHub's hosted macOS runners were assigned to few of the
-runs, and a job that waits for one fails without having run. A change that
-breaks only macOS is not found by CI. Five more checks have
+CI runs `just evidence` on Linux and Windows for every pull request. No job
+a merge waits for runs on macOS now: GitHub's hosted macOS runners were
+assigned to few of the runs, and a job that waits for one fails without
+having run. The tests of the library do not run on macOS at all, so a change
+that breaks them only there is not found by CI. Five more checks have
 recipes of their own and run for every pull request too: `just msrv`,
 `just miri`, `just asan`, `just tsan` and `just deny`. rustup installs the
 toolchain each of the first four needs. The two sanitizers run on Linux
@@ -45,6 +46,13 @@ wheel and not of the source tree. It needs a Python from 3.11 on, and the
 network: maturin and pytest are installed in that environment, each at the
 version `xtask/src/steps.rs` names. To work on the bindings by hand,
 `maturin develop` in `python/` builds the extension in place.
+
+The same command runs on Linux x86-64 and arm64, Windows x86-64 and macOS
+arm64 every week and on a pull request that changes what a wheel is built
+from (`.github/workflows/wheels.yml`). Each wheel that passed its tests is
+kept as an artifact of the run. Nothing is published, and no merge waits for
+any of the four jobs. The macOS one is the only job on macOS, and it fails
+without having run when no runner is assigned.
 
 A job named `gate` succeeds only when every other job did.
 
