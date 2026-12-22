@@ -346,7 +346,9 @@ closed, so the call after it is counted as any other.
 database, the highest peak one call reached (`quota_peak_pages`), the pages
 written, each counted every time (`quota_written_pages`), and the calls in
 which a write was refused (`quota_refused`). The second is there to size a
-quota from a workload. The quota does not read it.
+quota from a workload. The quota does not read it. It counts what reached a
+file: of a write that was refused, the pages before the one there was no
+room for, and what the rollback after it wrote back.
 
 Measured on a table of 4,000 rows in 269 pages (`tests/quota.rs`):
 
