@@ -106,6 +106,12 @@ struct Measured {
     opened_by_transactions: u64,
     /// Connections opened by the schema change sequence.
     opened_by_schema_change: u64,
+    /// Connections opened and pages read by the diffs of a snapshot with
+    /// itself, with a clone and with what a transaction that wrote nothing
+    /// gave.
+    diff_of_one_version: (u64, u64),
+    /// Connections opened by the diff of two snapshots one row apart.
+    opened_by_diff: u64,
     /// Pages and nodes a thousand live one-row snapshots cost in all.
     thousand: (usize, usize),
 }
@@ -226,6 +232,32 @@ fn measure(opts: &Options, rows: i64) -> Result<Measured, String> {
     drop(altered);
     ensure!(alive(&db) == loaded, "a dropped schema change left pages or nodes: {:?}", alive(&db));
 
+    // A diff of two snapshots that share every page asks SQLite nothing.
+    // One of two that differ opens the connection it compares on, which is
+    // not one of the pool, and leaves nothing behind.
+    let same = base.clone();
+    let idle = base.apply(|tx| tx.query_row("SELECT count(*) FROM t", [], |_| Ok(())));
+    let ((), idle) = ok(idle, "a transaction that writes nothing")?;
+    let other = bump(&base, rows / 2)?;
+    let before = alive(&db);
+    forget();
+    for second in [&base, &same, &idle] {
+        ensure!(ok(base.diff(second), "a diff")?.is_empty(), "one version differs from itself");
+    }
+    // One reading of the counters: reading them sets them to zero.
+    let counted = probe::take().1;
+    m.diff_of_one_version = (counted[Phase::Open as usize], counted[Phase::VfsRead as usize]);
+    forget();
+    let diff = ok(base.diff(&other), "a diff")?;
+    m.opened_by_diff = count(Phase::Open);
+    ensure!(
+        diff.tables.len() == 1 && diff.tables[0].updated.len() == 1,
+        "the diff of a one-row step is not one row: {diff:?}"
+    );
+    ensure!(alive(&db) == before, "a diff left pages or nodes: {:?}", alive(&db));
+    drop((same, idle, other));
+    ensure!(alive(&db) == loaded, "dropped snapshots left pages or nodes: {:?}", alive(&db));
+
     // Many live versions cost what they changed, and nothing once dropped.
     let mut versions = Vec::new();
     for n in 0..1_000 {
@@ -273,6 +305,17 @@ fn check(small: &Measured, large: &Measured) -> Check {
             m.opened_by_schema_change == 1,
             "{size}: a schema change opened {} connections, and lineage implies one",
             m.opened_by_schema_change
+        );
+        ensure!(
+            m.diff_of_one_version == (0, 0),
+            "{size}: the diffs of one version opened {} connections and read {} pages",
+            m.diff_of_one_version.0,
+            m.diff_of_one_version.1
+        );
+        ensure!(
+            m.opened_by_diff == 1,
+            "{size}: a diff of two versions opened {} connections",
+            m.opened_by_diff
         );
         ensure!(
             m.thousand.0 <= 2 * 1_000 && m.thousand.1 <= 2 * LEVELS * 1_000,
