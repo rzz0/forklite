@@ -72,6 +72,12 @@ statement is not, and grows with the number of tables and indexes. So
 `Options::pool_size`) and point them at the snapshot they are asked to
 serve. Three things make that safe.
 
+`Snapshot::begin` takes a connection from the same pool for a caller that
+cannot put its work in a closure, and hands out the transaction it opened
+on it. It is hidden from the documentation and not part of the stable API.
+The connection comes back when the transaction is committed, rolled back or
+dropped, through the same check as after `apply`.
+
 ```mermaid
 flowchart TD
     A["apply() or read() on a snapshot"] --> B{"Idle connection that parsed<br/>the snapshot's schema id?"}
@@ -132,10 +138,10 @@ cannot detect it.
 | Suite | What it checks |
 |---|---|
 | `tests/differential.rs` | random SQL against each fork and against a twin made by a real copy; 10,240 random steps in the long run. Removing either the cache invalidation or the clean-connection check makes it fail |
-| `tests/model.rs` | random lists of the public operations against the same twins: `apply` that succeeds and that fails, `read` that writes and leaves its connection dirty, forks kept open with transactions left open on them, snapshots and forks of forks, `promote`, `compare_and_promote`, export and import. A failure shrinks to the operations that cause it and its seed is recorded in `proptest-regressions/model.txt`. 256 cases, 16 in the quick verification |
+| `tests/model.rs` | random lists of the public operations against the same twins: `apply` that succeeds and that fails, `read` that writes and leaves its connection dirty, forks kept open with transactions left open on them, snapshots and forks of forks, `promote`, `compare_and_promote`, export and import, and transactions handed out by `Snapshot::begin`: kept open across other operations, ended by their own statements, committed, abandoned, and two at once on one snapshot that each change the schema. A failure shrinks to the operations that cause it and its seed is recorded in `proptest-regressions/model.txt`. 256 cases, 16 in the quick verification |
 | `tests/model_concurrent.rs` | eight threads, each deriving children from shared snapshots through `apply` and through forks and checking them, and the parent again, against its own copy of a twin; the first turns all on one snapshot, with pools of 0, 1, 3 and 16 connections; then the same run on the library with a mechanism taken away, which has to fail. Runs under ThreadSanitizer in CI |
 | `tests/faults.rs` | the cases of `tests/model.rs`, drawn from a fixed seed, on the library with one mechanism taken away at a time: the cache reset, the schema identity, the clean-connection check, the rowid reset, the unbinding of an idle connection, the `expected` of `compare_and_promote`, the new schema id after a schema change in `apply` and in a fork, the refusal to freeze a fork in a write transaction. Each must fail within a fixed number of cases, and with nothing taken away the same cases pass |
-| `tests/cost.rs` | what operations cost, on counters and at two database sizes with the same bounds: a head, a clone and a fork allocate nothing; a read leaves nothing behind; a one-row step costs at most two pages and two paths of the page tree, a ten-row step eleven; a read 300 steps from the base reads the pages a read one step from it does; a thousand steps and reads open no connection, and a schema change opens one; a thousand live snapshots cost what they changed and nothing once dropped. With connections opened on every call, or left bound while idle, it fails. Needs the cargo feature `probe` |
+| `tests/cost.rs` | what operations cost, on counters and at two database sizes with the same bounds: a head, a clone and a fork allocate nothing; a read leaves nothing behind; a one-row step costs at most two pages and two paths of the page tree, a ten-row step eleven; a read 300 steps from the base reads the pages a read one step from it does; a thousand steps and reads open no connection, and neither do a thousand transactions that were handed out, committed or abandoned; a schema change opens one; a thousand live snapshots cost what they changed and nothing once dropped. With connections opened on every call, or left bound while idle, or with an abandoned transaction that is not rolled back, it fails. Needs the cargo feature `probe` |
 | `tests/schema_reuse.rs` | trees of branches whose schemas diverge, compared node by node with independent copies: statement results, schema rows, table contents, `PRAGMA integrity_check`; pools of 0, 1 and 16 |
 | `tests/pool.rs`, `promotion.rs`, `stress.rs`, `leak.rs`, `smoke.rs` | pool rules, head promotion, 12-thread stress, live-object counters back to zero, API basics |
 | unit tests in `page_table.rs` | the tree against a plain vector model; also run under Miri, the random cases fewer and shorter there |

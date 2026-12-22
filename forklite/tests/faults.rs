@@ -20,7 +20,9 @@
 //!   the snapshot together with the closure's value, so without the value
 //!   there is no snapshot to return, kept or not.
 //! - Opening a connection on every call is a variant of `Fault`, but it
-//!   changes no answer: `tests/cost.rs` is what has to fail with it.
+//!   changes no answer: `tests/cost.rs` is what has to fail with it. The
+//!   same holds for a transaction that was handed out and is abandoned
+//!   without a rollback.
 //! - Skipping the cookie check when a connection returns to the pool. A
 //!   connection that changed its schema inside a `read` would be filed under
 //!   a schema id whose snapshots all carry the older cookie, and SQLite
@@ -28,14 +30,16 @@
 //!   file's. The check is kept; this file cannot show that it is needed.
 //!
 //! One test runs by default, because the live-object counters are
-//! process-wide. The other prints how long each fault survives, for setting
-//! the numbers below; run it alone, with `--ignored`.
+//! process-wide. Two others print how long each fault survives and how many
+//! cases catch it, for setting the numbers below; run each alone, with
+//! `--ignored`.
 
 mod common;
 #[path = "common/model.rs"]
 mod harness;
 
 use forklite::{CacheReset, Experiment, Fault, Options, SchemaIdentity};
+use proptest::strategy::{Strategy, ValueTree};
 use proptest::test_runner::{Config, RngAlgorithm, TestCaseError, TestError, TestRng, TestRunner};
 use std::cell::Cell;
 
@@ -60,9 +64,12 @@ enum Catcher {
 ///
 /// The match is exhaustive, so a new variant of `Fault` does not compile
 /// until it has a line here, and the line is where it gets its catcher.
-/// Today every fault the model catches is caught within the first ten cases
-/// (`how_long_each_fault_survives` prints where); the numbers leave room for
-/// the operations to change before this test fails.
+/// `how_long_each_fault_survives` prints the case at which each fault is
+/// caught, and `how_often_each_fault_is_caught` in how many cases of 300. A
+/// fault that few cases catch is one that a change of the operations can
+/// move past its number; the remedy then is an operation that shows the
+/// fault more often, as `TxSiblings` does for `ApplyKeepsSchemaId`, and not
+/// a larger number.
 fn line(fault: Fault) -> (usize, Catcher) {
     match fault {
         Fault::None => (0, Catcher::Nobody),
@@ -76,6 +83,9 @@ fn line(fault: Fault) -> (usize, Catcher) {
         Fault::OpenEveryTime => (8, Catcher::Cost),
         // Every reuse is an error where the model expects an answer.
         Fault::PurgeRefused => (9, Catcher::Model(64)),
+        // A connection found inside a transaction is closed, so no answer
+        // changes: the next call opens a connection it had no need of.
+        Fault::AbandonKeepsTransaction => (10, Catcher::Cost),
     }
 }
 
@@ -165,5 +175,26 @@ fn how_long_each_fault_survives() {
             Some((case, why)) => println!("{name}: case {case} of a budget of {cases}: {why}"),
             None => println!("{name}: survives 4000 cases"),
         }
+    }
+}
+
+/// Prints in how many of 300 cases each fault is caught. The case at which
+/// a fault is first caught is one draw; this is how likely the draw was.
+#[test]
+#[ignore = "a table for judging the budgets; run alone with --ignored --nocapture"]
+fn how_often_each_fault_is_caught() {
+    const CASES: u32 = 300;
+    for (name, opts, _) in broken() {
+        let config = Config { failure_persistence: None, ..Config::default() };
+        let rng = TestRng::deterministic_rng(RngAlgorithm::ChaCha);
+        let mut runner = TestRunner::new_with_rng(config, rng);
+        let mut caught = 0;
+        for _ in 0..CASES {
+            let input = harness::input().new_tree(&mut runner).expect("a case").current();
+            if harness::run(&input, &opts).is_err() {
+                caught += 1;
+            }
+        }
+        println!("{name}: caught in {caught} of {CASES} cases");
     }
 }

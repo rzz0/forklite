@@ -208,13 +208,18 @@ pub enum Fault {
     /// taken away here: the library has to refuse the connection, so every
     /// reuse fails with an error and no stale page is served.
     PurgeRefused,
+    /// A transaction that was handed out and then abandoned is not rolled
+    /// back before its connection is returned. A connection found inside a
+    /// transaction is closed, so the answers stay right; only the cost
+    /// changes.
+    AbandonKeepsTransaction,
 }
 
 #[cfg(feature = "experimental")]
 impl Fault {
     /// Every variant, in the order of the declaration. `tests/faults.rs`
     /// fails when one is missing.
-    pub const ALL: [Fault; 10] = [
+    pub const ALL: [Fault; 11] = [
         Fault::None,
         Fault::DirtyConnection,
         Fault::StaleRowid,
@@ -225,8 +230,13 @@ impl Fault {
         Fault::FreezeInTransaction,
         Fault::OpenEveryTime,
         Fault::PurgeRefused,
+        Fault::AbandonKeepsTransaction,
     ];
 }
+
+/// What `OpenTransaction::commit` says of a transaction that has ended.
+const TRANSACTION_ENDED: &str =
+    "the transaction has ended: it was committed or rolled back before this call";
 
 /// Experiment switches. Not part of the API. Some of them make the library
 /// incorrect on purpose, so they can be selected only when the crate is
@@ -831,6 +841,26 @@ impl Shared {
         // Close the evicted connection outside the lock.
         drop(evicted);
     }
+
+    /// Ends the transaction a connection may still be in, and returns the
+    /// connection for reuse or closes it. This is how a transaction that
+    /// was handed out gives its connection back, committed or not.
+    fn release(&self, lease: Lease) {
+        if lease.conn.is_autocommit() || self.opts.has(Fault::AbandonKeepsTransaction) {
+            return self.checkin(lease);
+        }
+        match lease.conn.execute_batch("ROLLBACK") {
+            Ok(()) => self.checkin(lease),
+            // The transaction is still open. Returning here drops the
+            // lease, which closes the connection, and that ends the
+            // transaction and keeps nothing of it.
+            Err(_) => {
+                if self.pool.capacity > 0 {
+                    self.pool.discarded.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+    }
 }
 
 struct DbInner {
@@ -1060,6 +1090,32 @@ impl Snapshot {
         Ok(result?)
     }
 
+    /// Opens a transaction on a private copy of this snapshot and hands it
+    /// out, for a caller that cannot put its work in a closure. The
+    /// connection may be a reused one, as in [`Snapshot::apply`], and the
+    /// same rule holds: no change to connection settings.
+    ///
+    /// Not part of the stable API. Prefer [`Snapshot::apply`]: a transaction
+    /// that was handed out keeps a connection out of the pool for as long
+    /// as it is open.
+    #[doc(hidden)]
+    pub fn begin(&self) -> Result<OpenTransaction, Error> {
+        let lease = self.shared.checkout(self)?;
+        let begun = {
+            let _probe = probe::span(Phase::Begin);
+            lease.conn.execute_batch("BEGIN")
+        };
+        if let Err(e) = begun {
+            self.shared.checkin(lease);
+            return Err(Error::Sqlite(e));
+        }
+        Ok(OpenTransaction {
+            lease: Some(lease),
+            base: self.schema_id,
+            shared: self.shared.clone(),
+        })
+    }
+
     /// True when both snapshots are the same version.
     pub fn ptr_eq(&self, other: &Snapshot) -> bool {
         self.table.ptr_eq(&other.table)
@@ -1088,6 +1144,76 @@ impl Snapshot {
         )]
         std::fs::write(path, self.export_bytes())?;
         Ok(())
+    }
+}
+
+/// A transaction open on a private copy of a snapshot, from
+/// [`Snapshot::begin`]. [`OpenTransaction::commit`] gives what the copy
+/// holds as a snapshot; [`OpenTransaction::rollback`] keeps nothing, and so
+/// does dropping the transaction. Either way the transaction has ended, and
+/// its connection went through the check every pooled connection goes
+/// through before it is used again.
+///
+/// Not part of the stable API.
+#[doc(hidden)]
+pub struct OpenTransaction {
+    /// The connection the transaction is open on, until the transaction
+    /// ends.
+    lease: Option<Lease>,
+    /// The schema id of the snapshot the transaction began on.
+    base: SchemaId,
+    shared: Arc<Shared>,
+}
+
+impl OpenTransaction {
+    /// The connection the transaction is open on, or `None` once the
+    /// transaction has ended.
+    pub fn conn(&self) -> Option<&Connection> {
+        self.lease.as_ref().map(|lease| &lease.conn)
+    }
+
+    /// Commits, and returns what the copy holds as a snapshot. The
+    /// transaction has ended whatever the answer, and nothing is kept when
+    /// the answer is an error. Committing a transaction that has ended is
+    /// an error.
+    pub fn commit(&mut self) -> Result<Snapshot, Error> {
+        let Some(mut lease) = self.lease.take() else {
+            return Err(Error::Sqlite(rusqlite::Error::SqliteFailure(
+                ffi::Error::new(ffi::SQLITE_MISUSE),
+                Some(TRANSACTION_ENDED.to_owned()),
+            )));
+        };
+        let committed = {
+            let _probe = probe::span(Phase::Commit);
+            lease.conn.execute_batch("COMMIT")
+        };
+        let outcome = match committed {
+            Ok(()) => lease.freeze(self.base, &self.shared),
+            Err(e) => Err(Error::Sqlite(e)),
+        };
+        // A commit that failed can leave the transaction open.
+        self.shared.release(lease);
+        outcome
+    }
+
+    /// Rolls back and keeps nothing. Does nothing to a transaction that
+    /// has ended.
+    pub fn rollback(&mut self) {
+        if let Some(lease) = self.lease.take() {
+            self.shared.release(lease);
+        }
+    }
+}
+
+impl Drop for OpenTransaction {
+    fn drop(&mut self) {
+        self.rollback();
+    }
+}
+
+impl fmt::Debug for OpenTransaction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OpenTransaction").field("open", &self.lease.is_some()).finish()
     }
 }
 
