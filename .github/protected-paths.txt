@@ -48,4 +48,7 @@ forklite/tests/cost.rs
 forklite/tests/policy.rs
 forklite/tests/common/**
 forklite/proptest-regressions/**
+
+# What the timings are held to.
+bench/gate.toml
 fuzz/**

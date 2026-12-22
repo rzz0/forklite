@@ -795,6 +795,25 @@ run alternately:
 - Memory is allocator accounting, not process resident size.
 - A reflink file copy (NTFS has none) and a process `fork()`.
 
+## What is held automatically
+
+None of the numbers above is checked by a machine: a time measured on one
+computer says nothing on another. Four of the shapes are, as ratios measured
+within one run and held to the thresholds of `bench/gate.toml` by
+`cargo xtask bench-gate`, every week on a hosted runner and on any pull
+request that changes `bench/`:
+
+| Ratio | Threshold | Value |
+|---|---|---|
+| One expansion on a new connection over one on a pooled connection | at least 2 | 4.6 recorded above |
+| Fork to first query at 100 MB over 10 MB, the same 20 tables | at most 1.5 | 1.0 when the check was written; not in the tables above, which compare 5 tables with 20 |
+| A point read 1,000 versions down a chain over one version down | at most 1.3 | 1.0 recorded above |
+| Expansions per second over replay, MCTS shape, 10 MB | at least 2 | 5.8 to 7.8 recorded above |
+
+The thresholds are loose on purpose. The check does not notice a step that
+got 20% slower; it notices a pool that stopped being used or a fork that
+started to cost by the size of the database.
+
 ## Reproducing
 
 New runs go to `bench/out/`, which git ignores. `bench/results/` holds the

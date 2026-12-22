@@ -36,6 +36,16 @@ list, crates.io as the only source, one version of each crate. It needs the
 network, and its first run compiles cargo-deny. A job named `gate` succeeds
 only when every other job did.
 
+Timings are not part of that. `just bench-gate` (`cargo xtask bench-gate`)
+runs the benchmarks of `bench/` in release mode and holds four ratios, each
+measured within one run, to the thresholds of `bench/gate.toml`: a pooled
+step against an unpooled one, a fork at 100 MB against 10 MB, a read deep in
+a chain of versions against a shallow one, a search against replaying it. A
+ratio survives a busy machine where an absolute time does not, and the
+thresholds are far from the recorded values. It takes under a minute, runs
+every week and on a pull request that touches `bench/`, and no merge waits
+for it.
+
 A step is one commit, and a pull request carries one step or the steps of one
 block of work. The `guard` job fails on a commit not written by the
 repository's owner and on a `Co-authored-by` line. It also fails when the
