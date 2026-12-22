@@ -24,7 +24,8 @@ jobs:
     # random run, the docs, and the crate as crates.io receives it, on the
     # toolchain that rust-toolchain.toml pins. macOS is not here: GitHub's
     # hosted macOS runners were assigned to few of the runs, and the rest
-    # were cancelled after 15 minutes without one. Nothing runs on macOS now.
+    # were cancelled after 15 minutes without one. No job of this file runs
+    # on macOS now.
     strategy:
       fail-fast: false
       matrix:

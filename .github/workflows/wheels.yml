@@ -1,0 +1,88 @@
+name: wheels
+
+# `just python` on the four platforms a wheel is meant for: Linux x86-64 and
+# arm64, Windows x86-64 and macOS arm64, each on a hosted runner of that
+# platform and with the Python the runner comes with. Every job builds the
+# wheel from the lock file, installs it in a virtual environment the run
+# makes and tests what was installed. A wheel that passed is kept as an
+# artifact of the run, for a person to download.
+#
+# Nothing here publishes. No step uploads to a package index, makes a release
+# or a tag, or writes to the repository: the artifacts of the run are the
+# only place a wheel goes.
+#
+# The two Linux wheels are built against the glibc of the Ubuntu runner,
+# which is newer than the one manylinux2014 names, so a Linux with an older
+# glibc does not install them. Building in a manylinux container takes an
+# action that is not GitHub's own, and that is the owner's decision to make
+# before a wheel is published.
+#
+# It is not one of the jobs the `gate` of ci.yml waits for. Linux x86-64 and
+# Windows are in the gate already, as its `python` job. Linux arm64 and macOS
+# run only here, and a hosted macOS runner is not always assigned: a job that
+# waits for one fails without having run. It runs every week, on demand, and
+# on a pull request that changes what a wheel is built from, where a red run
+# is read by a person and blocks nothing.
+on:
+  schedule:
+    # Mondays, 06:17 UTC.
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - python/**
+      - forklite/src/**
+      - forklite/Cargo.toml
+      - xtask/src/python.rs
+      - xtask/src/steps.rs
+      - .github/workflows/wheels.yml
+
+# Every job reads the repository and nothing else.
+permissions:
+  contents: read
+
+concurrency:
+  group: wheels-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  wheel:
+    # One wheel serves every Python from 3.11 on (the extension is built for
+    # the stable ABI), so a platform needs one job and not one per version.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64
+            os: ubuntu-latest
+          - platform: linux-aarch64
+            os: ubuntu-24.04-arm
+          - platform: windows-x86_64
+            os: windows-latest
+          - platform: macos-arm64
+            os: macos-latest
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - run: rustup toolchain install
+      - run: cargo xtask python
+      - name: Show the evidence file, the wheel and its Python on the run's page
+        if: always()
+        shell: bash
+        run: |
+          if [ -s target/verify/python/evidence.md ]; then
+            cat target/verify/python/evidence.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+          {
+            echo; echo "### wheel"; echo '```text'
+            ls target/python/wheels || true
+            grep -h -E "^platform " target/verify/python/logs/*.log || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      # Only after the tests passed: an artifact of this workflow is a wheel
+      # that was installed and tested on the platform it is for.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wheel-${{ matrix.platform }}
+          path: target/python/wheels/*.whl
+          if-no-files-found: error
