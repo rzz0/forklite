@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+mod bench_gate;
 mod evidence;
 mod gate;
 mod guard;
@@ -44,6 +45,7 @@ usage: cargo xtask <command>
   prove           a check fails without its fix and passes with it (prove --help)
   selftest        one fault planted per rule, each caught by its check;
                   `selftest <words>` runs the cases with that in their name
+  bench-gate      the timing claims as ratios, against bench/gate.toml; minutes
 
 `verify` and `evidence` write target/verify/evidence.md and one log per step
 under target/verify/logs/; the others do the same under target/verify/<name>/.
@@ -85,6 +87,9 @@ fn main() -> ExitCode {
     }
     if let Some((&"selftest", rest)) = args.split_first() {
         return selftest(rest);
+    }
+    if args.as_slice() == ["bench-gate"] {
+        return bench_gate();
     }
     let Some((mode, print_evidence)) = parse(&args) else {
         eprintln!("{USAGE}");
@@ -278,6 +283,32 @@ FAILED: a run that could not be made shows nothing"
     }
 }
 
+/// Measures the ratios of `bench/gate.toml` and holds each to its threshold.
+fn bench_gate() -> ExitCode {
+    let root = repo_root();
+    let outcome = fs::read_to_string(root.join(bench_gate::THRESHOLDS))
+        .map_err(|e| format!("cannot read {}: {e}", bench_gate::THRESHOLDS))
+        .and_then(|text| bench_gate::thresholds(&text))
+        .and_then(|thresholds| {
+            let measured = bench_gate::measure(&root)?;
+            Ok((measured, bench_gate::verdicts(&measured, &thresholds)))
+        });
+    match outcome {
+        Ok((measured, verdicts)) => {
+            println!("{}", bench_gate::report(&measured, &verdicts));
+            if verdicts.iter().all(|verdict| verdict.holds) {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Err(why) => {
+            eprintln!("bench-gate: {why}\nFAILED: a run that could not be made shows nothing");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -450,8 +481,10 @@ mod tests {
             }
             let words: Vec<&str> = line.split_whitespace().collect();
             assert_eq!(words[..2], ["cargo", "xtask"], "`{line}` in {path}");
-            // `selftest` is not a list of steps, so `parse` does not know it.
-            let known = parse(&words[2..]).is_some() || words[2..] == ["selftest"];
+            // These two are not lists of steps, so `parse` does not know them.
+            let known = parse(&words[2..]).is_some()
+                || words[2..] == ["selftest"]
+                || words[2..] == ["bench-gate"];
             assert!(known, "`{line}` is not a command of xtask");
             recipes += 1;
         }

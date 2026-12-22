@@ -323,6 +323,13 @@ pub const CASES: &[Case] = &[
         &["Protected paths touched:", "  forklite/Cargo.toml"],
     ),
     case(
+        "a threshold of the benchmark gate relaxed",
+        "bench/gate.toml",
+        Plant::Replace("pooled_step_at_least = 2.0", "pooled_step_at_least = 1.0"),
+        GUARD_PR,
+        &["Protected paths touched:", "  bench/gate.toml"],
+    ),
+    case(
         "a path taken off the list of protected paths",
         ".github/protected-paths.txt",
         Plant::Replace("forklite/src/lib.rs", "forklite/src/nothing.rs"),

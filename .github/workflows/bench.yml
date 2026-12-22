@@ -1,0 +1,62 @@
+name: bench
+
+# `just bench-gate`: the timing claims of the documentation as ratios measured
+# in one run, each against its threshold in bench/gate.toml.
+#
+# It is not one of the jobs the `gate` of ci.yml waits for. A hosted runner is
+# a shared machine, and the project's own rule is that a difference under 15%
+# there means nothing: a pull request must not fail on weather. It runs every
+# week, on demand, and on a pull request that changes the benchmarks or this
+# gate, where a red run is read by a person and blocks nothing.
+on:
+  schedule:
+    # Mondays, 05:17 UTC.
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - bench/**
+      - xtask/src/bench_gate.rs
+      - .github/workflows/bench.yml
+
+# The job that measures reads the repository and nothing else. Only the job
+# that reports a failed weekly run may write, and only an issue.
+permissions:
+  contents: read
+
+concurrency:
+  group: bench-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  bench-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - run: rustup toolchain install
+      - run: cargo xtask bench-gate
+
+  report:
+    # A weekly run that failed opens an issue, unless one is already open.
+    # Nobody is watching a scheduled run; a pull request and a run started by
+    # hand have someone reading them.
+    needs: bench-gate
+    if: failure() && github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - name: Open an issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TITLE: "bench-gate: a timing ratio no longer holds"
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          open=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open \
+            --search "in:title \"$TITLE\"" --json number --jq length)
+          if [ "$open" = "0" ]; then
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$TITLE" \
+              --body "The weekly run of \`cargo xtask bench-gate\` failed: $RUN
+
+          The log of the job prints each ratio beside its threshold of \`bench/gate.toml\`. One red run on a shared runner can be noise: start the workflow again by hand before reading it as a regression."
+          fi

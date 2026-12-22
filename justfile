@@ -49,3 +49,10 @@ deny:
 # those words in their name.
 selftest:
     cargo xtask selftest
+
+# The timing claims as ratios measured in one run, each against its threshold
+# in bench/gate.toml. Builds the benchmarks in release mode and generates two
+# datasets under data/ the first time. Not part of verify: a shared machine
+# is too noisy for a pull request to depend on it.
+bench-gate:
+    cargo xtask bench-gate

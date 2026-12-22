@@ -1,0 +1,26 @@
+# What `cargo xtask bench-gate` holds the benchmarks to.
+#
+# Each line is a ratio of two numbers measured in the same run on the same
+# machine, never an absolute time, and each threshold is far from the value
+# recorded in docs/benchmarks.md: a busy machine does not trip it, and a
+# change that loses the property does. xtask/src/bench_gate.rs says how each
+# ratio is measured. A threshold is moved only with a reason in the pull
+# request: this file is a protected path.
+
+# The median time of one expansion on a connection opened for it, over the
+# same on a pooled connection. Recorded: 4.6.
+pooled_step_at_least = 2.0
+
+# The median time from fork to first query on 100 MB, over the same on 10 MB
+# with the same tables: a fork does not cost by the size of the database.
+# Not among the recorded tables, which compare 5 tables with 20; 1.0 when
+# this file was written.
+fork_by_size_at_most = 1.5
+
+# The median time of a point read 1,000 versions down a chain, over the same
+# one version down. Recorded: 1.0.
+read_by_depth_at_most = 1.3
+
+# Expansions per second of forklite, over replaying the path from the root,
+# on the MCTS shape. Recorded: 5.8 to 7.8.
+search_over_replay_at_least = 2.0
