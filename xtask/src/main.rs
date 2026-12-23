@@ -602,6 +602,37 @@ mod tests {
         );
     }
 
+    /// A hosted macOS runner is not always assigned, and a job that waited
+    /// for one ended as cancelled: a red mark on a pull request that no merge
+    /// waited for. The macOS wheel is built every week and by hand.
+    #[test]
+    fn no_macos_wheel_is_built_for_a_pull_request() {
+        let wheels = github_file("workflows/wheels.yml");
+        let (job, jobs) = jobs_of(&wheels);
+        assert_eq!(jobs, ["wheel"], "wheels.yml is one job, a matrix of platforms");
+        assert!(
+            job.contains("platform: [linux-x86_64, linux-aarch64, windows-x86_64, macos-arm64]"),
+            "the four platforms a wheel is for, macOS among them"
+        );
+        // What takes the macOS entry out, and for a pull request alone.
+        let exclude =
+            "- platform: ${{ github.event_name == 'pull_request' && 'macos-arm64' || 'none' }}";
+        assert!(job.contains(exclude), "the matrix must leave macOS out on a pull request");
+        // GitHub applies `include` after `exclude`, so an entry it names is
+        // put back whatever was left out.
+        let keys: Vec<&str> = job
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.starts_with('#'))
+            .filter_map(|line| line.strip_suffix(':'))
+            .collect();
+        assert!(!keys.contains(&"include"), "an `include` would put the macOS entry back");
+        // Left out of pull requests, it is still built: weekly and on demand.
+        let events = wheels.split_once("\njobs:\n").unwrap().0;
+        assert!(events.contains("\n  schedule:\n"), "the weekly run builds the four wheels");
+        assert!(events.contains("\n  workflow_dispatch:\n"), "and so does a run by hand");
+    }
+
     /// The gate does not wait for `guard`, so only the ruleset makes a merge
     /// wait for it. What this holds is the record in the repository; that the
     /// ruleset on GitHub equals its record is the owner's to keep.
