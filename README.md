@@ -5,36 +5,51 @@
 [![ci](https://github.com/rzz0/forklite/actions/workflows/ci.yml/badge.svg)](https://github.com/rzz0/forklite/actions/workflows/ci.yml)
 ![license](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)
 
-**Forkable in-memory SQLite databases for Rust.** Create independent
-branches of a database in microseconds, using copy-on-write snapshots, a
-custom SQLite VFS and a connection pool that follows schema changes.
+**In-memory SQLite that forks, for Rust.** forklite is an embedded SQLite
+database kept in memory, in which every version is an immutable snapshot. A
+program starts any number of branches from a snapshot, runs SQL on each
+without the others seeing it, queries the results side by side and keeps
+the ones it wants.
 
-A fork is a full, independent copy of the database as far as SQL can tell,
-but creating one copies a pointer, not data. Writes made afterwards copy
-only the pages they touch, so creating a fork of a 1 GB database takes the
-same time as creating one of a 10 MB database.
+A branch is a full, independent database as far as SQL can tell, but
+starting one copies a pointer, not data. Writes made afterwards copy only
+the pages they touch. So a branch of a 1 GB database starts as fast as one
+of a 10 MB database, and a version takes memory only for the pages it
+changed.
+
+It is a library, in the process of the program that uses it. There is no
+server and no network, and nothing is on disk unless the program exports
+it.
+
+## What is released, and what is not
+
+This page describes three things that are not equally ready, and says which
+one it is talking about.
+
+| | Where it is | What it is |
+|---|---|---|
+| **Released** | `forklite` 0.1.1 on crates.io | `Db`, `Snapshot` and `Fork`; `apply`, `read`, `fork`, `promote`, `compare_and_promote`; import and export of a database image. Everything on this page is about this, unless it says otherwise |
+| **In the repository** | The `main` branch, for the next release | The same API, with changes that break code written for 0.1: the error and statistics types gain variants and fields, and a database is refused on a SQLite the release was not tested with. [CHANGELOG.md](CHANGELOG.md) lists them |
+| **Experimental** | The `main` branch, hidden from the documentation and not part of the stable API | Transactions that are handed out (`Snapshot::begin`), a row-by-row comparison of two snapshots (`Snapshot::diff`), and three options that hold SQL the program did not write: a policy, a deadline and a page quota. They change without notice |
+| **Not released** | The `main` branch, [python/](python/README.md) | A Python package over the same engine, with episodes for evaluating a program that writes SQL. It is not on PyPI |
 
 ## What it is for
 
-Programs that explore many possible futures of the same data and keep only
-some of them:
+Programs that explore many possible states of the same data and keep only
+some of them. How far each use has been taken:
 
-- A planner or solver that tries a hundred next moves from the current
-  state, scores each result with a query, and continues from the best few
-  (beam search, Monte Carlo tree search, best-first search).
-- A tool, or an agent, that has several candidate changes for a database,
-  such as migrations or data repairs, runs each against the real data and
-  keeps the one that passes its checks.
-- A simulation that branches at every decision and compares the outcomes.
-- Tests that all start from the same preloaded database, commit freely, and
-  run in parallel.
+| Use | What there is for it |
+|---|---|
+| A planner or solver that tries many next moves from one state, scores each with a query and continues from the best few (beam search, Monte Carlo tree search, best-first search) | Released. The [`beam`](forklite/examples/beam.rs) and [`mcts`](forklite/examples/mcts.rs) examples, and the two shapes the [benchmarks](docs/benchmarks.md) measure |
+| A tool with several candidate changes for a database, such as migrations or data repairs, that runs each against the real data and keeps the one that passes its checks | Released. The [`candidates`](forklite/examples/candidates.rs) example and its tests |
+| Tests that all start from one preloaded database, commit freely and run in parallel | Released. The [`fixtures`](forklite/examples/fixtures.rs) example. There is no integration with a test framework: the tests call the library |
+| A simulation that branches at every decision and compares the outcomes | Released API. No example or measurement of its own; it has the shape of the search |
+| Evaluating a program that writes SQL, an agent for one: each attempt on its own line of versions, with a way back and a record of what it changed | Repository only: the episodes of the [Python package](#python-in-the-repository-not-released), over the experimental policy and limits. Not measured with a model in the loop, and where each step waits for a model the speed of a branch does not show ([When not to use it](#when-not-to-use-it)) |
 
 With stock SQLite the choices are to copy the database for every branch,
 which is slow and takes memory in proportion to its size, or to use
 savepoints, which only work for one branch at a time. forklite keeps
-thousands of versions alive at once: **ten thousand versions of a 1 GB
-database, each a few rows away from its parent, fit in 1.55 GiB of
-allocated memory.**
+thousands of versions alive at once, each holding only what it changed.
 
 **Status: research prototype.** Everything lives in memory: no durability,
 no network, no server, no merging of branches. The API will change. The
@@ -56,13 +71,16 @@ or, in `Cargo.toml`:
 forklite = "0.1"
 ```
 
-It needs Rust 1.95 or later and a C compiler, because SQLite is built from
-source (the MSVC build tools on Windows, `gcc` or `clang` elsewhere).
-`rusqlite` is re-exported as `forklite::rusqlite`, so you do not need to
-depend on it yourself. Its types are part of forklite's API, so a release
-that moves to a new major version of `rusqlite` is a breaking one.
+That is 0.1.1, the released crate. It needs Rust 1.95 or later and a C
+compiler, because SQLite is built from source (the MSVC build tools on
+Windows, `gcc` or `clang` elsewhere). `rusqlite` is re-exported as
+`forklite::rusqlite`, so you do not need to depend on it yourself. Its types
+are part of forklite's API, so a release that moves to a new major version
+of `rusqlite` is a breaking one.
 
 ## Quickstart
+
+This program runs on 0.1.1 and on the repository alike:
 
 ```rust
 use forklite::rusqlite::Connection;
@@ -99,10 +117,36 @@ flowchart LR
     b -.->|promote| head(["head of db"])
 ```
 
-To start from an existing database file, use `Db::import_file("app.db", ..)`.
-Any snapshot can be written back to a file with `snapshot.export_file(..)`.
-Both read and write the file as plain bytes, so the file must not be in use
-by anything else at that moment (see [Limits](#limits)).
+Comparing two versions, in the released crate, is what the program does
+there: it runs the same query on each. A comparison row by row exists in
+the repository only, and is experimental.
+
+## Files: import and export
+
+A database comes from a file and goes to one as a copy of its bytes.
+Nothing ties a `Db` to a file afterwards.
+
+- **Import.** `Db::import_file("app.db", ..)` reads the main database file
+  whole into memory, as plain bytes; `Db::import_bytes` takes the same
+  bytes from memory. No SQLite lock is taken and no recovery is run. A
+  `-journal` file beside the database is not looked at, so a file that
+  still needs its journal rolled back, or that something is writing, loads
+  as an inconsistent or corrupt database. A file in WAL mode is refused,
+  because its latest pages may not be in the main file: convert it first
+  with `PRAGMA journal_mode=DELETE`. To copy a database in use, make the
+  copy with `VACUUM INTO` or the backup API and import that.
+- **Export.** `snapshot.export_file(..)` writes the image of one snapshot
+  with one plain write; `export_bytes()` returns it. The write replaces
+  what is at the path and is not atomic: a crash part-way leaves a
+  truncated file. The library does not ask the operating system to flush
+  it to the disk. Use a new file name, never a database that something
+  else has open.
+- **Everything else is in memory.** A version that was not exported is
+  gone when the process ends, and an exported file does not follow the
+  database: what is written after the export is not in it.
+
+In the repository, import also refuses an image shorter than its header
+says, one that was cut short or is still being written.
 
 ## Examples
 
@@ -122,7 +166,7 @@ item is still there with its order, product and quantity, and its amount is
 a whole number within half a cent of the old price; no foreign key is
 broken; and the query the application runs for one order is still an index
 search. The second one reads the old and the new database at the same
-moment:
+moment. One run, recorded with 0.1.1; the times are of that run:
 
 ```text
 200000 orders, 26.3 MiB, loaded in 561 ms
@@ -166,9 +210,9 @@ runs eight tests in parallel from one preloaded database. Seven assert
 exact balances on the same two accounts, and the eighth checks that
 foreign keys are enforced in a copy; one of the seven holds eight copies
 alive at the same moment to make sure they overlap. `cargo run` times the
-pattern, each figure a median of five rounds: on the computer of the
-benchmarks a run on a private copy took 60 to 90 µs, against 35 to 50 ms to
-load the 50,000 rows again. Both figures moved that much from one
+pattern, each figure a median of five rounds: with 0.1.1, on the computer of
+the benchmarks, a run on a private copy took 60 to 90 µs, against 35 to
+50 ms to load the 50,000 rows again. Both figures moved that much from one
 invocation to the next. Loading again is the dearest way to reset a
 database, and a test that does not commit needs none of this: a transaction
 that is rolled back is cheaper
@@ -213,12 +257,38 @@ work on. Doing that safely is the subtle part of the library, and
 There is no merge. Two branches that both matter have to be reconciled by
 your program, usually by replaying one of them on top of the other.
 
-## What it costs
+## What each operation costs
+
+A branch is cheap because of what it does not do. What each call does, and
+what its cost follows:
+
+| Operation | What happens | Its cost follows |
+|---|---|---|
+| `db.head()`, cloning a `Snapshot` | A pointer to the root of a page tree is copied | Nothing of the database: 17 ns for `db.head()` |
+| `snapshot.read(..)`, `snapshot.apply(..)` | A pooled connection is pointed at the snapshot and the closure runs in a transaction; `apply` keeps the result as a new snapshot | The SQL of the closure, plus microseconds, whatever the size of the database: 2.3 µs to read one row at 1 GB. The pool helps while branches share a schema |
+| `snapshot.fork()` | A SQLite connection is opened for the fork alone, and reads the schema | The size of the schema, as for any new SQLite connection: 105 µs to the first query with 20 tables, 812 µs with 200 |
+| Writing | Each 4 KiB page written is copied once for the branch, with the short path of tree nodes above it | What is written: a snapshot one updated row away from its parent kept 19 KiB of its own, one ten rows away 131 KiB. A statement that rewrites a table copies the table |
+| Running SQL | SQLite runs it, reading pages from the tree through the virtual file system | SQLite itself. The layer cost about 10% on point reads and was within noise on writes and scans |
+| Dropping a snapshot | The pages no other snapshot holds are freed, one by one | The pages it alone held: up to about 0.4 µs each |
+| Import and export | The whole image is read or built in memory | The size of the database. Not timed |
+| `Snapshot::diff` (experimental, repository only) | Two snapshots that share every page are found equal without reading a row. Any other two are read in full on a connection opened for the call, and the whole answer is held in memory | The size of the tables of both snapshots, not what changed between them. Not timed, and no limit on rows, bytes or time applies to it |
+
+The figures are from the measurements of the next section and carry its
+conditions.
+
+## What was measured
+
+**Every figure on this page was recorded on 2026-12-20 with the library as
+of 0.1.1, the released crate, and nothing was measured again since.** The
+repository now purges the page cache of a reused connection in another way
+(SQLite's `SQLITE_FCNTL_RESET_CACHE`), so they are figures of the release
+and not of `main`; one table of [docs/benchmarks.md](docs/benchmarks.md)
+compares the two ways on one workload.
 
 One *step* below is: fork a snapshot, run 5 reads and 2 updates in a
 transaction, keep the result as a new snapshot.
 
-| | forklite | Copying the database (`sqlite3_serialize`) |
+| | forklite 0.1.1 | Copying the database (`sqlite3_serialize`) |
 |---|---|---|
 | Read one row of any snapshot, 1 GB | 2.3 µs, on a pooled connection | 158 ms: copy the database, then query it |
 | One step, 100 MB | 25 µs | 13 ms for the copy and one query |
@@ -231,9 +301,15 @@ The copy column could not keep as many snapshots alive as forklite, so its
 search rows were measured with fewer, as stated in each cell. Memory is what
 the Rust and SQLite allocators report, not the resident size of the process.
 
-AMD Ryzen 5 5600X, Windows 11, median of three runs; on Linux the forklite
-column is 3 to 26% faster. [docs/benchmarks.md](docs/benchmarks.md) has every
-number, where the time of a step goes, and how to reproduce it.
+One computer: AMD Ryzen 5 5600X, Windows 11, median of three runs, with
+other applications open throughout; on Linux, in a container on the same
+computer, the forklite column is 3 to 26% faster. A time measured on one
+computer says little about another, and none of these figures is checked
+by a machine. What the repository has a check for is four shapes, as ratios
+within one run and with loose thresholds: for one, that a fork to its first
+query at 100 MB costs at most half again what it costs at 10 MB.
+[docs/benchmarks.md](docs/benchmarks.md) has every number, where the time
+of a step goes, what was not measured, and how to reproduce it.
 
 ## When to use it
 
@@ -241,7 +317,7 @@ number, where the time of a step goes, and how to reproduce it.
   Monte Carlo tree search all keep a frontier of states and come back to
   them.
 - **The database is large compared with what one step changes.** A step
-  costs 25 µs at 100 MB and 32 µs at 1 GB, and a snapshot takes memory only
+  cost 25 µs at 100 MB and 32 µs at 1 GB, and a snapshot takes memory only
   for the pages it changed.
 - **Steps are short.** A step that does microseconds to a few milliseconds
   of work outside the database is where a 25 µs fork matters.
@@ -251,6 +327,8 @@ number, where the time of a step goes, and how to reproduce it.
   preloaded state.
 
 ## When not to use it
+
+Stock SQLite, or something simpler, is enough when:
 
 - **Each step calls an LLM or a network service, and you keep few
   versions.** Against seconds per step, microseconds do not show: already at
@@ -303,16 +381,53 @@ snapshots used before and will use after. Three things follow:
 
 `Snapshot::fork` gives you a connection of your own with none of these rules.
 
+## What a branch isolates, and what it does not
+
+Three things that are easy to take for one another.
+
+**Branches are isolated from each other as databases.** What one branch
+writes, no other branch reads, whatever the SQL. That is what the tests
+check, against independent copies made with stock SQLite. It is tested and
+not proved ([Limits](#limits)).
+
+**The released crate does not restrict what SQL may do.** 0.1.1 installs no
+authorizer. SQL that runs in a closure or on a fork has the rights of the
+process: with a URI that names the file system of the operating system
+([Limits](#limits)) it can `ATTACH` any file the process can reach and
+write files with `VACUUM INTO`. That a plain path is refused protects
+nothing. Do not run SQL from an untrusted source, such as text produced by
+a model, on 0.1.1 without checking it first.
+
+**The repository has a policy and two limits. They are experimental, and
+off unless asked for.** Each is an option of the database, hidden from the
+documentation and not part of the stable API:
+
+| Option | What it holds | Where it stops |
+|---|---|---|
+| `Options::policy` | The text of SQL statements on pooled connections (`apply`, `read`, `begin`), through SQLite's authorizer and a table that denies by default. Three presets, each adding to the one before: reading; inserting, updating and deleting rows; creating, altering and dropping tables, indexes, views and triggers. None allows `ATTACH`, `VACUUM`, a temporary object, a pragma that sets anything, `load_extension`, or ending the transaction | The default asks nothing, as 0.1.1 does. It answers for the statements, not for a schema that was written without it, such as one that was imported |
+| `Options::deadline` | The time the SQL of one call has. A statement that is running when it is up is stopped | It is cooperative: SQLite asks the time every thousand steps of a statement, so it stops a statement that runs long and does not bound a call made of many short ones |
+| `Options::quota_pages` | The pages the library keeps for one call beyond those of its snapshot | Not the memory of the process: SQLite's page cache and what it sorts in memory are not counted |
+
+What none of them is:
+
+- A `Fork` carries no policy, no deadline and no quota. Its connection is
+  its own.
+- They are about SQL text. Rust code that holds a connection can do with
+  it what `rusqlite` lets it.
+- They are not a boundary around SQLite itself. A fault in SQLite is not
+  something they stop, so they are not enough for SQL from a source that
+  means harm. That needs a boundary of the operating system around the
+  process.
+
+[docs/architecture.md](docs/architecture.md#policy) has each of the three
+in full.
+
 ## Limits
 
 - One writer per fork; a fork is not shared between threads.
 - Maximum database size 512 GiB.
-- Import and export bypass SQLite's locking and recovery. Import a file only
-  when nothing is writing to it and no `-journal` file sits beside it; to
-  copy a database in use, make the copy with `VACUUM INTO` or the backup API
-  first. WAL-mode files must be converted before import
-  (`PRAGMA journal_mode=DELETE`). Export is a plain, non-atomic write: use a
-  new file name, never a database that something else has open.
+- Import and export bypass SQLite's locking and recovery, and export is a
+  plain, non-atomic write: see [Files](#files-import-and-export).
 - `ATTACH` and `VACUUM INTO` open their file with the VFS of the fork, which
   holds no file of the disk, so a plain path fails with "unable to open
   database". `ATTACH ':memory:'` and `ATTACH ''` work as usual. A file of
@@ -324,22 +439,56 @@ snapshots used before and will use after. Three things follow:
   VACUUM INTO 'file:///data/copy.db?vfs=unix';
   ```
 
-- A fork isolates data, not the machine. SQL that runs in a closure has the
-  rights of the process: with such a URI it can `ATTACH` any file the
-  process can reach and write files with `VACUUM INTO`. That a plain path
-  is refused protects nothing. The library installs no authorizer, so do
-  not run SQL from an untrusted source, such as text produced by a model,
-  without checking it first.
+- A fork isolates data, not the machine: see
+  [What a branch isolates](#what-a-branch-isolates-and-what-it-does-not).
 - Connection reuse is checked against independent copies by a test suite,
   not proved. Two known gaps: setting `PRAGMA schema_version` by hand inside
   a closure can make two different schemas look alike to the pool, and after
   a repeated `ANALYZE` a reused connection may keep older statistics (query
   plans differ, results do not).
-- Connection reuse was tested with the SQLite that `rusqlite` bundles
-  (3.55), and part of what it relies on is how SQLite behaves, not what it
-  documents. On any other SQLite version, such as a system library linked in
-  place of the bundled one, creating a database fails with
+- Connection reuse was tested with the SQLite that `rusqlite` bundles, and
+  part of what it relies on is how SQLite behaves, not what it documents.
+  0.1.1 does not look at the version it is linked with: keep the bundled
+  SQLite, and run the tests again after any upgrade. In the repository,
+  creating a database on any SQLite but the tested one (3.55), such as a
+  system library linked in place of the bundled one, fails with
   `Error::UnsupportedSqlite`.
+
+## Python (in the repository, not released)
+
+The repository has a Python package, a binding to this crate with SQLite
+compiled in. It is not released and not on PyPI, and its names may still
+change. It is built from a checkout, with Python 3.11 or newer and a Rust
+toolchain:
+
+```sh
+cargo xtask python
+```
+
+builds the wheel in a new virtual environment under `target/python`,
+installs it there and runs its tests.
+
+It offers snapshots, transactions and forks as the crate does, and what the
+crate keeps experimental: the comparison of two snapshots, the policy (on
+by default there), the deadline and the page quota, with a bound on the
+rows and bytes one statement returns. Its `forklite.env` module is for
+evaluating a program that writes SQL: one base, and an *episode* for each
+attempt, a line of snapshots that no other episode sees.
+
+```python
+from forklite.env import Environment
+
+env = Environment.load("app.db")      # held to a policy, a deadline, a quota
+episode = env.episode()               # starts at the base
+
+episode.sql("DELETE FROM users WHERE id = ?", (2,))
+changes = episode.diff()              # from the base to where the episode is
+episode.reset()                       # back to the base
+```
+
+[python/README.md](python/README.md) is its documentation, with what it
+does not do yet: no `sqlite3.Connection`, no DB-API layer, and so no
+SQLAlchemy or pandas on it.
 
 ## Related work
 
@@ -359,13 +508,16 @@ on disk, with merge, or over object storage; none of them was measured here.
 ## Documentation
 
 - [docs/architecture.md](docs/architecture.md): page tree, virtual file
-  system, connection pool, tests.
+  system, connection pool, policy, tests.
 - [docs/benchmarks.md](docs/benchmarks.md): what it costs and why, on
   Windows and Linux, the comparison with the Go implementation, how to
   reproduce.
 - [docs/correctness.md](docs/correctness.md): what a reused connection
   carries between snapshots, programs that fail without the schema check,
   the limits.
+- [CHANGELOG.md](CHANGELOG.md): what each release changed, and what the
+  next one will.
+- [python/README.md](python/README.md): the Python package.
 - [CONTRIBUTING.md](CONTRIBUTING.md): building and testing.
 
 ## License
