@@ -6,7 +6,14 @@ use pyo3::exceptions::{PyException, PyValueError};
 use pyo3::prelude::*;
 
 create_exception!(forklite, Error, PyException, "Base class of the errors this package raises.");
-create_exception!(forklite, SqliteError, Error, "SQLite reported an error.");
+create_exception!(
+    forklite,
+    SqliteError,
+    Error,
+    "SQLite reported an error. `code` is SQLite's result code and \
+     `extended_code` its extended result code; both are `None` for an error \
+     that SQLite itself did not report."
+);
 create_exception!(
     forklite,
     ClosedError,
@@ -60,7 +67,7 @@ impl From<rusqlite::Error> for Fail {
 impl From<Fail> for PyErr {
     fn from(fail: Fail) -> PyErr {
         match fail {
-            Fail::Lib(forklite::Error::Sqlite(e)) => SqliteError::new_err(e.to_string()),
+            Fail::Lib(forklite::Error::Sqlite(e)) => sqlite_error(&e),
             Fail::Lib(e @ forklite::Error::InvalidImage(_)) => {
                 InvalidImageError::new_err(e.to_string())
             }
@@ -74,6 +81,38 @@ impl From<Fail> for PyErr {
             Fail::Usage(what) => PyValueError::new_err(what),
             Fail::Limit(what) => LimitError::new_err(what),
         }
+    }
+}
+
+/// The low eight bits of an extended result code are the result code it
+/// extends.
+const PRIMARY: i32 = 0xff;
+
+/// A `SqliteError` with the two codes SQLite gave, so that a program can
+/// tell a statement its policy refused (`SQLITE_AUTH`) from one out of time
+/// (`SQLITE_INTERRUPT`) and one over its quota (`SQLITE_FULL`) without
+/// reading the message. An error SQLite did not report, such as text with a
+/// second statement in it, has neither, and keeps the `None` of the class.
+fn sqlite_error(e: &rusqlite::Error) -> PyErr {
+    let err = SqliteError::new_err(e.to_string());
+    // The two shapes in which `rusqlite` hands over what SQLite reported:
+    // the second is an error of the SQL text, with where in the text it is.
+    let extended = match e {
+        rusqlite::Error::SqliteFailure(error, _) | rusqlite::Error::SqlInputError { error, .. } => {
+            error.extended_code.get()
+        }
+        _ => return err,
+    };
+    let coded = Python::attach(|py| {
+        let value = err.value(py);
+        value.setattr("code", extended & PRIMARY)?;
+        value.setattr("extended_code", extended)
+    });
+    match coded {
+        Ok(()) => err,
+        // An exception that cannot take an attribute is not handed over as
+        // if it had no code.
+        Err(other) => other,
     }
 }
 
@@ -107,7 +146,11 @@ pub(crate) fn back<T>(result: Result<T, forklite::Error>, slot: Option<Fail>) ->
 pub(crate) fn add_to(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let py = m.py();
     m.add("Error", py.get_type::<Error>())?;
-    m.add("SqliteError", py.get_type::<SqliteError>())?;
+    let sqlite_error = py.get_type::<SqliteError>();
+    // What an error has when SQLite did not report it.
+    sqlite_error.setattr("code", py.None())?;
+    sqlite_error.setattr("extended_code", py.None())?;
+    m.add("SqliteError", sqlite_error)?;
     m.add("ClosedError", py.get_type::<ClosedError>())?;
     m.add("TransactionOpenError", py.get_type::<TransactionOpenError>())?;
     m.add("InvalidImageError", py.get_type::<InvalidImageError>())?;
