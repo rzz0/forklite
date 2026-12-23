@@ -656,4 +656,93 @@ mod tests {
             checks.iter().map(|check| check.get("context").and_then(json::Json::as_str)).collect();
         assert_eq!(contexts, [Some("gate"), Some("guard")]);
     }
+
+    /// The steps of a workflow that use GitHub's cache: for each, the line
+    /// that names the action, the paths it keeps and its key.
+    fn caches_of(workflow: &str) -> Vec<(&str, Vec<&str>, &str)> {
+        let mut caches = Vec::new();
+        let mut lines = workflow.lines().map(str::trim).peekable();
+        while let Some(line) = lines.next() {
+            let Some(action) = line.strip_prefix("- uses: actions/cache") else { continue };
+            let mut paths = Vec::new();
+            let mut key = "";
+            let mut in_paths = false;
+            // The step ends where the next one starts.
+            while let Some(line) = lines.next_if(|line| !line.starts_with("- ")) {
+                if line.starts_with('#') {
+                    continue;
+                }
+                if let Some(value) = line.strip_prefix("key: ") {
+                    key = value;
+                    in_paths = false;
+                } else if line == "path: |" {
+                    in_paths = true;
+                } else if line.ends_with(':') || line.contains(": ") {
+                    assert_eq!(line, "with:", "a cache is given its paths and one key");
+                    in_paths = false;
+                } else if in_paths && !line.is_empty() {
+                    paths.push(line);
+                }
+            }
+            caches.push((action, paths, key));
+        }
+        caches
+    }
+
+    /// A cache brings files of an earlier run into a run that decides a
+    /// merge. What it may bring is what cargo itself checks before it uses
+    /// it: downloads, and builds for one lock file and one set of
+    /// toolchains. It may not bring what a run found. `target/verify` has
+    /// the evidence file, and a step shows that file on the run's page
+    /// whether the run wrote one or not.
+    #[test]
+    fn a_cache_keeps_builds_and_nothing_a_run_found() {
+        const BUILDS: [&str; 6] = [
+            "~/.cargo/registry/index",
+            "~/.cargo/registry/cache",
+            "target/debug",
+            "target/release",
+            "target/verify/packaged-crate",
+            "target/x86_64-unknown-linux-gnu",
+        ];
+        let dir = format!("{}/../.github/workflows", env!("CARGO_MANIFEST_DIR"));
+        let mut keys = Vec::new();
+        for entry in fs::read_dir(&dir).unwrap_or_else(|e| panic!("{dir}: {e}")) {
+            let name = entry.unwrap().file_name().into_string().unwrap();
+            let workflow = github_file(&format!("workflows/{name}"));
+            for (action, paths, key) in caches_of(&workflow) {
+                // The action whole, at one commit: not the half of it that
+                // only writes, which would write after a job that failed.
+                let pinned = action.strip_prefix('@').and_then(|rest| rest.split_once(" # v"));
+                let Some((commit, _)) = pinned else {
+                    panic!("{name}: `actions/cache{action}` is not the action at a commit");
+                };
+                assert!(
+                    commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit()),
+                    "{name}: `{commit}` is not a commit"
+                );
+                assert!(!paths.is_empty(), "{name}: a cache with no path");
+                for path in paths {
+                    assert!(BUILDS.contains(&path), "{name}: `{path}` is not a build directory");
+                }
+                // Exact, so that nothing built for another lock file or by
+                // another toolchain is taken in its place.
+                for part in [
+                    "${{ runner.os }}",
+                    "hashFiles('Cargo.lock', 'rust-toolchain.toml', 'xtask/src/steps.rs')",
+                ] {
+                    assert!(key.contains(part), "{name}: the key `{key}` has no `{part}`");
+                }
+                keys.push(key.to_string());
+            }
+            assert!(!workflow.contains("restore-keys"), "{name}: a key to fall back on");
+            assert!(!workflow.contains("save-always"), "{name}: a cache a failed job writes");
+        }
+        // Two jobs build differently and must not read each other's cache.
+        let mut distinct = keys.clone();
+        distinct.sort();
+        distinct.dedup();
+        assert_eq!(distinct.len(), keys.len(), "two caches share a key: {keys:?}");
+        assert_eq!(keys.len(), 2, "the caches of ci.yml are those of `verify` and `asan`");
+    }
 }

@@ -61,6 +61,15 @@ merge.
 A job named `gate` succeeds only when every other job of `ci.yml` did. A
 merge waits for one more check, `guard`, described below.
 
+Two jobs of `ci.yml`, `verify` and `asan`, start from a cache: what cargo
+downloaded and built in a run of the same job that passed, for the same
+system, `Cargo.lock`, `rust-toolchain.toml` and `xtask/src/steps.rs`. The key
+is exact, so a change to any of the three starts from nothing. The crates of
+this repository are built in every run, and no log or evidence file is ever
+in a cache. A run that seems to pass because of a cache is run again without
+one by deleting the cache on GitHub (the repository's Actions page, under
+Caches).
+
 Five slower checks run every week and when their subject changes, and no
 merge waits for any of them (`.github/workflows/weekly.yml`).
 

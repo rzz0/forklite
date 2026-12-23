@@ -83,6 +83,8 @@ const CLIPPY_LIB: &[&str] =
 const FMT: &[&str] = &["cargo", "fmt", "--all", "--", "--check"];
 const POLICY: &[&str] = &["cargo", "test", "-p", "forklite", "--locked", "--test", "policy"];
 const BUILD_TESTS: &[&str] = &["cargo", "check", "-p", "forklite", "--tests", "--locked"];
+const CACHE: &[&str] =
+    &["cargo", "test", "-p", "xtask", "--locked", "a_cache_keeps_builds_and_nothing_a_run_found"];
 const GATE_NEEDS: &[&str] =
     &["cargo", "test", "-p", "xtask", "--locked", "the_gate_needs_every_other_job"];
 const LABEL_EVENTS: &[&str] =
@@ -323,6 +325,35 @@ pub const CASES: &[Case] = &[
         ),
         GATE_NEEDS,
         &["the_gate_needs_every_other_job ... FAILED"],
+    ),
+    // What a cache may bring from an earlier run into one that decides a
+    // merge.
+    case(
+        "a cache that brings back the evidence of an earlier run",
+        ".github/workflows/ci.yml",
+        Plant::Replace("target/verify/packaged-crate", "target/verify"),
+        CACHE,
+        &["a_cache_keeps_builds_and_nothing_a_run_found ... FAILED"],
+    ),
+    case(
+        "a cache that a build for another lock file fills",
+        ".github/workflows/ci.yml",
+        Plant::Replace(
+            "build-verify-${{ runner.os }}-${{ hashFiles('Cargo.lock', ",
+            "build-verify-${{ runner.os }}-${{ hashFiles(",
+        ),
+        CACHE,
+        &["a_cache_keeps_builds_and_nothing_a_run_found ... FAILED"],
+    ),
+    case(
+        "a cache with a key to fall back on",
+        ".github/workflows/ci.yml",
+        Plant::Replace(
+            "key: build-asan-${{ runner.os }}",
+            "restore-keys: build-asan-\n          key: build-asan-${{ runner.os }}",
+        ),
+        CACHE,
+        &["a_cache_keeps_builds_and_nothing_a_run_found ... FAILED"],
     ),
     // The guard is a workflow of its own, which the gate does not wait for:
     // what a label starts, and what the ruleset requires beside the gate.

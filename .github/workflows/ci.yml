@@ -35,6 +35,24 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - run: rustup toolchain install
+      # What cargo downloaded and built in a run of this job that passed, for
+      # the same system, lock file and toolchains (xtask/src/steps.rs names
+      # the nightly one). The key is exact and there is no key to fall back
+      # on, so a cache is written once, by the first such run, and is never
+      # added to. The crates of this repository are built again in every run:
+      # the files of a new checkout are newer than anything in a cache. Only
+      # build directories are kept. `target/verify` as a whole is not: it has
+      # the evidence file and the logs, and those of an earlier run must not
+      # be there for the step below to show. A test in xtask/ holds this.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target/debug
+            target/release
+            target/verify/packaged-crate
+          key: build-verify-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'xtask/src/steps.rs') }}
       - run: cargo xtask evidence
       - name: Show the evidence file on the run's page
         if: always()
@@ -67,6 +85,16 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - run: rustup toolchain install
+      # As in `verify`: the standard library and the dependencies as this job
+      # builds them, which is with the sanitizer and for a named target.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target/debug
+            target/x86_64-unknown-linux-gnu
+          key: build-asan-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'xtask/src/steps.rs') }}
       - run: cargo xtask asan
 
   tsan:
