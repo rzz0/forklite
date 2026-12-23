@@ -5,8 +5,9 @@
 //! history behind its snapshot, and a pooled connection is opened once.
 //! A clock cannot check those on a shared machine. Counters can, and they
 //! give the same numbers on every machine: pages and tree nodes alive
-//! (`forklite::page_table`), connections opened and pages read through the
-//! VFS (`forklite::probe`, which counts only with the cargo feature `probe`).
+//! (`forklite::page_table`), connections opened, pages read through the VFS
+//! and nodes a walk of two page trees looks into (`forklite::probe`, which
+//! counts only with the cargo feature `probe`).
 //!
 //! Every check runs on a small database and on one twenty times larger, with
 //! the same bounds: that is what "does not depend on the size" means here.
@@ -49,9 +50,15 @@ fn forget() {
     probe::take();
 }
 
-/// The levels of the page tree a write copies on its way down, at most:
-/// 512 GiB in 4 KiB pages, 512 to a node, is three levels.
+/// The levels of the page tree a write copies on its way down, at most, in
+/// the databases of this file: with 32 slots to a node three levels hold
+/// 32,768 pages, and the large one has fewer than 2,000.
 const LEVELS: usize = 3;
+
+/// The levels of the tallest page tree there is. Two trees are walked side
+/// by side from that height down, whatever theirs is, so this is what the
+/// way to the first page of a file passes through.
+const TALLEST: u64 = 7;
 
 /// A database with one table of `rows` rows of about 120 bytes, and its
 /// head.
@@ -112,6 +119,9 @@ struct Measured {
     diff_of_one_version: (u64, u64),
     /// Connections opened by the diff of two snapshots one row apart.
     opened_by_diff: u64,
+    /// Nodes of the page trees looked into by the diff of two snapshots
+    /// that share next to no page.
+    walked_by_diff: u64,
     /// Pages and nodes a thousand live one-row snapshots cost in all.
     thousand: (usize, usize),
 }
@@ -255,7 +265,23 @@ fn measure(opts: &Options, rows: i64) -> Result<Measured, String> {
         "the diff of a one-row step is not one row: {diff:?}"
     );
     ensure!(alive(&db) == before, "a diff left pages or nodes: {:?}", alive(&db));
-    drop((same, idle, other));
+
+    // Whether two snapshots share every page is known at the first page
+    // they do not share, however many more there are. Here each row is
+    // changed and changed back: the pages were rewritten, so the snapshots
+    // do not share them, and no row differs.
+    let rewritten = base.apply(|tx| {
+        tx.execute("UPDATE t SET v = v + 1", [])?;
+        tx.execute("UPDATE t SET v = v - 1", [])
+    });
+    let (_, rewritten) = ok(rewritten, "a step that puts back what it changed")?;
+    let (pages, of) = ((alive(&db).0 - before.0) as u64, base.page_count());
+    ensure!(pages > of / 2, "a step that writes every row rewrote {pages} pages of {of}");
+    probe::take_nodes_walked();
+    let diff = ok(base.diff(&rewritten), "a diff")?;
+    m.walked_by_diff = probe::take_nodes_walked();
+    ensure!(diff.is_empty(), "pages rewritten with the rows they held are a change of rows");
+    drop((same, idle, other, rewritten));
     ensure!(alive(&db) == loaded, "dropped snapshots left pages or nodes: {:?}", alive(&db));
 
     // Many live versions cost what they changed, and nothing once dropped.
@@ -316,6 +342,12 @@ fn check(small: &Measured, large: &Measured) -> Check {
             m.opened_by_diff == 1,
             "{size}: a diff of two versions opened {} connections",
             m.opened_by_diff
+        );
+        ensure!(
+            (1..=TALLEST).contains(&m.walked_by_diff),
+            "{size}: a diff looked into {} nodes to find one page that is not shared, and the \
+             way to the first page is {TALLEST}",
+            m.walked_by_diff
         );
         ensure!(
             m.thousand.0 <= 2 * 1_000 && m.thousand.1 <= 2 * LEVELS * 1_000,

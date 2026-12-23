@@ -5,6 +5,9 @@
 //! always complete for its own table, so read cost does not depend on how
 //! many times a table was cloned.
 
+use crate::probe;
+use std::convert::Infallible;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -168,20 +171,6 @@ impl Page {
 
 type Slot = Option<Arc<Page>>;
 
-#[cfg(test)]
-thread_local! {
-    /// Nodes that `Level::changed` looked into on this thread. The unit
-    /// tests read it to hold `PageTable::changed_pages` to what it says of
-    /// its cost, which no answer of it shows.
-    static VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// Counts one node looked into, in the unit tests and nowhere else.
-fn visit() {
-    #[cfg(test)]
-    VISITED.with(|visited| visited.set(visited.get().saturating_add(1)));
-}
-
 /// One level of the radix tree. `BITS` is the number of page-index bits the
 /// whole node covers.
 trait Level: Clone {
@@ -198,12 +187,18 @@ trait Level: Clone {
     fn truncate(&mut self, keep: u64);
     /// Adds what this node owns exclusively. Only called on unshared nodes.
     fn collect(&self, stats: &mut TableStats);
-    /// Appends, in ascending order, the index of every granule that is not
-    /// one and the same granule here and in `other`, a node of another tree
-    /// at the same place. `first` is the index of the first granule this
-    /// node covers. With no `other`, that is every granule there is here.
-    /// A child both nodes share is not looked into.
-    fn changed(&self, other: Option<&Self>, first: u64, out: &mut Vec<u64>);
+    /// Calls `each`, in ascending order, with the index of every granule
+    /// that is not one and the same granule here and in `other`, a node of
+    /// another tree at the same place. `first` is the index of the first
+    /// granule this node covers. With no `other`, that is every granule
+    /// there is here. A child both nodes share is not looked into. When
+    /// `each` breaks, the walk is over and that is its answer.
+    fn each_changed<B>(
+        &self,
+        other: Option<&Self>,
+        first: u64,
+        each: &mut impl FnMut(u64) -> ControlFlow<B>,
+    ) -> ControlFlow<B>;
 }
 
 #[derive(Clone)]
@@ -243,16 +238,22 @@ impl Level for Leaf {
         }
     }
 
-    fn changed(&self, other: Option<&Self>, first: u64, out: &mut Vec<u64>) {
-        visit();
+    fn each_changed<B>(
+        &self,
+        other: Option<&Self>,
+        first: u64,
+        each: &mut impl FnMut(u64) -> ControlFlow<B>,
+    ) -> ControlFlow<B> {
+        probe::node_walked();
         for (at, (mine, index)) in self.pages.iter().zip(first..).enumerate() {
             let theirs = other.and_then(|other| other.pages[at].as_ref());
             match (mine, theirs) {
                 (None, None) => {}
                 (Some(mine), Some(theirs)) if Arc::ptr_eq(mine, theirs) => {}
-                _ => out.push(index),
+                _ => each(index)?,
             }
         }
+        ControlFlow::Continue(())
     }
 }
 
@@ -317,8 +318,13 @@ impl<T: Level> Level for Inner<T> {
         }
     }
 
-    fn changed(&self, other: Option<&Self>, first: u64, out: &mut Vec<u64>) {
-        visit();
+    fn each_changed<B>(
+        &self,
+        other: Option<&Self>,
+        first: u64,
+        each: &mut impl FnMut(u64) -> ControlFlow<B>,
+    ) -> ControlFlow<B> {
+        probe::node_walked();
         // The index of the first granule of each child: they are as far
         // apart as a child is wide.
         let firsts = (first..).step_by(1 << T::BITS);
@@ -327,10 +333,11 @@ impl<T: Level> Level for Inner<T> {
             match (mine, theirs) {
                 (None, None) => {}
                 (Some(mine), Some(theirs)) if Arc::ptr_eq(mine, theirs) => {}
-                (Some(mine), theirs) => mine.changed(theirs.map(Arc::as_ref), first, out),
-                (None, Some(theirs)) => theirs.changed(None, first, out),
+                (Some(mine), theirs) => mine.each_changed(theirs.map(Arc::as_ref), first, each)?,
+                (None, Some(theirs)) => theirs.each_changed(None, first, each)?,
             }
         }
+        ControlFlow::Continue(())
     }
 }
 
@@ -695,31 +702,81 @@ impl PageTable {
         Ok(())
     }
 
+    /// The one walk behind the functions below, which say what it finds:
+    /// calls `each` with every index [`PageTable::changed_pages`] lists, in
+    /// that order, until there is none left or `each` breaks. What it needs
+    /// in memory follows the height of the tree, not how many there are.
+    fn each_changed<B>(
+        &self,
+        other: &PageTable,
+        mut each: impl FnMut(u64) -> ControlFlow<B>,
+    ) -> ControlFlow<B> {
+        if self.root.ptr_eq(&other.root) {
+            return ControlFlow::Continue(());
+        }
+        let (ours, theirs) = (self.root.tallest(), other.root.tallest());
+        ours.each_changed(Some(&theirs), 0, &mut each)
+    }
+
     /// The indexes of the granules that are not one and the same granule in
     /// both tables, in ascending order. An index is left out when the two
     /// tables share the granule there, and when neither has one.
     ///
     /// Every granule whose bytes differ between the two files is in the
-    /// list. So is every granule written on either side since the two
-    /// tables last had it in common, whatever was written: a write that put
-    /// back the bytes that were there is still a write. The walk does not
-    /// look into a subtree the two tables share, so what it costs follows
-    /// what was written, not the size of the files.
+    /// list. One that holds the same bytes in both may be in it too:
+    /// [`PageTable::write_at`] copies a shared granule whatever it writes
+    /// there, the bytes it holds included. A write under a page quota does
+    /// not: it leaves a shared granule that holds the bytes already as it
+    /// is, and that one is not listed. The walk does not look into a
+    /// subtree the two tables share, so what it costs follows what was
+    /// written, not the size of the files.
     ///
     /// The sizes are not compared. A file that [`PageTable::truncate`] made
     /// longer has no granule in the part it gained, and nothing is listed
     /// for it.
+    ///
+    /// These are pages of [`PAGE_SIZE`] bytes, the unit this table copies.
+    /// The pages of a SQLite database in the file may be of another size,
+    /// and a granule in the list does not say that a row differs.
     ///
     /// While the walk lasts, each of the two roots has one more holder: a
     /// [`PageTable::stats`] taken on another thread in that time may count
     /// less as held by one of these tables alone.
     pub fn changed_pages(&self, other: &PageTable) -> Vec<u64> {
         let mut changed = Vec::new();
-        if !self.root.ptr_eq(&other.root) {
-            let (ours, theirs) = (self.root.tallest(), other.root.tallest());
-            ours.changed(Some(&theirs), 0, &mut changed);
-        }
+        // The pattern has one case: a walk that breaks with `Infallible`
+        // never breaks.
+        let ControlFlow::Continue(()) = self.each_changed(other, |index| {
+            changed.push(index);
+            ControlFlow::<Infallible>::Continue(())
+        });
         changed
+    }
+
+    /// True when [`PageTable::changed_pages`] would list nothing. The walk
+    /// ends at the first granule that is not shared, and no list is made.
+    ///
+    /// `true` says that each file holds the bytes of the other as far as
+    /// both reach. It does not say that they end at one place: the sizes
+    /// are not compared. `false` says that at some place the two do not
+    /// have one and the same granule: it was written or cut off on one
+    /// side, or they never had it in common. It does not say that a byte
+    /// differs.
+    pub(crate) fn shares_every_page(&self, other: &PageTable) -> bool {
+        self.each_changed(other, |_| ControlFlow::Break(())).is_continue()
+    }
+
+    /// How many indexes [`PageTable::changed_pages`] would list, with no
+    /// list made. Nothing in the library asks for it yet, so it is built
+    /// for the tests alone, which hold the walk to it.
+    #[cfg(test)]
+    pub(crate) fn count_changed_pages(&self, other: &PageTable) -> u64 {
+        let mut count = 0_u64;
+        let ControlFlow::Continue(()) = self.each_changed(other, |_| {
+            count = count.saturating_add(1);
+            ControlFlow::<Infallible>::Continue(())
+        });
+        count
     }
 
     /// Counts what this table owns exclusively. Walks only unshared nodes.
@@ -901,7 +958,7 @@ mod tests {
             // No room was taken, and every granule is still the one of `base`.
             assert_eq!(room, start);
             assert_eq!(table.stats().unique_pages, 0);
-            assert_eq!(table.changed_pages(&base), Vec::<u64>::new());
+            assert_eq!(changed(&table, &base).0, Vec::<u64>::new());
             assert_eq!(read_all(&table), bytes);
         }
         // One byte that differs is a write like any other.
@@ -914,7 +971,7 @@ mod tests {
         room = 1;
         assert_eq!(table.write_within(P - 1, &other[PAGE_SIZE - 1..], &mut room), Ok(true));
         assert_eq!((room, table.stats().unique_pages), (0, 1));
-        assert_eq!(table.changed_pages(&base), vec![0]);
+        assert_eq!(changed(&table, &base).0, vec![0]);
         // A hole reads as zeros and is not a granule: zeros written to it
         // are allocated, so they need room.
         let mut sparse = PageTable::new();
@@ -1177,16 +1234,35 @@ mod tests {
     }
 
     /// What `changed_pages` answers, and how many nodes it looked into to
-    /// find it.
-    fn changed(a: &PageTable, b: &PageTable) -> (Vec<u64>, usize) {
-        VISITED.with(|visited| visited.set(0));
+    /// find it. Whichever table is asked, the answer is the same, and the
+    /// two other uses of the walk agree with it: the count is of that list
+    /// and looks into the same nodes, and every page is shared when the
+    /// list is empty.
+    fn changed(a: &PageTable, b: &PageTable) -> (Vec<u64>, u64) {
+        probe::take_nodes_walked();
         let changed = a.changed_pages(b);
-        (changed, VISITED.with(std::cell::Cell::get))
+        let walked = probe::take_nodes_walked();
+        assert_eq!(b.changed_pages(a), changed, "asked the other way round");
+        assert_eq!(probe::take_nodes_walked(), walked, "nodes looked into the other way round");
+        for (x, y) in [(a, b), (b, a)] {
+            assert_eq!(x.count_changed_pages(y), changed.len() as u64);
+            assert_eq!(probe::take_nodes_walked(), walked, "nodes the count looked into");
+            assert_eq!(first_change(x, y).0, !changed.is_empty());
+        }
+        (changed, walked)
+    }
+
+    /// Whether there is a page the two tables do not share, and how many
+    /// nodes were looked into to know it.
+    fn first_change(a: &PageTable, b: &PageTable) -> (bool, u64) {
+        probe::take_nodes_walked();
+        let shared = a.shares_every_page(b);
+        (!shared, probe::take_nodes_walked())
     }
 
     /// The levels above a tree of `levels` levels that the walk passes
     /// through on its way down from the tallest kind of root.
-    fn above(levels: usize) -> usize {
+    fn above(levels: u64) -> u64 {
         7 - levels
     }
 
@@ -1194,7 +1270,7 @@ mod tests {
     /// other grew out of it to `levels` levels and then wrote one page far
     /// from that leaf: one at each level above the leaf, where the two
     /// trees have a node each, and the path from the root down to the page.
-    fn grown_from_a_leaf(levels: usize) -> usize {
+    fn grown_from_a_leaf(levels: u64) -> u64 {
         6 + (levels - 1)
     }
 
@@ -1230,6 +1306,98 @@ mod tests {
         }
         assert_eq!(changed(&a, &b), (vec![3, 5, 1_234, 1_999], path + 3));
         assert_eq!(changed(&b, &a), (vec![3, 5, 1_234, 1_999], path + 3));
+    }
+
+    #[test]
+    fn whether_a_page_changed_is_known_at_the_first_that_did() {
+        // Three levels, and no page in common: the list goes through a
+        // root, two nodes and 35 leaves, the question through one path.
+        let mut a = PageTable::new();
+        a.write_at(0, &vec![1u8; PAGE_SIZE * 1_100]).unwrap();
+        let mut b = PageTable::new();
+        b.write_at(0, &vec![1u8; PAGE_SIZE * 1_100]).unwrap();
+        let path = above(3) + 3;
+        assert_eq!(changed(&a, &b), ((0..1_100).collect(), above(3) + 38));
+        assert_eq!(first_change(&a, &b), (true, path));
+        assert_eq!(first_change(&b, &a), (true, path));
+
+        // The first page that changed is far into the file. The subtrees
+        // before it are shared, and those after it do not matter.
+        let mut c = a.clone();
+        c.write_at(700 * P, &vec![2u8; PAGE_SIZE * 350]).unwrap();
+        assert_eq!(changed(&a, &c).0, (700..1_050).collect::<Vec<_>>());
+        assert_eq!(first_change(&a, &c), (true, path));
+        assert_eq!(first_change(&c, &a), (true, path));
+
+        // One table has no page at all.
+        let empty = PageTable::new();
+        assert_eq!(changed(&a, &empty).0.len(), 1_100);
+        assert_eq!(first_change(&a, &empty), (true, path));
+        assert_eq!(first_change(&empty, &a), (true, path));
+    }
+
+    #[test]
+    fn a_walk_that_was_ended_asks_nothing_more() {
+        // 70 pages in three leaves, against a table with pages of its own
+        // and against one with none. Ended inside a leaf, at the end of
+        // one, at the start of the next and at the last page.
+        let mut a = PageTable::new();
+        a.write_at(0, &vec![1u8; PAGE_SIZE * 70]).unwrap();
+        let mut b = PageTable::new();
+        b.write_at(0, &vec![1u8; PAGE_SIZE * 70]).unwrap();
+        let empty = PageTable::new();
+        for (x, y) in [(&a, &b), (&a, &empty), (&empty, &a)] {
+            for last in [0, 5, 31, 32, 69] {
+                let mut asked = Vec::new();
+                let end = x.each_changed(y, |index| {
+                    asked.push(index);
+                    if index == last {
+                        ControlFlow::Break(index)
+                    } else {
+                        ControlFlow::Continue(())
+                    }
+                });
+                assert_eq!(end, ControlFlow::Break(last));
+                assert_eq!(asked, (0..=last).collect::<Vec<_>>(), "ended at {last}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_node_copied_with_no_page_written_is_walked_and_is_no_change() {
+        // Pages 0 and 64, and a hole up to page 100: a root over the first
+        // leaf and the third.
+        let mut a = PageTable::new();
+        a.write_at(0, &[1]).unwrap();
+        a.write_at(64 * P, &[1]).unwrap();
+        a.truncate(100 * P).unwrap();
+        // A cut inside the hole copies the root and the third leaf, and
+        // drops no page.
+        let mut b = a.clone();
+        b.truncate(90 * P).unwrap();
+        assert_eq!((b.stats().unique_nodes, b.stats().unique_pages), (2, 0));
+        assert_eq!(changed(&a, &b), (vec![], above(2) + 2));
+        assert_eq!(first_change(&a, &b), (false, above(2) + 2));
+        assert_eq!(first_change(&b, &a), (false, above(2) + 2));
+        // The walk goes on past that leaf to a page that did change.
+        b.write_at(999 * P, &[1]).unwrap();
+        assert_eq!(changed(&a, &b), (vec![999], above(2) + 3));
+        assert_eq!(first_change(&a, &b), (true, above(2) + 3));
+        assert_eq!(first_change(&b, &a), (true, above(2) + 3));
+
+        // A leaf that only one table has, with no page left in it, and a
+        // tall tree with nothing in it at all.
+        let mut hollow = PageTable::new();
+        hollow.write_at(40 * P, &[1]).unwrap();
+        hollow.truncate(35 * P).unwrap();
+        assert_eq!((hollow.stats().unique_nodes, hollow.stats().unique_pages), (3, 0));
+        let mut emptied = PageTable::new();
+        emptied.write_at(20_000 * P, &[1]).unwrap();
+        emptied.truncate(0).unwrap();
+        let new = PageTable::new();
+        for (x, y) in [(&hollow, &emptied), (&hollow, &new), (&emptied, &new)] {
+            assert_eq!(changed(x, y).0, Vec::<u64>::new());
+        }
     }
 
     #[test]
@@ -1505,6 +1673,11 @@ mod tests {
                     let changed = a.changed_pages(b);
                     prop_assert!(changed.windows(2).all(|pair| pair[0] < pair[1]));
                     prop_assert_eq!(&changed, &b.changed_pages(a));
+                    // The other uses of the walk say the same of the list
+                    // and do not make it. One is asked each way round: a
+                    // walk is most of what this test costs under Miri.
+                    prop_assert_eq!(a.count_changed_pages(b), changed.len() as u64);
+                    prop_assert_eq!(b.shares_every_page(a), changed.is_empty());
                     let pages = model_a.len().max(model_b.len()).div_ceil(PAGE_SIZE);
                     for page in 0..pages {
                         prop_assert!(
