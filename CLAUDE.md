@@ -43,6 +43,33 @@ That reuse is the delicate part: a wrong change still passes
   command (`xtask/src/guard.rs`). A refusal is a decision to report to the
   owner, not an obstacle to get around.
 
+## Landing work while the owner is away
+
+Only in a session the owner has told, in words, to land work on its own.
+In any other, a push, a pull request and a merge each wait for the owner's
+word.
+
+- The order is the plan's. A step that needs a decision the plan lists as
+  open is skipped with its block, and the question goes in the report.
+- Before a pull request is opened, the `step-reviewer` agent
+  (`.claude/agents/step-reviewer.md`) reads the branch in a context of its
+  own and answers PASS or ESCALATE. An ESCALATE is not argued with: the pull
+  request is opened without auto-merge and waits for the owner.
+- A pull request that passed and touches no protected path gets
+  `gh pr merge <n> --rebase --auto`. One that touches a protected path is
+  opened and waits for the label; work that does not build on it goes on.
+- A red check is fixed in the code, in a new commit, twice at most. After
+  that the pull request stays as it is and is reported.
+- When `main` is red after a merge, nothing else is merged until it is
+  green: the fix or the revert is the next pull request.
+- The day ends with a report to the owner: every pull request merged, with
+  its commit and what the reviewer said; every one waiting for the label;
+  every decision taken alone, and why; every question that stopped a block.
+  A change to `unsafe` code comes first in it.
+- Still the owner's, each time: the label, a merge that does not wait for
+  the checks, a new dependency, a change to what an oracle recorded, every
+  open decision of the plan, and the acts named above.
+
 ## When something goes wrong twice
 
 Turn it into a check: a lint level, a `clippy.toml` entry, a test, or a step
