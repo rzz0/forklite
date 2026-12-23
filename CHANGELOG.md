@@ -74,6 +74,9 @@ moving to a new major version of `rusqlite` counts as a breaking change.
   SQLite reads the bytes a short file does not have as zeros: with a page
   missing the first query failed, and with a few bytes missing queries
   returned rows that were not the ones stored.
+- `Snapshot::export_file` copies the database to the file 256 KiB at a time.
+  It built the whole image in memory and then wrote it, so an export took as
+  much memory again as the database has. The file is the same.
 - `Snapshot::begin` opens a transaction on a pooled connection and hands it
   out as an `OpenTransaction`, for a caller that cannot give `apply` a
   closure. Both are hidden from the documentation and are not part of the

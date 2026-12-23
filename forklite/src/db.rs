@@ -2,6 +2,7 @@
 
 use std::cell::Cell;
 use std::fmt;
+use std::io::{self, Write};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -14,7 +15,7 @@ use crate::deadline::{self, Clock};
 use crate::diff::{self, Diff};
 use crate::ffi::conn as raw;
 use crate::ffi::vfs::{self, ForkFile};
-use crate::page_table::{self, PageTable};
+use crate::page_table::{self, PAGE_SIZE, PageTable};
 use crate::policy::{Own, Policy};
 use crate::probe::{self, Phase};
 
@@ -1639,20 +1640,43 @@ impl Snapshot {
         self.table.to_bytes()
     }
 
-    /// Writes the database to a regular SQLite file.
+    /// Writes the database to a regular SQLite file, which then holds the
+    /// bytes [`Snapshot::export_bytes`] returns.
     ///
-    /// The file is created or replaced with a plain write, which is not
-    /// atomic: a crash part-way leaves a truncated file. Do not point this
-    /// at a database that another connection or process has open; write to
-    /// a new name and rename it into place.
+    /// The bytes are copied to the file 256 KiB at a time, so the call holds
+    /// a buffer of that size at most and no second copy of the database.
+    ///
+    /// The file is created or replaced with plain writes, which is not
+    /// atomic: a crash or an error part-way leaves a truncated file. Do not
+    /// point this at a database that another connection or process has open;
+    /// write to a new name and rename it into place.
     pub fn export_file(&self, path: impl AsRef<Path>) -> Result<(), Error> {
         #[expect(
             clippy::disallowed_methods,
             reason = "writing the file is what this function is for"
         )]
-        std::fs::write(path, self.export_bytes())?;
-        Ok(())
+        let mut file = std::fs::File::create(path)?;
+        Ok(write_pieces(&self.table, &mut file)?)
     }
+}
+
+/// How much of a database goes to a file in one write, which is a call to
+/// the system. Where it was measured, a write for every page took four times
+/// as long as this, and larger pieces gained a few percent.
+const PIECE: usize = 64 * PAGE_SIZE;
+
+/// Writes the bytes of `table` to `out`, a [`PIECE`] at a time, up to the
+/// first write that fails.
+fn write_pieces(table: &PageTable, out: &mut impl Write) -> io::Result<()> {
+    let size = table.size();
+    // A database smaller than a piece needs a buffer of its size.
+    let mut piece = vec![0; usize::try_from(size).unwrap_or(PIECE).min(PIECE)];
+    for at in (0..size).step_by(PIECE) {
+        // Fewer bytes than a piece only at the end of the database.
+        let held = table.read_at(at, &mut piece);
+        out.write_all(&piece[..held])?;
+    }
+    Ok(())
 }
 
 /// A transaction open on a private copy of a snapshot, from
@@ -1833,5 +1857,72 @@ impl Fork {
 impl Drop for Fork {
     fn drop(&mut self) {
         LIVE_FORKS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Takes what is written, at most `most` bytes in one call, and refuses
+    /// the call numbered `refused` and no other.
+    struct Sink {
+        taken: Vec<u8>,
+        most: usize,
+        calls: usize,
+        refused: usize,
+    }
+
+    impl Write for Sink {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let call = self.calls;
+            self.calls = call.saturating_add(1);
+            if call == self.refused {
+                return Err(io::Error::other("refused"));
+            }
+            let some = &bytes[..bytes.len().min(self.most)];
+            self.taken.extend_from_slice(some);
+            Ok(some.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Three pieces and a little of a fourth, no two of them alike.
+    fn image() -> Vec<u8> {
+        const LEN: usize = 3 * PIECE + 5;
+        let mut image = vec![0; LEN];
+        for (piece, mark) in image.chunks_mut(PIECE).zip(1u8..) {
+            piece.fill(mark);
+        }
+        image
+    }
+
+    /// The writes after the one that fails would succeed here, so an error
+    /// that is not handed on leaves a gap that nothing else tells of.
+    #[test]
+    fn the_first_write_that_fails_ends_the_copy_with_its_error() {
+        let image = image();
+        let table = PageTable::from_bytes(&image).unwrap();
+        for refused in 0..4 {
+            let mut sink = Sink { taken: Vec::new(), most: usize::MAX, calls: 0, refused };
+            let error = write_pieces(&table, &mut sink).expect_err("a write was refused");
+            assert_eq!(error.to_string(), "refused");
+            assert_eq!(sink.calls, refused + 1, "written to after the refusal");
+            assert!(sink.taken == image[..refused * PIECE], "other bytes before write {refused}");
+        }
+    }
+
+    /// A write may take fewer bytes than it is given and say so.
+    #[test]
+    fn a_writer_that_takes_few_bytes_at_a_time_gets_them_all() {
+        let image = image();
+        let table = PageTable::from_bytes(&image).unwrap();
+        let mut sink = Sink { taken: Vec::new(), most: 10_000, calls: 0, refused: usize::MAX };
+        write_pieces(&table, &mut sink).unwrap();
+        assert_eq!(sink.taken.len(), image.len());
+        assert!(sink.taken == image, "other bytes than the image");
     }
 }

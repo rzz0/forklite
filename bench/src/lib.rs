@@ -15,6 +15,35 @@ pub struct CountingAlloc;
 static RUST_LIVE: AtomicUsize = AtomicUsize::new(0);
 static COUNTING: AtomicBool = AtomicBool::new(true);
 
+/// The most `RUST_LIVE` has been while `WATCHING_PEAK` was set, which only
+/// [`rust_peak_of`] does. A benchmark pays one look at a flag nobody writes.
+static RUST_PEAK: AtomicUsize = AtomicUsize::new(0);
+static WATCHING_PEAK: AtomicBool = AtomicBool::new(false);
+
+fn count_allocated(bytes: usize) {
+    // The allocator must not panic, which an addition that is checked can.
+    let live = RUST_LIVE.fetch_add(bytes, Ordering::Relaxed).wrapping_add(bytes);
+    if WATCHING_PEAK.load(Ordering::Relaxed) {
+        RUST_PEAK.fetch_max(live, Ordering::Relaxed);
+    }
+}
+
+/// Runs `f`, and says with its answer how many bytes Rust allocations held
+/// at one time beyond those held before it. The count is of the process, so
+/// nothing else may run meanwhile, a call of this function inside `f`
+/// included. A block that moves as it grows is counted once, though both
+/// copies exist while it moves. The answer is zero in a program whose global
+/// allocator is not [`CountingAlloc`], and after
+/// [`disable_memory_accounting`].
+pub fn rust_peak_of<T>(f: impl FnOnce() -> T) -> (T, usize) {
+    let before = RUST_LIVE.load(Ordering::Relaxed);
+    RUST_PEAK.store(before, Ordering::Relaxed);
+    WATCHING_PEAK.store(true, Ordering::Relaxed);
+    let out = f();
+    WATCHING_PEAK.store(false, Ordering::Relaxed);
+    (out, RUST_PEAK.load(Ordering::Relaxed).saturating_sub(before))
+}
+
 /// Turns byte counting off for runs that measure scaling across threads:
 /// one shared counter updated on every allocation would itself be the
 /// contention being measured. Call before any thread is started.
@@ -33,7 +62,7 @@ unsafe impl GlobalAlloc for CountingAlloc {
         // SAFETY: same contract as the caller's.
         let ptr = unsafe { System.alloc(layout) };
         if !ptr.is_null() && COUNTING.load(Ordering::Relaxed) {
-            RUST_LIVE.fetch_add(layout.size(), Ordering::Relaxed);
+            count_allocated(layout.size());
         }
         ptr
     }
@@ -51,7 +80,7 @@ unsafe impl GlobalAlloc for CountingAlloc {
         let out = unsafe { System.realloc(ptr, layout, new_size) };
         if !out.is_null() && COUNTING.load(Ordering::Relaxed) {
             RUST_LIVE.fetch_sub(layout.size(), Ordering::Relaxed);
-            RUST_LIVE.fetch_add(new_size, Ordering::Relaxed);
+            count_allocated(new_size);
         }
         out
     }
