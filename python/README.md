@@ -131,7 +131,9 @@ or how many pages it fills: the next two sections do.
 
 `deadline` is an argument of `Database`, `load` and `loads`: the seconds the
 SQL of one call on a `Snapshot` has, and of one `Transaction` from its
-`begin` to its end. `None`, the default, is no deadline.
+`begin` to its end. `None`, the default, is no deadline. A number of 2^64
+nanoseconds or more, some 584 years, raises `ValueError`: the library does
+not count that far, and no deadline is said with `None`.
 
 ```
 db = forklite.load("app.db", deadline=2.0)
