@@ -26,7 +26,10 @@ usage: cargo xtask prove [--base <commit>] --without <path>... -- <program> [<ar
 
   --without <path>   a path that holds the fix; may be given more than once
   --base <commit>    where those paths are taken from for the first run (default: HEAD)
-  -- <program> ...   the check: it must fail without the fix and pass with it";
+  -- <program> ...   the check: it must fail without the fix and pass with it
+
+A check that exits with 124, as `cargo xtask verify` does when a step ran past
+its time limit and as `timeout` does, was cut short: it proves nothing.";
 
 /// What the command line asked for.
 #[derive(Debug, PartialEq, Eq)]
@@ -168,6 +171,12 @@ pub fn run(root: &Path, request: &Request) -> Result<Outcome, String> {
 /// Runs the check in `dir` with both streams in `log`. `Ok(true)` is exit
 /// code 0. A check that could not be started is an error, not a failure:
 /// "the program is not installed" must not count as red.
+///
+/// Nor must "it was ended for its time". Exit code 124 is how `cargo xtask
+/// verify` ends when a step ran past its limit, and how `timeout` of the GNU
+/// tools ends when the program it runs did. Without the fix that would read
+/// as the failure the fix is for, when the machine was slow or the check hung
+/// for another reason; so it is an error on either side.
 pub fn check(
     dir: &Path,
     argv: &[String],
@@ -181,6 +190,15 @@ pub fn check(
     child.args(args).current_dir(dir).stdin(Stdio::null()).stdout(out).stderr(err);
     child.envs(env.iter().copied());
     let status = child.status().map_err(|e| format!("cannot start `{program}`: {e}"))?;
+    if status.code() == Some(i32::from(crate::run::TIMED_OUT_CODE)) {
+        return Err(format!(
+            "`{program}` exited with {}: it was ended at a time limit, or a step of the \
+             verification it ran was. A run that was cut short has shown neither that the check \
+             fails nor that it passes. Its output is in {}",
+            crate::run::TIMED_OUT_CODE,
+            log.display()
+        ));
+    }
     Ok(status.success())
 }
 
@@ -361,6 +379,33 @@ mod tests {
         .err()
         .expect("unknown base");
         assert!(why.contains("git reset"), "{why}");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A check that exits as a run does when it was ended at a time limit.
+    /// Git runs an alias that starts with `!` in a shell, on Windows too.
+    const OUT_OF_TIME: [&str; 5] =
+        ["--", "git", "-c", "alias.out-of-time=!exit 124", "out-of-time"];
+
+    /// Without the fix a check that timed out would read as the red run the
+    /// proof needs. It is a run that could not be made, on either side.
+    #[test]
+    fn a_check_that_ran_out_of_time_is_an_error_and_not_a_failure() {
+        let root = repository("prove-out-of-time");
+        let why = prove(&root, vec!["--without", "code.txt"], OUT_OF_TIME.to_vec())
+            .err()
+            .expect("a check that timed out proves nothing");
+        assert!(why.contains("exited with 124") && why.contains("time limit"), "{why}");
+        assert!(why.contains("without-the-fix.log"), "{why}");
+
+        // The same from `check` itself, which is told from a plain failure
+        // and from a pass.
+        let log = root.join("log");
+        let words = |argv: &[&str]| argv.iter().map(|word| (*word).to_string()).collect::<Vec<_>>();
+        assert!(check(&root, &words(&OUT_OF_TIME[1..]), &[], &log).is_err());
+        let failed = ["git", "-c", "alias.red=!exit 1", "red"];
+        assert_eq!(check(&root, &words(&failed), &[], &log), Ok(false));
+        assert_eq!(check(&root, &words(&["git", "--version"]), &[], &log), Ok(true));
         fs::remove_dir_all(&root).unwrap();
     }
 

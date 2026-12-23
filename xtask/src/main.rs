@@ -61,7 +61,9 @@ usage: cargo xtask <command>
 
 `verify` and `evidence` write target/verify/evidence.md and one log per step
 under target/verify/logs/; the others do the same under target/verify/<name>/.
-The exit code is 0 only when every step exited with 0.";
+The exit code is 0 only when every step exited with 0. A step that runs
+tests has a time limit (xtask/src/steps.rs); one still running then is ended
+with the processes it started, the run fails, and its exit code is 124.";
 
 /// What the command line asked for: what to run, and whether to print the
 /// evidence file afterwards.
@@ -424,7 +426,19 @@ fn verify(mode: Mode, print_evidence: bool) -> ExitCode {
             println!("::endgroup::");
         }
     }
-    if evidence::passed(&rows) { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+    exit_code(evidence::passed(&rows), evidence::timed_out(&rows))
+}
+
+/// How a run of steps exits: 0 when every step passed, and a code of its own
+/// when a step was ended at its time limit, whatever the other steps did.
+/// Such a run was cut short, and `prove` takes it for a run that could not
+/// be made and not for a check that failed.
+fn exit_code(passed: bool, timed_out: bool) -> ExitCode {
+    match (passed, timed_out) {
+        (true, _) => ExitCode::SUCCESS,
+        (false, true) => ExitCode::from(run::TIMED_OUT_CODE),
+        (false, false) => ExitCode::FAILURE,
+    }
 }
 
 #[cfg(test)]
@@ -456,6 +470,17 @@ mod tests {
         for bad in [&[][..], &["verify", "--fast"], &["verify", "--full", "x"], &["test"]] {
             assert!(parse(bad).is_none(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_run_that_timed_out_exits_with_a_code_of_its_own() {
+        assert_eq!(exit_code(true, false), ExitCode::SUCCESS);
+        assert_eq!(exit_code(false, false), ExitCode::FAILURE);
+        // Also when another step failed in the usual way: the run was cut
+        // short, and is not what a complete one would have been.
+        assert_eq!(exit_code(false, true), ExitCode::from(124));
+        assert_ne!(ExitCode::from(run::TIMED_OUT_CODE), ExitCode::FAILURE);
+        assert!(USAGE.contains(&format!("its exit code is {}", run::TIMED_OUT_CODE)));
     }
 
     #[test]

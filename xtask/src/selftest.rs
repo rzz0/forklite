@@ -90,6 +90,34 @@ const LABEL_EVENTS: &[&str] =
 const MACOS_WHEEL: &[&str] =
     &["cargo", "test", "-p", "xtask", "--locked", "no_macos_wheel_is_built_for_a_pull_request"];
 const PACKING_AGAIN: &[&str] = &["cargo", "test", "-p", "xtask", "--locked", "packing_is_"];
+const TIME_LIMIT_STEP: &[&str] =
+    &["cargo", "test", "-p", "xtask", "--locked", "a_step_is_held_to_the_limit_it_names"];
+const TIME_LIMIT_TREE: &[&str] =
+    &["cargo", "test", "-p", "xtask", "--locked", "ending_a_command_ends_the_processes_it_started"];
+const TIME_LIMIT_NAMED: &[&str] = &[
+    "cargo",
+    "test",
+    "-p",
+    "xtask",
+    "--locked",
+    "every_step_that_runs_tests_has_a_time_limit_and_no_other_has",
+];
+const TIME_LIMIT_EXIT: &[&str] = &[
+    "cargo",
+    "test",
+    "-p",
+    "xtask",
+    "--locked",
+    "a_run_that_timed_out_exits_with_a_code_of_its_own",
+];
+const TIME_LIMIT_PROVE: &[&str] = &[
+    "cargo",
+    "test",
+    "-p",
+    "xtask",
+    "--locked",
+    "a_check_that_ran_out_of_time_is_an_error_and_not_a_failure",
+];
 const RULESET_RECORD: &[&str] = &[
     "cargo",
     "test",
@@ -388,6 +416,46 @@ pub const CASES: &[Case] = &[
         Plant::Replace("INDEX_PAUSES.get(again).copied()", "None"),
         PACKING_AGAIN,
         &["packing_is_run_again_when_the_index_did_not_resolve ... FAILED"],
+    ),
+    // The time limit of a step that runs tests. The first of these waits
+    // for the program that hangs to end by itself, which takes 20 seconds.
+    case(
+        "a step that is waited for past its time limit",
+        "xtask/src/run.rs",
+        Plant::Replace("Until::from_now(step.limit);", "Until::from_now(None);"),
+        TIME_LIMIT_STEP,
+        &["a_step_is_held_to_the_limit_it_names ... FAILED"],
+    ),
+    case(
+        "a step ended at its time limit that leaves what it started running",
+        "xtask/src/run.rs",
+        Plant::Replace("end_descendants(child.id(), log);", "let _ = &log;"),
+        TIME_LIMIT_TREE,
+        &["ending_a_command_ends_the_processes_it_started ... FAILED"],
+    ),
+    case(
+        "a step that runs tests and names no time limit",
+        "xtask/src/steps.rs",
+        Plant::Replace("limit: minutes(45),", "limit: None,"),
+        TIME_LIMIT_NAMED,
+        &["every_step_that_runs_tests_has_a_time_limit_and_no_other_has ... FAILED"],
+    ),
+    case(
+        "a run past a time limit that exits as one whose tests failed",
+        "xtask/src/main.rs",
+        Plant::Replace(
+            "(false, true) => ExitCode::from(run::TIMED_OUT_CODE),",
+            "(false, true) => ExitCode::FAILURE,",
+        ),
+        TIME_LIMIT_EXIT,
+        &["a_run_that_timed_out_exits_with_a_code_of_its_own ... FAILED"],
+    ),
+    case(
+        "a check past a time limit that `prove` takes for a failure",
+        "xtask/src/prove.rs",
+        Plant::Replace("== Some(i32::from(crate::run::TIMED_OUT_CODE))", "== None"),
+        TIME_LIMIT_PROVE,
+        &["a_check_that_ran_out_of_time_is_an_error_and_not_a_failure ... FAILED"],
     ),
     // The guard of pull requests: what waits for the owner.
     case(

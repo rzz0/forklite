@@ -96,8 +96,16 @@ pub fn exit_text(exit: &Exit) -> String {
     match exit {
         Exit::Code(code) => format!("exit {code}"),
         Exit::Killed => "killed by a signal".to_string(),
+        Exit::TimedOut(limit) => format!("timed out (limit {})", crate::run::limit_text(*limit)),
         Exit::NotRun(why) => format!("did not run: {why}"),
     }
+}
+
+/// True when a step was ended for running past its limit. Such a run has
+/// failed, and has not shown that a test fails: it says so with an exit code
+/// of its own.
+pub fn timed_out(rows: &[Row]) -> bool {
+    rows.iter().any(|row| matches!(row.exit, Exit::TimedOut(_)))
 }
 
 /// The last `lines` lines of `text`.
@@ -203,6 +211,44 @@ mod tests {
             assert!(!passed(&rows));
             assert!(verdict(&rows).starts_with("FAILED: packaged-crate"));
         }
+    }
+
+    /// A step that was ended at its limit fails the run, and the evidence
+    /// says which step, what it ran, how long it ran, the limit and that the
+    /// limit is why: it is told from a test that failed and from a step
+    /// another program killed.
+    #[test]
+    fn a_step_that_timed_out_fails_the_run_and_says_its_limit() {
+        use std::time::Duration;
+
+        let mut slow = row("test", Exit::TimedOut(Duration::from_secs(600)));
+        slow.seconds = 600.2;
+        let rows = [row("fmt", Exit::Code(0)), slow];
+        assert!(!passed(&rows));
+        assert!(timed_out(&rows));
+        assert_eq!(verdict(&rows), "FAILED: test (1 of 2 steps passed)");
+        let text = render(&context(&[]), &rows);
+        assert!(
+            text.contains("| test | timed out (limit 10 min) | 600 | `cargo test` |"),
+            "{text}"
+        );
+        assert!(text.contains("## test: timed out (limit 10 min)"), "{text}");
+        // What it printed before it was ended is quoted like any failure's.
+        assert!(text.contains("output of test"), "{text}");
+
+        // The other ways a step does not pass are not a timeout.
+        for exit in [Exit::Code(101), Exit::Killed, Exit::NotRun("cannot start `tar`".to_string())]
+        {
+            let text = exit_text(&exit);
+            assert!(!timed_out(&[row("test", exit)]), "{text}");
+            assert!(!text.contains("timed out"), "{text}");
+        }
+        assert!(!timed_out(&[]));
+        // A limit that is not whole minutes is not rounded to them.
+        assert_eq!(
+            exit_text(&Exit::TimedOut(Duration::from_millis(1_500))),
+            "timed out (limit 1.5 s)"
+        );
     }
 
     #[test]

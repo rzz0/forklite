@@ -20,7 +20,7 @@
 //! runs without it and fails when the newest version is outside the range
 //! the library accepts, which is when a release has to widen it.
 
-use crate::run::{self, Exit};
+use crate::run::{self, Exit, Until};
 use std::fs::{self, File};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -70,9 +70,9 @@ fn fresh(dir: &Path) -> Result<(), Exit> {
 type Line<'a> = (&'a Path, &'a [&'a str], &'a [(&'a str, &'a str)]);
 
 /// Runs the commands in order and stops at the first that does not pass.
-fn each(commands: &[Line<'_>], log: &mut File) -> Exit {
+fn each(commands: &[Line<'_>], log: &mut File, until: Until) -> Exit {
     for (dir, argv, env) in commands {
-        let exit = run::command(dir, argv, env, None, log);
+        let exit = run::command(dir, argv, env, None, log, until);
         if !exit.passed() {
             return exit;
         }
@@ -83,7 +83,7 @@ fn each(commands: &[Line<'_>], log: &mut File) -> Exit {
 /// Copies the working tree as git would commit it, untracked files included
 /// and ignored ones left out, to `target/sqlite-newest/tree`. The index of
 /// the repository is not touched: the copy is made through one of its own.
-pub fn copy_tree(root: &Path, log: &mut File) -> Exit {
+pub fn copy_tree(root: &Path, log: &mut File, until: Until) -> Exit {
     let work = newest(root);
     let copy = work.join("tree");
     let index = work.join("index");
@@ -102,12 +102,19 @@ pub fn copy_tree(root: &Path, log: &mut File) -> Exit {
             (root, &["git", "checkout-index", "--all", "--force", &prefix], &own_index),
         ],
         log,
+        until,
     )
 }
 
 /// Runs one command in the copy `copy_tree` made, with its build output in
 /// `target/sqlite-newest/target`, which is kept between runs.
-pub fn in_copy(root: &Path, argv: &[&str], env: &[(&str, &str)], log: &mut File) -> Exit {
+pub fn in_copy(
+    root: &Path,
+    argv: &[&str],
+    env: &[(&str, &str)],
+    log: &mut File,
+    until: Until,
+) -> Exit {
     let work = newest(root);
     let copy = work.join("tree");
     if !copy.join("Cargo.toml").is_file() {
@@ -123,12 +130,12 @@ pub fn in_copy(root: &Path, argv: &[&str], env: &[(&str, &str)], log: &mut File)
     };
     let mut env = env.to_vec();
     env.push(("CARGO_TARGET_DIR", target));
-    run::command(&copy, argv, &env, None, log)
+    run::command(&copy, argv, &env, None, log, until)
 }
 
 /// Clones SQLite's trunk, builds it with the options of the bundled copy and
 /// installs it under `target/sqlite-trunk/install`.
-pub fn trunk_build(root: &Path, log: &mut File) -> Exit {
+pub fn trunk_build(root: &Path, log: &mut File, until: Until) -> Exit {
     let work = trunk(root);
     let source = work.join("src");
     let install = work.join("install");
@@ -160,13 +167,14 @@ pub fn trunk_build(root: &Path, log: &mut File) -> Exit {
             (&work, &["pkg-config", "--modversion", "sqlite3"], &[("PKG_CONFIG_PATH", pkg_config)]),
         ],
         log,
+        until,
     )
 }
 
 /// Runs one command in the repository with the library `trunk_build` made
 /// linked in place of the bundled SQLite, and its build output in
 /// `target/sqlite-trunk/target`.
-pub fn with_trunk(root: &Path, argv: &[&str], log: &mut File) -> Exit {
+pub fn with_trunk(root: &Path, argv: &[&str], log: &mut File, until: Until) -> Exit {
     let work = trunk(root);
     let lib = work.join("install").join("lib");
     let pkg_config = lib.join("pkgconfig");
@@ -191,7 +199,7 @@ pub fn with_trunk(root: &Path, argv: &[&str], log: &mut File) -> Exit {
         ("FORKLITE_ANY_SQLITE", "1"),
         ("CARGO_TARGET_DIR", target),
     ];
-    run::command(root, argv, &env, None, log)
+    run::command(root, argv, &env, None, log, until)
 }
 
 /// The first of the 64 seeds of a run that starts at `seconds` after the
@@ -204,7 +212,7 @@ pub fn first_seed(seconds: u64) -> u64 {
 
 /// Runs one command with `FORKLITE_FIRST_SEED` taken from the clock, and
 /// says which seed that was.
-pub fn new_seeds(root: &Path, argv: &[&str], log: &mut File) -> Exit {
+pub fn new_seeds(root: &Path, argv: &[&str], log: &mut File, until: Until) -> Exit {
     let Ok(now) = SystemTime::now().duration_since(UNIX_EPOCH) else {
         return Exit::NotRun("the clock is set before 1970".to_string());
     };
@@ -212,7 +220,7 @@ pub fn new_seeds(root: &Path, argv: &[&str], log: &mut File) -> Exit {
     // A failure of the run names its seed; this line is for a run that
     // passes, so that its log says what it covered.
     let _ = writeln!(log, "{FIRST_SEED}={first}");
-    run::command(root, argv, &[(FIRST_SEED, &first)], None, log)
+    run::command(root, argv, &[(FIRST_SEED, &first)], None, log, until)
 }
 
 #[cfg(test)]
@@ -265,10 +273,10 @@ mod tests {
         fs::create_dir_all(root.join("target")).unwrap();
         let mut log = File::create(root.join("target").join("log")).unwrap();
         // No copy yet: a command for it does not run.
-        let early = in_copy(&root, &["git", "--version"], &[], &mut log);
+        let early = in_copy(&root, &["git", "--version"], &[], &mut log, Until::NEVER);
         assert!(matches!(early, Exit::NotRun(_)), "{early:?}");
 
-        assert_eq!(copy_tree(&root, &mut log), Exit::Code(0));
+        assert_eq!(copy_tree(&root, &mut log, Until::NEVER), Exit::Code(0));
         let copy = newest(&root).join("tree");
         assert_eq!(fs::read_to_string(copy.join("Cargo.toml")).unwrap(), "changed\n");
         assert_eq!(fs::read_to_string(copy.join("new.txt")).unwrap(), "untracked\n");
@@ -278,12 +286,18 @@ mod tests {
         // A second copy replaces the first: a file that left the tree leaves
         // the copy.
         fs::remove_file(root.join("new.txt")).unwrap();
-        assert_eq!(copy_tree(&root, &mut log), Exit::Code(0));
+        assert_eq!(copy_tree(&root, &mut log, Until::NEVER), Exit::Code(0));
         assert!(!copy.join("new.txt").exists());
 
         // A command for the copy runs in it.
         assert_eq!(
-            in_copy(&root, &["git", "grep", "--no-index", "--quiet", "changed"], &[], &mut log),
+            in_copy(
+                &root,
+                &["git", "grep", "--no-index", "--quiet", "changed"],
+                &[],
+                &mut log,
+                Until::NEVER
+            ),
             Exit::Code(0)
         );
         drop(log);
@@ -294,7 +308,7 @@ mod tests {
     fn nothing_is_linked_with_a_trunk_that_was_not_built() {
         let root = scratch::dir("sqlite-trunk-missing");
         let mut log = File::create(root.join("log")).unwrap();
-        let exit = with_trunk(&root, &["cargo", "--version"], &mut log);
+        let exit = with_trunk(&root, &["cargo", "--version"], &mut log, Until::NEVER);
         assert!(matches!(exit, Exit::NotRun(_)), "{exit:?}");
         assert!(!exit.passed());
         drop(log);
