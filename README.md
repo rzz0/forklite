@@ -163,9 +163,10 @@ gets there is not, and three things are told apart:
 - **Durable.** Not promised. The image is synced before the rename, but after
   a loss of power the export may not have happened.
 
-The documentation of the function says what becomes of the permissions of the
-old file, of which an access list is not kept, and what happens when something
-else has it open.
+The new file has the permissions of the old one. An access list is kept on
+Linux, macOS and Windows, or the export fails. The documentation of the
+function says what else becomes of the old file, and what happens when
+something else has it open.
 
 ## Examples
 

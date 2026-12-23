@@ -126,11 +126,15 @@ moving to a new major version of `rusqlite` counts as a breaking change.
   - On Unix the new file has the mode of the old one, and its owner and
     group where the process may give them. Where it may not give the group,
     the group gets no access, and the others no more than the group had.
-  - An access list set on the old file is lost, and nothing says so. On Unix
-    the group of the file may then read what the list kept from it. On
-    Windows the new file has the access its directory gives.
-  - The new file does not have other attributes of the old one, such as the
-    label of SELinux on Unix, or hidden and encrypted on Windows. On Windows
+  - On Linux, macOS and Windows the new file has the access list of the old
+    one, or the export fails. It fails on Linux for a file on a server, over
+    NFS or SMB, whose list the server does not give the new file by itself,
+    and on macOS if the directory has entries for new files that the old file
+    does not have. On other systems, such as FreeBSD, the list is lost and
+    nothing says so: the group may then read what the list kept from it.
+  - On Unix the new file does not have other attributes of the old one, such
+    as the label of SELinux, and on Windows not its owner, its audit entries,
+    its integrity label or attributes such as hidden or encrypted. On Windows
     a file the process may write but not delete is refused.
   - Of several exports to one path at the same time, one can fail on Windows
     with "Access is denied", and succeeds when it is tried again. It was seen

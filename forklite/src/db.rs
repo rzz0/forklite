@@ -1728,15 +1728,21 @@ impl Snapshot {
     /// group, the group gets no access, and the others get no more than the
     /// group had.
     ///
+    /// On Linux, macOS and Windows the new file has the access list of the
+    /// old one too, entry for entry, before anything is written to it. If the
+    /// list cannot be read or set, the call fails. On Linux it also fails for
+    /// a file on a server, over NFS or SMB, whose list the server does not
+    /// give the new file by itself. On macOS it also fails if the directory
+    /// has entries for new files that the old file does not have. **On any
+    /// other system, such as FreeBSD, the list is lost**, and nothing says
+    /// so. The group of the file may then read what the list kept from it. To
+    /// keep a database private with a list there, set it on a directory and
+    /// keep the database in that.
+    ///
     /// The rest is that of any file the process makes in the directory: on
     /// Unix other attributes, such as the label of SELinux; on Windows the
-    /// owner, who else may open it, and attributes such as hidden or
-    /// encrypted.
-    ///
-    /// **An access list set on the old file is lost** on both, and the call
-    /// cannot tell that there was one. On Unix the group of the file may then
-    /// read what the list kept from it. To keep a database private with a
-    /// list, set it on a directory and keep the database there.
+    /// owner, who may change the list, what is recorded of its use, the
+    /// integrity label, and attributes such as hidden or encrypted.
     ///
     /// # When something else has the file open
     ///

@@ -14,8 +14,10 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[cfg(any(unix, windows))]
+use crate::ffi::access_list::AccessList;
 #[cfg(windows)]
-use crate::ffi::open_file;
+use crate::ffi::{access_list, open_file};
 
 /// The number in the name of the next temporary file, less the multiples of
 /// [`NUMBERS`]. Every process begins somewhere else, so that those that
@@ -230,12 +232,19 @@ fn own_name(path: &Path) -> io::Result<PathBuf> {
     Ok(path.to_owned())
 }
 
-/// Has the owner, the group and the mode of the file that is replaced, which
-/// the new one takes.
+/// Who may do what with the file that is replaced, which the new one takes.
 #[cfg(unix)]
-type Access = fs::Metadata;
+struct Access {
+    /// Has the owner, the group and the mode.
+    file: fs::Metadata,
+    list: AccessList,
+}
 
-#[cfg(not(unix))]
+/// The access list of the file that is replaced, if its volume keeps lists.
+#[cfg(windows)]
+type Access = Option<AccessList>;
+
+#[cfg(not(any(unix, windows)))]
 type Access = ();
 
 /// Refuses a file this process may not write, one that is read-only
@@ -267,10 +276,15 @@ fn ask_to_write(path: &Path) -> io::Result<Access> {
 
 #[cfg(unix)]
 fn access_to(file: &File) -> io::Result<Access> {
-    file.metadata()
+    Ok(Access { file: file.metadata()?, list: AccessList::of(file)? })
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn access_to(file: &File) -> io::Result<Access> {
+    AccessList::of(file)
+}
+
+#[cfg(not(any(unix, windows)))]
 fn access_to(_file: &File) -> io::Result<Access> {
     Ok(())
 }
@@ -394,7 +408,9 @@ fn ask_to_rename(_temporary: &Path) -> io::Result<()> {
 
 /// Makes a file at `path`, where nothing may be. If it is to replace an
 /// `old` one, nobody but its owner can open it: whoever could before it has
-/// the right group and mode could read what is written later.
+/// the right group and mode could read what is written later. That goes for
+/// the entries of an access list on Linux, which the mode limits. On macOS it
+/// does not, and [`AccessList::set_on`] sees to it.
 #[cfg(unix)]
 fn create(path: &Path, old: Option<&Access>) -> io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
@@ -408,10 +424,22 @@ fn create(path: &Path, old: Option<&Access>) -> io::Result<File> {
 }
 
 /// Makes a file at `path`, where nothing may be, that nobody else can open
-/// until it is closed.
+/// until it is closed. If it is to replace an `old` one with an access list,
+/// its own lets nobody in until it is given that, and then whom that lets
+/// read.
+///
+/// On a network share a process may be allowed to write files and not to set
+/// their lists. The file then has the list its directory gives, and
+/// [`take_access`] sees whether that will do.
 #[cfg(windows)]
-fn create(path: &Path, _old: Option<&Access>) -> io::Result<File> {
+fn create(path: &Path, old: Option<&Access>) -> io::Result<File> {
     use std::os::windows::fs::OpenOptionsExt;
+    if let Some(Some(_)) = old {
+        match access_list::create_closed(path) {
+            Err(e) if e.kind() == ErrorKind::PermissionDenied => {}
+            made => return made,
+        }
+    }
     let mut options = OpenOptions::new();
     // With the right to delete it, which `discard` uses.
     options.write(true).create_new(true).share_mode(0).access_mode(GENERIC_WRITE | DELETE);
@@ -425,31 +453,36 @@ fn create(path: &Path, _old: Option<&Access>) -> io::Result<File> {
     OpenOptions::new().write(true).create_new(true).open(path)
 }
 
-/// Gives `file` the owner, the group and the mode of the file it replaces, in
-/// an order in which nobody can open it at any moment who could not open that
-/// one.
+/// Gives `file` the owner, the group, the access list and the mode of the
+/// file it replaces, in an order in which nobody can open it at any moment
+/// who could not open that one. An error means that they are not the same
+/// and that nothing was written.
 ///
 /// Only root gives a file away, and only to a group of its own does a
 /// process give one. Without the owner the file is this process's. Without
 /// the group see [`without_the_group`].
 ///
-/// An access list of the old file is not read, and is lost.
+/// The list comes before the mode. A file is made with the entries its
+/// directory has for new files, and on Linux the mode is what they are
+/// limited by.
 #[cfg(unix)]
 fn take_access(file: &File, old: &Access) -> io::Result<()> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt, fchown};
-    let new = file.metadata()?;
-    let mut mode = old.mode() & 0o777;
+    let (new, Access { file: old, list }) = (file.metadata()?, old);
+    let (mut mode, mut list) = (old.mode() & 0o777, list.clone());
     if (new.uid(), new.gid()) != (old.uid(), old.gid())
         && fchown(file, Some(old.uid()), Some(old.gid())).is_err()
         && fchown(file, None, Some(old.gid())).is_err()
     {
-        mode = without_the_group(mode);
+        (mode, list) = (without_the_group(mode), list.without_the_group()?);
     }
+    list.set_on(file)?;
+    let mode = list.mode().unwrap_or(mode);
     // A file system that has one mode for all its files may refuse to set it.
     if file.metadata()?.mode() & 0o777 != mode {
         file.set_permissions(fs::Permissions::from_mode(mode))?;
     }
-    Ok(())
+    if AccessList::of(file)? == list { Ok(()) } else { Err(another_list()) }
 }
 
 /// The mode of a file whose group is not the one that `mode` was set for. The
@@ -460,8 +493,35 @@ fn without_the_group(mode: u32) -> u32 {
     (mode & 0o700) | (mode & (mode >> 3) & 0o007)
 }
 
-/// The new file has the access its directory gives.
-#[cfg(not(unix))]
+/// Gives `file` the access list of the file it replaces, entry for entry.
+/// An error means that the two lists differ and that nothing was written.
+///
+/// The owner is this process's, as that of any file it makes: to give a file
+/// to another takes a right few processes have. The entries that have access
+/// recorded and the integrity label are not kept either. The first take a
+/// right to be read, and the second one to be set.
+#[cfg(windows)]
+fn take_access(file: &File, old: &Access) -> io::Result<()> {
+    let has = |list| Ok::<_, io::Error>(AccessList::of(file)?.as_ref() == Some(list));
+    let Some(list) = old else { return Ok(()) };
+    if has(list)? {
+        return Ok(());
+    }
+    list.set_on(file)?;
+    if has(list)? { Ok(()) } else { Err(another_list()) }
+}
+
+/// A file server can take a list and make another of it, or give a file one
+/// that this process cannot set.
+#[cfg(any(unix, windows))]
+fn another_list() -> io::Error {
+    io::Error::new(
+        ErrorKind::Unsupported,
+        "the new file does not take the access list of the one it replaces",
+    )
+}
+
+#[cfg(not(any(unix, windows)))]
 fn take_access(_file: &File, _old: &Access) -> io::Result<()> {
     Ok(())
 }
@@ -488,6 +548,11 @@ mod tests {
     use std::cell::Cell;
     use std::io::Write;
     use std::sync::{Mutex, MutexGuard, PoisonError};
+
+    #[cfg(target_os = "linux")]
+    use crate::ffi::access_list::text::set_default;
+    #[cfg(windows)]
+    use crate::ffi::access_list::text::{list_at, set_at};
 
     /// An empty directory for one test, removed with what is in it.
     struct Scratch(PathBuf);
@@ -724,7 +789,6 @@ mod tests {
             times.set(times.get() + 1);
             if times.get() == 1 {
                 fs::write(&path, "another's")?;
-                #[cfg(unix)]
                 make_private(&path);
             }
             file.write_all(b"new")
@@ -732,7 +796,6 @@ mod tests {
         .unwrap();
         assert_eq!(times.get(), 2);
         assert_eq!(fs::read(&path).unwrap(), b"new");
-        #[cfg(unix)]
         assert!(is_private(&path));
         assert_eq!(scratch.others(), [] as [PathBuf; 0]);
     }
@@ -747,6 +810,16 @@ mod tests {
     fn is_private(path: &Path) -> bool {
         use std::os::unix::fs::MetadataExt;
         fs::metadata(path).unwrap().mode() & 0o777 == 0o600
+    }
+
+    #[cfg(windows)]
+    fn make_private(path: &Path) {
+        set_at(path, "D:P(A;;FA;;;ME)");
+    }
+
+    #[cfg(windows)]
+    fn is_private(path: &Path) -> bool {
+        list_at(path).starts_with("D:P(A;;FA;;;S-1-")
     }
 
     /// The answer of a file server can be that a rename failed which it did,
@@ -827,24 +900,97 @@ mod tests {
         assert_eq!(error.kind(), ErrorKind::InvalidInput);
     }
 
+    /// Not to write, and to read only if it replaces a file they may read.
     #[cfg(windows)]
     #[test]
-    fn nobody_else_opens_the_file_that_is_written() {
+    fn nobody_else_writes_to_the_file_that_is_written() {
         const ERROR_SHARING_VIOLATION: Option<i32> = Some(32);
         let scratch = Scratch::new("shared");
-        for _replaces in [false, true] {
+        for replaces in [false, true] {
             replace(&scratch.0.join("out.db"), |file| {
                 let [temporary] = &scratch.others()[..] else { panic!("no temporary file") };
                 file.write_all(b"new")?;
-                for opened in
-                    [File::open(temporary), OpenOptions::new().write(true).open(temporary)]
-                {
-                    assert_eq!(opened.unwrap_err().raw_os_error(), ERROR_SHARING_VIOLATION);
+                let written = OpenOptions::new().write(true).open(temporary);
+                assert_eq!(written.unwrap_err().raw_os_error(), ERROR_SHARING_VIOLATION);
+                if !replaces {
+                    let read = File::open(temporary);
+                    assert_eq!(read.unwrap_err().raw_os_error(), ERROR_SHARING_VIOLATION);
                 }
                 Ok(())
             })
             .unwrap();
         }
+    }
+
+    /// The directory lets everybody read the files made in it, and the file
+    /// that is there lets in one user.
+    #[cfg(windows)]
+    fn private_in_an_open_directory(scratch: &Scratch) -> PathBuf {
+        set_at(&scratch.0, "D:PAI(A;OICI;FR;;;WD)(A;OICI;FA;;;ME)");
+        let path = scratch.0.join("out.db");
+        fs::write(&path, "old").unwrap();
+        set_at(&path, "D:P(A;;FA;;;ME)");
+        path
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_file_that_replaces_another_has_its_access_list_before_it_is_written() {
+        let scratch = Scratch::new("list");
+        let path = private_in_an_open_directory(&scratch);
+        let old = ask_to_write(&path).unwrap();
+        let (_, made) = create_temporary(&path, &scratch.0, Some(&old)).unwrap();
+        assert_eq!(AccessList::of(&made).unwrap().unwrap().text(), "D:P", "as it is made");
+        let list = list_at(&path);
+        replace(&path, |file| {
+            assert_eq!(AccessList::of(file)?.unwrap().text(), list, "as it is written");
+            file.write_all(b"new")
+        })
+        .unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        assert_eq!(list_at(&path), list);
+    }
+
+    /// As on a network share that lets a process write files and not set
+    /// their lists: the handle has no right to.
+    #[cfg(windows)]
+    #[test]
+    fn a_list_that_cannot_be_set_has_to_be_that_of_the_directory() {
+        let scratch = Scratch::new("no-right");
+        let path = private_in_an_open_directory(&scratch);
+        let without = |name: &str| {
+            let temporary = scratch.0.join(name);
+            let file = OpenOptions::new().write(true).create_new(true).open(&temporary).unwrap();
+            (temporary, file)
+        };
+        let old = ask_to_write(&path).unwrap();
+        let (temporary, file) = without("a");
+        let error = put(&path, (&temporary, file), Some(&old), |_| panic!("it is written to"));
+        assert_eq!(error.unwrap_err().kind(), ErrorKind::PermissionDenied);
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+        assert_eq!(scratch.others(), [] as [PathBuf; 0]);
+
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, "old").unwrap();
+        let old = ask_to_write(&path).unwrap();
+        let (temporary, file) = without("b");
+        assert!(put(&path, (&temporary, file), Some(&old), |file| file.write_all(b"new")).unwrap());
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+    }
+
+    /// NTFS writes down what a generic right stands for and not the right, as
+    /// a file server can make another list of the one it takes.
+    #[cfg(windows)]
+    #[test]
+    fn a_list_that_is_not_taken_as_it_is_ends_the_export() {
+        let scratch = Scratch::new("another-list");
+        let path = private_in_an_open_directory(&scratch);
+        let old = Some(AccessList::from_text("D:P(A;;GA;;;ME)"));
+        let (temporary, file) = create_temporary(&path, &scratch.0, Some(&old)).unwrap();
+        let error = put(&path, (&temporary, file), Some(&old), |_| panic!("it is written to"));
+        assert_eq!(error.unwrap_err().kind(), ErrorKind::Unsupported);
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+        assert_eq!(scratch.others(), [] as [PathBuf; 0]);
     }
 
     /// The process learns this before the write, as it does of every file that
@@ -885,7 +1031,8 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"old");
     }
 
-    /// The rename could not take its name from it.
+    /// The rename could not take its name from it, nor could the temporary
+    /// file be removed once it has the same list.
     #[cfg(windows)]
     #[test]
     fn a_file_that_may_be_written_and_not_deleted_is_refused_at_once() {
@@ -971,11 +1118,84 @@ mod tests {
     fn a_group_that_cannot_be_given_gets_nothing() {
         use std::os::unix::fs::MetadataExt;
         let scratch = Scratch::new("no-group");
-        let old = fs::metadata("/etc/passwd").unwrap();
+        let list = "u::rw-,u:12345:rw-,g::r--,m::rw-,o::r--";
+        let old = |list| Access { file: fs::metadata("/etc/passwd").unwrap(), list };
+        let none = AccessList::of(&File::open("/etc/passwd").unwrap()).unwrap();
         let file = File::create(scratch.0.join("plain")).unwrap();
-        take_access(&file, &old).unwrap();
+        take_access(&file, &old(none)).unwrap();
         let new = file.metadata().unwrap();
         let has_group = new.gid() == 0;
         assert_eq!(new.mode() & 0o777, if has_group { 0o644 } else { 0o604 });
+
+        if !set_default(&scratch.0, list) {
+            return;
+        }
+        let file = File::create(scratch.0.join("listed")).unwrap();
+        take_access(&file, &old(AccessList::from_text(list))).unwrap();
+        let wanted = if has_group { list } else { "u::rw-,u:12345:rw-,g::---,m::rw-,o::r--" };
+        assert!(AccessList::of(&file).unwrap() == AccessList::from_text(wanted));
+        assert_eq!(file.metadata().unwrap().mode() & 0o777, 0o664);
+    }
+
+    /// A directory can have entries for the files made in it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[cfg_attr(miri, ignore = "writes files, which Miri keeps from the system")]
+    fn the_file_that_replaces_another_has_its_access_list_before_it_is_written() {
+        use std::os::unix::fs::MetadataExt;
+        let scratch = Scratch::new("list");
+        let path = scratch.0.join("out.db");
+        fs::write(&path, "old").unwrap();
+        make_private(&path);
+        if !set_default(&scratch.0, "u::rwx,u:12345:rwx,g::rwx,m::rwx,o::rwx") {
+            return;
+        }
+        for list in [None, Some("u::rw-,u:23456:r--,g::---,m::r--,o::---")] {
+            let file = OpenOptions::new().write(true).open(&path).unwrap();
+            if let Some(list) = list {
+                AccessList::from_text(list).set_on(&file).unwrap();
+            }
+            let mode = if list.is_some() { 0o640 } else { 0o600 };
+            let is_kept = |file: &File| {
+                let kept = AccessList::of(file).unwrap();
+                let is_list = list.map_or(kept.is_none(), |l| kept == AccessList::from_text(l));
+                is_list && file.metadata().unwrap().mode() & 0o777 == mode
+            };
+            assert!(is_kept(&file));
+
+            // As it is made, the entry of the directory lets nobody in.
+            let old = ask_to_write(&path).unwrap();
+            let (temporary, made) = create_temporary(&path, &scratch.0, Some(&old)).unwrap();
+            assert_eq!(AccessList::of(&made).unwrap().mode(), Some(0o600));
+            fs::remove_file(temporary).unwrap();
+            replace(&path, |file| {
+                assert!(is_kept(file), "as it is written");
+                file.write_all(b"new")
+            })
+            .unwrap();
+            assert!(is_kept(&File::open(&path).unwrap()));
+            assert_eq!(scratch.others(), [] as [PathBuf; 0]);
+        }
+    }
+
+    /// The kernel keeps a list that says no more than a mode as a mode, as a
+    /// file server can make another list of the one it takes.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[cfg_attr(miri, ignore = "writes files, which Miri keeps from the system")]
+    fn a_list_that_is_not_taken_as_it_is_ends_the_export() {
+        let scratch = Scratch::new("another-list");
+        let path = scratch.0.join("out.db");
+        fs::write(&path, "old").unwrap();
+        if !set_default(&scratch.0, "u::rwx,g::r-x,o::---") {
+            return;
+        }
+        let list = AccessList::from_text("u::rw-,g::r--,o::---");
+        let old = Access { file: fs::metadata(&path).unwrap(), list };
+        let (temporary, file) = create_temporary(&path, &scratch.0, Some(&old)).unwrap();
+        let error = put(&path, (&temporary, file), Some(&old), |_| panic!("it is written to"));
+        assert_eq!(error.unwrap_err().kind(), ErrorKind::Unsupported);
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+        assert_eq!(scratch.others(), [] as [PathBuf; 0]);
     }
 }

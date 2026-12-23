@@ -818,6 +818,61 @@ fn an_exported_file_has_the_mode_of_the_one_it_replaces() -> Result<(), Error> {
     Ok(())
 }
 
+/// In a directory that lets everybody do everything with its files. The list
+/// is compared as `icacls` saves it, with what is inherited and whether
+/// anything is.
+#[cfg(windows)]
+#[test]
+fn an_exported_file_has_the_access_list_of_the_one_it_replaces() -> Result<(), Error> {
+    let scratch = ScratchDirectory::new("access-list");
+    let (open, elsewhere) = (scratch.0.join("open"), scratch.0.join("elsewhere"));
+    let path = &open.join("out.db");
+    let icacls = |path: &Path, arguments: &[&str]| {
+        let mut command = Command::new("icacls");
+        let done = command.arg(path).args(arguments).current_dir(&scratch.0).output().unwrap();
+        assert!(done.status.success(), "{arguments:?}: {}", String::from_utf8_lossy(&done.stdout));
+    };
+    let list = |path: &Path| {
+        icacls(path, &["/save", "saved"]);
+        let saved = fs::read(scratch.0.join("saved")).unwrap();
+        let units = saved.as_chunks().0.iter().map(|unit| u16::from_le_bytes(*unit));
+        String::from_utf16(&units.collect::<Vec<_>>()).unwrap()
+    };
+    fs::create_dir(&open)?;
+    fs::create_dir(&elsewhere)?;
+    // S-1-1-0 is everybody, S-1-5-32-545 the users of the machine.
+    icacls(&open, &["/grant", "*S-1-1-0:(OI)(CI)F"]);
+    icacls(&elsewhere, &["/grant", "*S-1-5-32-545:(OI)(CI)R"]);
+    let me = &format!("{}:F", std::env::var("USERNAME").unwrap());
+
+    let (_db, base) = seeded(50)?;
+    let shapes: [(&str, &[&str]); 4] = [
+        ("inherited", &[]),
+        ("inherited, and an entry of its own", &["/deny", "*S-1-5-32-546:W"]),
+        ("a copy of what was inherited", &["/inheritance:d"]),
+        ("for one user", &["/inheritance:r", "/grant:r", me]),
+    ];
+    for (shape, arguments) in shapes {
+        // A file that is moved keeps the list it had, so what is inherited
+        // is not from the directory it is in.
+        let made = elsewhere.join("out.db");
+        fs::write(&made, "what was there")?;
+        if !arguments.is_empty() {
+            icacls(&made, arguments);
+        }
+        fs::rename(made, path)?;
+        let old = list(path);
+        exported_whole(&base, path)?;
+        assert_eq!(list(path), old, "{shape}");
+        assert!(!old.contains(";;;WD)"), "{old}");
+        fs::remove_file(path)?;
+    }
+    // Where nothing is, the directory says it.
+    exported_whole(&base, path)?;
+    assert!(list(path).contains(";;;WD)"));
+    Ok(())
+}
+
 /// As a plain write is, whether or not there is a file of that name. An
 /// export that made one would look for a journal of another name.
 #[test]
@@ -867,6 +922,113 @@ fn an_export_to_the_short_name_of_a_file_leaves_it_its_own() -> Result<(), Error
     }
     exported_whole(&base, &scratch.0.join("Another Name of it.db"))?;
     assert_eq!(scratch.names(), [own, "another name of it.db"]);
+    Ok(())
+}
+
+/// Runs a line of Python, which can read and set the attributes that hold
+/// an access list, with the rest of `arguments`.
+#[cfg(target_os = "linux")]
+fn python(line: &str, arguments: &[&std::ffi::OsStr]) -> Result<String, String> {
+    let done = Command::new("python3").args(["-c", line]).args(arguments).output();
+    let done = done.map_err(|e| e.to_string())?;
+    let (out, err) = (String::from_utf8_lossy(&done.stdout), String::from_utf8_lossy(&done.stderr));
+    if done.status.success() { Ok(out.trim().to_owned()) } else { Err(err.into_owned()) }
+}
+
+/// The group in the mode of a file with an access list is the most that the
+/// entries of the list let anybody do. Without the list it is what the group
+/// may do, and the list here gives the group nothing. A directory can have a
+/// list for new files, which a file that had none must not end with.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_exported_file_has_the_access_list_of_the_one_it_replaces() -> Result<(), Error> {
+    use std::os::unix::fs::PermissionsExt;
+    // Entries for the owner, for the user 12345, for the group, the mask and
+    // an entry for the others: a kind, three bits and a number.
+    const SET: &str = "import os, struct, sys
+entries = [(1, 6), (2, int(sys.argv[3])), (4, 0), (16, int(sys.argv[3])), (32, 0)]
+entries = [struct.pack('<HHI', kind, may, 12345 if kind == 2 else 2**32 - 1) for kind, may in entries]
+os.setxattr(sys.argv[1], sys.argv[2], struct.pack('<I', 2) + b''.join(entries))";
+    const GET: &str = "import os, sys
+name = 'system.posix_acl_access'
+print(os.getxattr(sys.argv[1], name).hex() if name in os.listxattr(sys.argv[1]) else 'none')";
+    let scratch = ScratchDirectory::new("access-list");
+    let path = &scratch.0.join("out.db");
+    let set = |path: &Path, name: &str, may: &str| {
+        python(SET, &[path.as_os_str(), name.as_ref(), may.as_ref()])
+    };
+    let list = |path: &Path| python(GET, &[path.as_os_str()]).unwrap();
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let (_db, base) = seeded(50)?;
+
+    fs::write(path, "what was there")?;
+    if let Err(why) = set(path, "system.posix_acl_access", "4") {
+        // The machine that runs the tests for a pull request has both.
+        assert!(std::env::var_os("CI").is_none(), "no Python or no access lists here: {why}");
+        eprintln!("not tested, for want of Python or of access lists: {why}");
+        return Ok(());
+    }
+    let old = list(path);
+    assert_eq!((old.len(), mode(path)), (88, 0o640));
+    exported_whole(&base, path)?;
+    assert_eq!((list(path), mode(path)), (old.clone(), 0o640));
+
+    // From here on the directory has a list for new files.
+    set(&scratch.0, "system.posix_acl_default", "6").unwrap();
+    exported_whole(&base, path)?;
+    assert_eq!((list(path), mode(path)), (old, 0o640));
+    fs::remove_file(path)?;
+    exported_whole(&base, path)?;
+    let plain = scratch.0.join("plain");
+    fs::write(&plain, "x")?;
+    assert_ne!(list(&plain), "none");
+    assert_eq!((list(path), mode(path)), (list(&plain), mode(&plain)), "a new file");
+
+    let moved = scratch.0.with_extension("moved");
+    fs::write(&moved, "what was there")?;
+    fs::set_permissions(&moved, fs::Permissions::from_mode(0o640))?;
+    fs::rename(&moved, path)?;
+    assert_eq!(list(path), "none");
+    exported_whole(&base, path)?;
+    assert_eq!((list(path).as_str(), mode(path)), ("none", 0o640));
+    assert_eq!(scratch.names(), ["out.db", "plain"]);
+    Ok(())
+}
+
+/// The list of macOS is asked before the mode, and `chmod` sets it.
+#[cfg(target_os = "macos")]
+#[test]
+fn an_exported_file_has_the_access_list_of_the_one_it_replaces() -> Result<(), Error> {
+    let scratch = ScratchDirectory::new("access-list");
+    let path = &scratch.0.join("out.db");
+    let chmod = |path: &Path, arguments: &[&str]| {
+        assert!(Command::new("chmod").args(arguments).arg(path).status().unwrap().success());
+    };
+    let list = |path: &Path| {
+        let listed = Command::new("ls").arg("-le").arg(path).output().unwrap();
+        let listed = String::from_utf8(listed.stdout).unwrap();
+        listed.lines().skip(1).map(str::trim).collect::<Vec<_>>().join(", ")
+    };
+    let (_db, base) = seeded(50)?;
+    fs::write(path, "what was there")?;
+    chmod(path, &["+a", "user:daemon deny read"]);
+    chmod(path, &["+ai", "user:nobody allow read"]);
+    let old = list(path);
+    assert!(old.contains("deny read") && old.contains("inherited allow read"), "{old}");
+    exported_whole(&base, path)?;
+    assert_eq!(list(path), old);
+
+    // The entries of the directory are on a new file from the start.
+    chmod(&scratch.0, &["+a", "user:nobody allow read,file_inherit"]);
+    assert!(matches!(base.export_file(path), Err(Error::Io(_))));
+    assert_eq!(list(path), old);
+    fs::remove_file(path)?;
+    exported_whole(&base, path)?;
+    let inherited = list(path);
+    assert!(inherited.contains("inherited allow read"), "{inherited}");
+    exported_whole(&base, path)?;
+    assert_eq!(list(path), inherited);
+    assert_eq!(scratch.names(), ["out.db"]);
     Ok(())
 }
 
