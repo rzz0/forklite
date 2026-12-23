@@ -9,7 +9,7 @@ use pyo3::types::{PyAny, PyList};
 use crate::fail::Fail;
 use crate::sql::{Limits, Sql};
 use crate::values::{to_many, to_params};
-use crate::{Snapshot, lock, sql};
+use crate::{Home, Snapshot, lock, sql};
 
 const CLOSED: &str = "the fork is closed";
 
@@ -27,14 +27,14 @@ const CLOSED: &str = "the fork is closed";
 #[pyclass(module = "forklite", frozen)]
 pub(crate) struct Fork {
     fork: Mutex<Option<forklite::Fork>>,
-    /// The limits of the database, for the snapshots taken of the fork.
-    /// They do not hold the fork itself.
-    limits: Limits,
+    /// The limits and the mark of the database, for the snapshots taken of
+    /// the fork. The limits do not hold the fork itself.
+    home: Home,
 }
 
 impl Fork {
-    pub(crate) fn opened(fork: forklite::Fork, limits: Limits) -> Self {
-        Fork { fork: Mutex::new(Some(fork)), limits }
+    pub(crate) fn opened(fork: forklite::Fork, home: Home) -> Self {
+        Fork { fork: Mutex::new(Some(fork)), home }
     }
 
     /// Runs `work` on the fork, with the interpreter lock released.
@@ -120,14 +120,14 @@ impl Fork {
     /// `TransactionOpenError` while the SQL has a transaction open.
     fn snapshot(&self, py: Python<'_>) -> PyResult<Snapshot> {
         let snapshot = self.with(py, |fork| Ok(fork.snapshot()?))?;
-        Ok(Snapshot { snapshot, limits: self.limits })
+        Ok(Snapshot { snapshot, home: self.home.clone() })
     }
 
     /// Another fork that starts from what this one has committed, with a
     /// connection of its own. The same as `snapshot().fork()`.
     fn fork(&self, py: Python<'_>) -> PyResult<Fork> {
         let fork = self.with(py, |fork| Ok(fork.fork()?))?;
-        Ok(Fork::opened(fork, self.limits))
+        Ok(Fork::opened(fork, self.home.clone()))
     }
 
     /// Closes the connection and discards whatever no snapshot was taken

@@ -7,9 +7,9 @@ use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyList};
 
 use crate::fail::{Error, Fail};
-use crate::sql::{Limits, Sql};
+use crate::sql::Sql;
 use crate::values::{to_many, to_params};
-use crate::{Snapshot, lock, sql};
+use crate::{Home, Snapshot, lock, sql};
 
 /// Where a transaction is. The snapshot it committed is kept, so that it
 /// can be asked for after the `with` block that made it.
@@ -31,14 +31,14 @@ const ENDED: &str = "the transaction has ended";
 #[pyclass(module = "forklite", frozen)]
 pub(crate) struct Transaction {
     state: Mutex<State>,
-    /// The limits of the database, for what a statement returns here and
-    /// for the snapshot the transaction commits.
-    limits: Limits,
+    /// The limits and the mark of the database, for what a statement
+    /// returns here and for the snapshot the transaction commits.
+    home: Home,
 }
 
 impl Transaction {
-    pub(crate) fn begun(tx: forklite::OpenTransaction, limits: Limits) -> Self {
-        Transaction { state: Mutex::new(State::Open(tx)), limits }
+    pub(crate) fn begun(tx: forklite::OpenTransaction, home: Home) -> Self {
+        Transaction { state: Mutex::new(State::Open(tx)), home }
     }
 
     /// Runs `work` on the connection of the transaction, with the
@@ -91,7 +91,7 @@ impl Transaction {
         params: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyList>> {
         let params = to_params(params)?;
-        self.run(py, |conn| sql::query(conn, sql, &params, self.limits))?.into_tuples(py)
+        self.run(py, |conn| sql::query(conn, sql, &params, self.home.limits))?.into_tuples(py)
     }
 
     /// As `query`, with each row as a dict keyed by column name.
@@ -103,7 +103,7 @@ impl Transaction {
         params: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyList>> {
         let params = to_params(params)?;
-        self.run(py, |conn| sql::query(conn, sql, &params, self.limits))?.into_dicts(py)
+        self.run(py, |conn| sql::query(conn, sql, &params, self.home.limits))?.into_dicts(py)
     }
 
     /// Runs one statement and returns how many rows it changed. A statement
@@ -158,7 +158,9 @@ impl Transaction {
             State::Open(_) => Err("the transaction has not been committed yet"),
             State::RolledBack => Err("the transaction was rolled back"),
         });
-        committed.map(|snapshot| Snapshot { snapshot, limits: self.limits }).map_err(Error::new_err)
+        committed
+            .map(|snapshot| Snapshot { snapshot, home: self.home.clone() })
+            .map_err(Error::new_err)
     }
 
     /// True until the transaction is committed or rolled back.
