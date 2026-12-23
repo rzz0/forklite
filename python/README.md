@@ -116,7 +116,8 @@ written. Two things in it raise `SqliteError` with `sqlite3.SQLITE_AUTH` when
 a statement uses them: a table declared with SQLite's module `dbstat`, which
 reads the pages of the file, and a `CHECK`, a generated column or an index
 that calls a function the policy refuses, such as `total_changes()`. A table
-with such a `CHECK` is read as any other and takes no insert. The message
+with such a `CHECK` is read as any other and takes no row for which the call
+is made. The message
 names the function or the module; a `Fork` writes to the one and reads the
 other.
 

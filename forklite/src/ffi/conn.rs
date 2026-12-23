@@ -282,21 +282,39 @@ mod tests {
         unsafe { ffi::sqlite3_result_int(context, 7) };
     }
 
+    /// A function of the caller's: it fails whatever it is given.
+    unsafe extern "C" fn fails(
+        context: *mut ffi::sqlite3_context,
+        _count: c_int,
+        _arguments: *mut *mut ffi::sqlite3_value,
+    ) {
+        // SAFETY: SQLite passes the context of the call, valid until this
+        // function returns, and copies the words, which are NUL-terminated.
+        unsafe { ffi::sqlite3_result_error(context, c"of the host".as_ptr(), -1) };
+    }
+
+    type Scalar =
+        unsafe extern "C" fn(*mut ffi::sqlite3_context, c_int, *mut *mut ffi::sqlite3_value);
+
     /// Registers [`seven`] under `name`, with no arguments.
     fn register(conn: &Connection, name: &CStr, flags: c_int) {
+        register_as(conn, name, 0, flags, seven);
+    }
+
+    fn register_as(conn: &Connection, name: &CStr, arguments: c_int, flags: c_int, does: Scalar) {
         // SAFETY: the raw handle goes to the one call below and is not kept.
         let handle = unsafe { conn.handle() };
         // SAFETY: the handle is valid for the life of `conn`, the name is a
-        // NUL-terminated string, which SQLite copies, and `seven` is a
-        // scalar function that reads no user data.
+        // NUL-terminated string, which SQLite copies, and what is registered
+        // is a function of this module, which reads no user data.
         let rc = unsafe {
             ffi::sqlite3_create_function_v2(
                 handle,
                 name.as_ptr(),
-                0,
+                arguments,
                 flags,
                 ptr::null_mut(),
-                Some(seven),
+                Some(does),
                 None,
                 None,
                 None,
@@ -456,6 +474,126 @@ mod tests {
             // handle is still open and nobody else has it.
             let rc = unsafe { ffi::sqlite3_close(handle as *mut ffi::sqlite3) };
             assert_eq!(rc, ffi::SQLITE_OK);
+        }
+    }
+
+    /// An authorizer of the caller's that answers `ANSWER` when the schema of
+    /// `main` is read, and allows the rest.
+    unsafe extern "C" fn hides_the_schema<const ANSWER: c_int>(
+        _data: *mut c_void,
+        action: c_int,
+        table: *const c_char,
+        _column: *const c_char,
+        database: *const c_char,
+        _inside: *const c_char,
+    ) -> c_int {
+        let is = |name: *const c_char, known: &CStr| {
+            // SAFETY: SQLite passes null or a NUL-terminated string that is
+            // valid until the authorizer returns.
+            !name.is_null() && unsafe { CStr::from_ptr(name) } == known
+        };
+        let hidden = action == ffi::SQLITE_READ && is(table, c"sqlite_master");
+        if hidden && is(database, c"main") { ANSWER } else { ffi::SQLITE_OK }
+    }
+
+    /// An authorizer the hook set is not asked about what the library runs to
+    /// put a policy on the connection. One that denies the schema would refuse
+    /// every pooled call, and one that hides it would have the library miss a
+    /// table that reads pages and that the hook has opened.
+    #[test]
+    #[cfg_attr(miri, ignore = "runs SQLite")]
+    fn an_authorizer_of_the_hook_has_no_say_in_how_a_policy_is_put_on() {
+        type Answers = unsafe extern "C" fn(
+            *mut c_void,
+            c_int,
+            *const c_char,
+            *const c_char,
+            *const c_char,
+            *const c_char,
+        ) -> c_int;
+        let made = Db::new(Options::default()).unwrap().fork().unwrap();
+        let schema = "CREATE TABLE t(a); INSERT INTO t VALUES (1);
+                      CREATE VIRTUAL TABLE pages USING dbstat;";
+        made.conn().execute_batch(schema).unwrap();
+        let image = made.into_snapshot().unwrap().export_bytes();
+        let answers: [(&str, Answers); 2] = [
+            ("denies", hides_the_schema::<{ ffi::SQLITE_DENY }>),
+            ("hides", hides_the_schema::<{ ffi::SQLITE_IGNORE }>),
+        ];
+        for (what, answers) in answers {
+            let hook: ConnectHook = Arc::new(move |conn| {
+                number(conn, "SELECT count(*) FROM pages")?;
+                // SAFETY: the raw handle goes to the one call below and is
+                // not kept.
+                let handle = unsafe { conn.handle() };
+                // SAFETY: the handle is valid for the life of `conn`, and the
+                // callback reads no user data.
+                let rc =
+                    unsafe { ffi::sqlite3_set_authorizer(handle, Some(answers), ptr::null_mut()) };
+                assert_eq!(rc, ffi::SQLITE_OK);
+                Ok(())
+            });
+            for policy in PRESETS {
+                let opts = Options { policy, on_connect: Some(hook.clone()), ..Options::default() };
+                let base = Db::import_bytes(&image, opts).unwrap().head();
+                for _ in 0..2 {
+                    let rows = base.read(|conn| number(conn, "SELECT count(*) FROM t"));
+                    assert_eq!(rows.unwrap(), 1, "{policy:?}, {what}");
+                    let pages = base.read(|conn| number(conn, "SELECT count(*) FROM pages"));
+                    let (code, words) = said(pages);
+                    assert_eq!(code, ffi::SQLITE_AUTH, "{policy:?}, {what}: {words}");
+                }
+            }
+        }
+    }
+
+    /// A hook may register its own function under a name of SQLite's. The
+    /// library calls none on the connection: one that fails would refuse every
+    /// pooled call, and one that answers otherwise would have the library miss
+    /// a table that reads pages and that the hook has opened.
+    #[test]
+    #[cfg_attr(miri, ignore = "runs SQLite")]
+    fn a_policy_is_put_on_without_a_function_the_hook_can_replace() {
+        // The index SQLite makes for the UNIQUE has no statement in the schema.
+        let schema = "CREATE TABLE t(a UNIQUE); INSERT INTO t VALUES (1);";
+        let pages = "CREATE VIRTUAL TABLE pages USING DbStat;";
+        for (schema, reads_pages) in [(schema.to_owned(), false), (schema.to_owned() + pages, true)]
+        {
+            let made = Db::new(Options::default()).unwrap().fork().unwrap();
+            made.conn().execute_batch(&schema).unwrap();
+            let image = made.into_snapshot().unwrap().export_bytes();
+            for does in [seven as Scalar, fails] {
+                let hook: ConnectHook = Arc::new(move |conn| {
+                    if reads_pages {
+                        number(conn, "SELECT count(*) FROM pages")?;
+                    }
+                    for (name, arguments) in [
+                        (c"lower", 1),
+                        (c"upper", 1),
+                        (c"instr", 2),
+                        (c"like", 2),
+                        (c"glob", 2),
+                        (c"count", 0),
+                    ] {
+                        register_as(conn, name, arguments, ffi::SQLITE_UTF8, does);
+                    }
+                    Ok(())
+                });
+                for policy in PRESETS {
+                    let opts =
+                        Options { policy, on_connect: Some(hook.clone()), ..Options::default() };
+                    let base = Db::import_bytes(&image, opts).unwrap().head();
+                    for _ in 0..2 {
+                        let row = base.read(|conn| number(conn, "SELECT a FROM t"));
+                        assert_eq!(row.unwrap(), 1, "{policy:?}, {schema}");
+                        if reads_pages {
+                            let pages = base.read(|conn| number(conn, "SELECT pageno FROM pages"));
+                            let (code, words) = said(pages);
+                            assert_eq!(code, ffi::SQLITE_AUTH, "{policy:?}: {words}");
+                        }
+                    }
+                }
+            }
         }
     }
 

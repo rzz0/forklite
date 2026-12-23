@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use rusqlite::config::DbConfig;
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::limits::Limit;
+use rusqlite::types::ValueRef;
 use rusqlite::{Connection, Result, ffi};
 
 use crate::ffi::conn as raw;
@@ -43,8 +44,9 @@ use crate::ffi::conn as raw;
 ///   pages of the file.
 /// - A `CHECK`, a generated column or an index that calls a function the
 ///   policy refuses to a statement, `total_changes()` for one, when a
-///   statement evaluates it. A table with one takes no row and is read as
-///   any other, but for a column that calls the function.
+///   statement evaluates it. A table with one is read as any other, but for
+///   a column that calls the function, and takes no row for which the call
+///   is made.
 ///
 /// Both work on a fork.
 ///
@@ -524,12 +526,20 @@ fn replaced(rc: c_int) -> Result<()> {
 /// Whether the schema of `conn` may have a table declared with the module
 /// `dbstat`: the statement that declares one has the name in it, in any
 /// case. Others may have it too.
+///
+/// The name is looked for here and not in SQL, because a function of SQL is
+/// whatever the caller's `on_connect` registered under its name.
 fn names_dbstat(conn: &Connection) -> Result<bool> {
-    conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE instr(lower(sql), 'dbstat'))",
-        [],
-        |row| row.get(0),
-    )
+    let mut statement = conn.prepare("SELECT sql FROM sqlite_schema")?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        if let ValueRef::Text(sql) | ValueRef::Blob(sql) = row.get_ref(0)?
+            && sql.windows(b"dbstat".len()).any(|word| word.eq_ignore_ascii_case(b"dbstat"))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// SQLite says of the names it passes that their case is arbitrary.
