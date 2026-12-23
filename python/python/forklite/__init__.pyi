@@ -19,6 +19,9 @@ class Stats(TypedDict):
     pool_opened: int
     pool_reused: int
     pool_discarded: int
+    quota_peak_pages: int
+    quota_written_pages: int
+    quota_refused: int
 
 class Error(Exception): ...
 class SqliteError(Error):
@@ -41,6 +44,7 @@ class Database:
         max_rows: int | None = 1_000_000,
         max_bytes: int | None = 67_108_864,
         deadline: float | None = None,
+        quota_pages: int | None = None,
     ) -> Database: ...
     @property
     def head(self) -> Snapshot: ...
@@ -153,6 +157,7 @@ def load(
     max_rows: int | None = 1_000_000,
     max_bytes: int | None = 67_108_864,
     deadline: float | None = None,
+    quota_pages: int | None = None,
 ) -> Database: ...
 def loads(
     data: bytes,
@@ -164,5 +169,6 @@ def loads(
     max_rows: int | None = 1_000_000,
     max_bytes: int | None = 67_108_864,
     deadline: float | None = None,
+    quota_pages: int | None = None,
 ) -> Database: ...
 def sqlite_version() -> str: ...

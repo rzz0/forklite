@@ -116,8 +116,7 @@ are held like any other. Use it for the SQL the program wrote itself: a
 `PRAGMA`, a `VACUUM`, an integrity check.
 
 A policy says what a statement may do. It does not bound how long one runs
-or how much memory it takes: the next section does the first, and nothing
-does the second yet.
+or how many pages it fills: the next two sections do.
 
 ## How long a statement may run
 
@@ -147,6 +146,40 @@ What a deadline is, and what it is not:
   asked.
 - A commit and a rollback are never what is stopped.
 - A `Fork` has no deadline, as it has no policy and no limit.
+
+## How many pages a call may hold
+
+`quota_pages` is an argument of the same three: how many pages of 4 KiB the
+files of one call on a `Snapshot` may hold at one time beyond the pages of
+its snapshot, and those of one `Transaction` from its `begin` to its end.
+The files are the private copy the call writes and what SQLite keeps in
+temporary files for it. `None`, the default, is no quota.
+
+```
+db = forklite.load("app.db", quota_pages=16_384)    # 64 MiB
+```
+
+A write that needs a page more raises `SqliteError` with the code
+`sqlite3.SQLITE_FULL`, and the call keeps nothing: the snapshot is what it
+was, and the next call has a count of its own. `db.stats()` says what the
+calls of a database with a quota did: `quota_peak_pages`, the most one call
+held; `quota_written_pages`, a diagnostic the quota does not look at; and
+`quota_refused`, the calls in which a write was refused.
+
+What a quota is, and what it is not:
+
+- In a transaction the refusal may come late. SQLite keeps the pages a
+  transaction changes in its cache and writes them when the cache is full or
+  at the commit, so a transaction over its quota is refused by a later
+  statement or by its commit, and keeps nothing either way.
+- With a quota `SAVEPOINT` is refused under every policy, with
+  `sqlite3.SQLITE_AUTH`: an open savepoint keeps pages in memory that
+  nothing counts.
+- It bounds the pages the library keeps for a call, not the memory of the
+  process. What SQLite holds in its own memory is not counted: the page
+  cache of the connection (`cache_pages`), a sort that fits in memory, and
+  the first 2,000 KiB of a temporary table.
+- A `Fork` has no quota.
 
 ## What differs between two snapshots
 
@@ -206,10 +239,10 @@ A database lives in one process; another process has to load its own.
 
 ## Not there yet
 
-- No call has a bound on the pages it writes: the page quota of the Rust
-  crate is not reachable from Python. A statement a policy allows can still
-  fill memory, so a policy and a deadline are not enough for SQL from a
-  source that means harm.
+- A policy, a deadline and a quota bound what the SQL of a call may do,
+  for how long and in how many pages. They are not a boundary around SQLite
+  itself: a fault in SQLite is not something they stop, so they are not
+  enough for SQL from a source that means harm.
 - No `sqlite3.Connection` and no DB-API (PEP 249) layer, so SQLAlchemy and
   pandas do not work on it.
 - Wheels do not support the free-threaded build of Python.

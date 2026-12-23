@@ -169,6 +169,9 @@ def test_stats_say_what_the_pool_did():
         "pool_opened",
         "pool_reused",
         "pool_discarded",
+        "quota_peak_pages",
+        "quota_written_pages",
+        "quota_refused",
     }
     assert all(isinstance(value, int) for value in before.values())
     head = db.head
