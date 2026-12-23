@@ -1,8 +1,10 @@
+from collections.abc import Callable
 from os import PathLike
-from typing import Literal
+from typing import Literal, TypeVar
 
 from . import Database, Diff, Params, Snapshot, Value
 
+T = TypeVar("T")
 # The policies an environment takes: every one but "trusted".
 Policy = Literal["read_only", "dml", "dml_ddl"]
 
@@ -41,6 +43,9 @@ class Environment:
     @property
     def base(self) -> Snapshot: ...
     def episode(self) -> Episode: ...
+    def run(
+        self, task: Callable[[Episode], T], episodes: int, workers: int | None = None
+    ) -> list[T]: ...
 
 class Episode:
     def __init__(self, environment: Environment) -> None: ...

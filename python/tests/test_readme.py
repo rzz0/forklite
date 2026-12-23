@@ -61,6 +61,8 @@ def test_the_example_of_the_episodes_runs(tmp_path, monkeypatch):
     # The episode is back at the base, and the base is as it was.
     assert episode.checkpoint().same_as(env.base) and episode.diff().is_empty
     assert env.base.query(names_of) == all_three
+    # Four episodes each saw their own change and nothing of the others.
+    assert names["results"] == [[("AUGUSTA",), ("GRACE",), ("EDSGER",)]] * 4
     # What the text beside the example says the database was opened with.
     db = env.database
     assert (db.policy, db.deadline, db.quota_pages) == ("dml", 30.0, 16_384)
