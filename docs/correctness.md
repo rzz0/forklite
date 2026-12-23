@@ -257,32 +257,48 @@ Severity, in one table:
 
 A snapshot keeps its parent's id unless the transaction that produced it left
 the schema cookie different from the cookie it started with; then it gets an id
-no other snapshot has. A pooled connection remembers the id whose schema it
-parsed and is pointed only at snapshots that carry that id.
+no other snapshot has. When the schema has a virtual table it gets one also if
+the transaction changed the file in any way, and every snapshot of a fork gets
+one, changed or not. A pooled connection remembers the id whose schema it
+parsed, takes the id of a child it made, and is pointed only at snapshots that
+carry the id it has.
 
-Assumptions:
+Assumptions, the last two only for a schema with a virtual table:
 
 - (A1) Every committed transaction that changes the schema leaves the cookie
   different from its starting value.
 - (A2) A connection that commits a schema change holds the new schema in memory
   afterwards (SQLite parses the new rows into it, or resets it).
 - (A3) The page cache is purged on every re-point.
+- (A4) A schema with a virtual table is seen to have one, and a call that
+  changes the file leaves the change counter of its header different from that
+  of the snapshot it began on.
+- (A5) A module is right about a file that moves in one line of versions, by
+  transactions of its own connection, committed or rolled back. That is how
+  stock SQLite uses it. FTS4 has an exception, which changes no answer
+  ([below](#what-was-not-done)).
 
 Then, for a pooled connection with id S: (i) all snapshots with id S have the
 same schema and the same cookie, because a child with a different schema has a
-different cookie (A1) and so a different id; (ii) the connection's in-memory
-schema is that schema (A2); (iii) every statement in its cache was compiled
-either under that schema, or earlier in the connection's life under another
-one. A statement records two things when it is compiled: the in-memory cookie
-(line 129686) and the schema's generation counter (129687). `OP_Transaction`
-lets it run without recompilation only if the first equals the file's cookie and
-the second equals the connection's current generation (102293). A connection's
-id changes only through its own schema-changing commit, which raises the cookie,
-so statements from before it fail the first test. A schema change that was
-rolled back leaves the cookie where it was; the generation counter, incremented
-whenever the in-memory schema is cleared (135951), and SQLite's expiry of
-prepared statements on a schema change are what stop a statement compiled
-inside that transaction from running afterwards.
+different cookie (A1) and so a different id, and with a virtual table they are
+one file, because a child with any difference has a different id (A4); (ii) the
+connection's in-memory schema is that schema (A2), and what the modules of its
+virtual tables keep is about that file (A5), because the connection came to S by
+opening on it or by making it, and a `read` that changed the file closed its
+connection; (iii) every statement in its cache was compiled either under that
+schema, or earlier in the connection's life under another one. A statement
+records two things when it is compiled: the in-memory cookie (line 129686) and
+the schema's generation counter (129687). `OP_Transaction` lets it run without
+recompilation only if the first equals the file's cookie and the second equals
+the connection's current generation (102293). A connection's id changes only
+through its own commit. One that changed the schema raised the cookie, so
+statements from before it fail the first test. One that changed only rows, which
+gives a new id when there is a virtual table, left the schema, the cookie and
+the generation as they were, so statements from before it run, and are right. A
+schema change that was rolled back leaves the cookie where it was; the
+generation counter, incremented whenever the in-memory schema is cleared
+(135951), and SQLite's expiry of prepared statements on a schema change are what
+stop a statement compiled inside that transaction from running afterwards.
 
 This is an argument, not a proof, with three caveats. A2 is read from SQLite's behaviour and tested only indirectly, by every
 scenario in which a connection commits a schema change and is then used on the
@@ -296,13 +312,14 @@ settings (X19).
 A transaction that fails is rolled back, the file's cookie returns to its
 starting value and SQLite resets the in-memory schema if it had changed; the
 library additionally refuses to reuse a connection whose cookie differs from the
-one recorded at checkout. Scenarios 09 and 10 test this.
+one recorded at checkout, and with a virtual table one whose change counter
+does. Scenarios 09 and 10 test the first, `tests/pool.rs` the second.
 
 Where the assumptions break:
 
 | Break | Effect | Classification | Test |
 |---|---|---|---|
-| `PRAGMA schema_version = N` sets the cookie back after a schema change in the same transaction (A1) | the child keeps the parent's id; a connection that parsed the parent's schema is pointed at it | SQLite documents this pragma as able to cause "incorrect answers and/or database corruption" (in its pragma documentation); outside the contract | X17: fails in every variant that keeps a schema, including the content hash, which is only recomputed when the cookie changed |
+| `PRAGMA schema_version = N` sets the cookie back after a schema change in the same transaction (A1) | without a virtual table, the child keeps the parent's id; a connection that parsed the parent's schema is pointed at it | SQLite documents this pragma as able to cause "incorrect answers and/or database corruption" (in its pragma documentation); outside the contract | X17: fails in every variant that keeps a schema, including the content hash, which is only recomputed when the cookie changed |
 | `PRAGMA writable_schema = ON` and direct edits of the schema table (A1) | as above | documented as dangerous; outside the contract | not tested |
 | 2^32 schema changes in one lineage (A1) | cookie repeats | not reachable in practice | not tested |
 | Repeated `ANALYZE` | statistics differ between snapshots with one id; plans differ, results do not | same as two stock connections to one file, where the second keeps old statistics until it reloads | X18: plan differs in every variant that keeps a schema |
@@ -337,7 +354,11 @@ and a branch is to behave as an independent copy: neither of SQLite's built-in
 validators is unique once history branches, because the change counter and
 the cookie both repeat across siblings. The encoding is a free choice among
 the four that pass; the library uses the lineage id because it costs nothing
-per commit.
+per commit. All of this is about the schema. For what a virtual table keeps,
+none of the four is enough, and the library gives a new lineage id to every
+version. A commit still costs nothing, but for one look at the schema by each
+connection, and a call on a sibling opens a connection
+([architecture.md](architecture.md#connection-reuse)).
 
 ## What was not done
 

@@ -160,29 +160,40 @@ range. The check matters for a build that links a system SQLite or a later
 
 **Schema.** Dropping the page cache does not make SQLite parse the schema
 again; it keeps the schema it parsed until it sees another schema cookie, and
-sibling branches that each changed the schema once carry the same cookie.
-A connection used on such a sibling reads and writes through the wrong
-schema. So every snapshot carries a schema id: a child inherits its parent's
-id unless its transaction changed the schema, in which case it gets a new
-one. A pooled connection remembers the id it parsed and serves only snapshots
-with that id; for any other snapshot a new connection is opened.
-[correctness.md](correctness.md) has the failing programs, the
-alternatives that were tried and the limits of this scheme.
+sibling branches that each changed the schema once carry the same cookie. A
+connection used on such a sibling reads and writes through the wrong schema.
+So every snapshot carries a schema id: a child inherits its parent's id unless
+its transaction changed the schema, or changed anything while the schema has a
+virtual table, in which case it gets a new one. A pooled connection remembers
+the id it parsed and serves only snapshots with that id; for any other
+snapshot a new connection is opened. [correctness.md](correctness.md) has the
+failing programs, the alternatives that were tried and the limits of this
+scheme.
 
 **Virtual tables.** A module keeps what it likes in the connection. FTS5 keeps
-the configuration of a table and the list of its segments, and tells by
-counters whether they are still those of the file. The counters repeat across
-siblings, as the schema cookie does, and `PRAGMA integrity_check` does not
-look at them. So when the schema has a virtual table, every transaction that
-changed the file gives its snapshot a new schema id, and a `read` that wrote
-closes its connection. A pooled connection then follows one line of versions,
-which is all a module sees on a connection of stock SQLite, and the library
-has to know nothing about any module.
+the configuration of a table and the list of its segments. A counter in the
+file tells it whether the configuration is still the one it knows, and that
+counter repeats across siblings, as the schema cookie does. For the segments
+it asks `PRAGMA data_version`, which moves whenever the connection is pointed
+at a snapshot. `PRAGMA integrity_check` asks neither. So when the schema has a
+virtual table, every transaction that changed the file gives its snapshot a
+new schema id, and a `read` that wrote closes its connection. A pooled
+connection then follows one line of versions, which is all a module sees on a
+connection of stock SQLite, and the library has to know nothing about any
+module.
 
 The price is a new connection for a call on any version but the last one a
 pooled connection made or served. It falls on every module, R-tree too, which
 keeps nothing that was seen to go wrong: a list of harmless modules would be a
 claim about each version of SQLite.
+
+With no virtual table the price is the look that finds none. A pooled
+connection looks once for each schema, after the first call that changed the
+file. A fork looks when it is asked for a snapshot of a schema it does not
+know yet, and reads every row of it: about 10 µs with 20 tables and 50 µs with
+200, for a call that takes less than 1 µs without. Forks share the last schema
+that one of them found to have none, so forks of one schema look once, and
+forks of two schemas by turns look every time.
 
 `has_virtual_table` in `db.rs` decides, once for each connection and schema,
 when it first matters. A wrong yes costs a connection and a wrong no can cost
@@ -458,7 +469,7 @@ Measured on a table of 4,000 rows in 269 pages (`tests/quota.rs`):
 | `tests/cost.rs` | what operations cost, on counters and at two database sizes with the same bounds: a head, a clone and a fork allocate nothing; a read leaves nothing behind; a one-row step costs at most two pages and two paths of the page tree, a ten-row step eleven; a read 300 steps from the base reads the pages a read one step from it does; a thousand steps and reads open no connection, and neither do a thousand transactions that were handed out, committed or abandoned; a schema change opens one; a diff of a snapshot with itself, with a clone or with what a transaction that wrote nothing gave opens no connection and reads no page, and a diff of two snapshots that differ opens one and leaves nothing; a diff of two snapshots with most pages rewritten and no row changed is empty, and looks into the nodes of the page trees on the way to the first page and no other; a thousand live snapshots cost what they changed and nothing once dropped. With connections opened on every call, or left bound while idle, or with an abandoned transaction that is not rolled back, it fails. Needs the cargo feature `probe` |
 | `tests/diff.rs` | `Snapshot::diff` on pairs of snapshots of random trees, a parent and its child and any two, against two things that do not share its code: the diff applied to a stock copy of the first snapshot's twin gives what the second's twin holds, schema and rows and rowids, and back; and the twins compared by `EXCEPT` in stock SQLite give the same rows and keys. The trees start from tables of the three shapes with rows and grow by the SQL of `tests/common/mod.rs`, with `VACUUM` now and then. Cases written by hand for what that SQL does not write: a value that changed type, case under a collation, or to `NULL`; names that need quotes; a column called `rowid`; a table that hides its rowid, which is refused. 64 trees in the long run |
 | `tests/diff_wide.rs` | `Snapshot::diff` on tables as wide as SQLite makes them, where a condition with a term for each column is an expression deeper than SQLite prepares unless its terms are joined half with half: tables of 498 to 1999 columns with a rowid and with a key of one column, and of 496 to 1000 columns that are all in the key, each left alone while another table changes, then with a row inserted, one deleted, and two changed in the last column, in value and in type alone. The rows the diff has to give are written out, and the diff applied to a stock database that ran the statements of the first snapshot gives what one that ran those of the second holds, and back. A wide table that is new is given whole. Then narrow tables of every width up to 33, with a row for each column that differs from another in that column alone, and the same for the columns of a key, so that a condition wrong in one part gives a wrong answer. With the terms joined as a chain it fails from 499 columns and from a key of 497. The two things a diff does not answer are held to an error and to nothing left broken: a table whose key and columns are more than the 2000 values SQLite gives a row, a rowid with 2000 columns or 1001 columns all in the key, fails every diff that compares it with SQLite's `too many columns in result set`, after which the snapshots read and are written to as before and a diff that compares no such table answers; and text that is not UTF-8 fails a diff that has to give it, in a row or in a key, and no other. With such text read as replacement characters, or a query SQLite does not prepare taken for one with no rows, it fails |
-| `tests/sandbox.rs` | the policy against a table of its own: every action code of the bundled `sqlite3.h`, every function and every pragma of the engine has a line, or the test fails; each statement of the table asks stock SQLite about the action its line names; each runs under every preset and is refused exactly where its line says, virtual tables, renames, triggers and tables of SQLite's own included. `apply` and `begin` work under every preset and a statement cannot end their transaction; thirty-odd calls, refused ones among them, open one connection and discard none; the settings behind the authorizer are read back, also after an `on_connect` that unset them. With the authorizer taken away the table fails and the settings still stop a write under `ReadOnly` and an attach under every preset. Files made by stock SQLite, with tables declared with `dbstat` and with each function the policy keeps from a schema in each place that can call one, are refused in every call, on new and on reused connections, and work with no policy and on a fork; a hook is refused such a table too, whatever it does with it, and a schema that is longer, wider or deeper than the limits a hook sets, those SQLite recommends among them, is served; full-text search gives what it gives without a policy. With a deadline, a statement that never ends is stopped within its budget in `read`, `apply` and `begin`, the call that follows has its own time on the same connection, and two thousand rounds of calls with a budget of nothing lose no connection, which they do if the library's own statements are held to the clock. Every statement of the table runs again through `read`, `apply` and a transaction from `begin` that is committed, rolled back and dropped, beside a stock database that is given what the policy let through: what a call gives equals it, a refusal leaves no trace, the snapshot the calls were made on and the next pooled read of it do not change, and no connection is closed but that of a `read` that changed the schema or left a savepoint open |
+| `tests/sandbox.rs` | the policy against a table of its own: every action code of the bundled `sqlite3.h`, every function and every pragma of the engine has a line, or the test fails; each statement of the table asks stock SQLite about the action its line names; each runs under every preset and is refused exactly where its line says, virtual tables, renames, triggers and tables of SQLite's own included. `apply` and `begin` work under every preset and a statement cannot end their transaction; thirty-odd calls, refused ones among them, open one connection and discard none; the settings behind the authorizer are read back, also after an `on_connect` that unset them. With the authorizer taken away the table fails and the settings still stop a write under `ReadOnly` and an attach under every preset. Files made by stock SQLite, with tables declared with `dbstat` and with each function the policy keeps from a schema in each place that can call one, are refused in every call, on new and on reused connections, and work with no policy and on a fork; a hook is refused such a table too, whatever it does with it, and a schema that is longer, wider or deeper than the limits a hook sets, those SQLite recommends among them, is served; full-text search gives what it gives without a policy. With a deadline, a statement that never ends is stopped within its budget in `read`, `apply` and `begin`, the call that follows has its own time on the same connection, and two thousand rounds of calls with a budget of nothing lose no connection, which they do if the library's own statements are held to the clock. Every statement of the table runs again through `read`, `apply` and a transaction from `begin` that is committed, rolled back and dropped, beside a stock database that is given what the policy let through: what a call gives equals it, a refusal leaves no trace, the snapshot the calls were made on and the next pooled read of it do not change, and no connection is closed but that of a `read` that changed the file, whose schema has virtual tables, or left a savepoint open |
 | `tests/quota.rs` | the page quota beside a stock SQLite database that is given the statements that succeeded and no other: the pages alive in the process, read from another thread while a call runs, never pass what was alive before plus the quota; a call that is refused keeps nothing, the snapshot it began on reads as before and passes the integrity check, and its connection is idle in the pool or was closed and counted; the calls after it read what the stock database holds. A transaction has one quota and the next call its own; four threads each have theirs; a sort on SQLite's worker threads stays within its quota; a sort and a temporary table are counted, and are in files only under a quota; what `on_connect` allocates is within the quota of the call, a hook that moves what is temporary to memory is refused, and a call that does loses its connection; savepoints are refused only under one. Sixteen seeded runs of random calls, quotas and cache sizes, a third of them under `Policy::DmlDdl`. The budget and the VFS of a connection have unit tests that call the callbacks without SQLite, eight threads writing to files of one budget among them, under Miri too |
 | `tests/escape.rs` | a recorder in the place of every VFS of the platform, the default first, that opens, deletes and loads nothing and writes down what it was asked for. On a database with no policy an `ATTACH` or a `VACUUM INTO` through a VFS of the platform and the load of an extension are recorded; under every preset nothing is, for those and for every other way SQL has to a file or to code, on a connection whose `on_connect` turned extension loading on; and with no policy the library's own work, temporary files and `VACUUM` included, leaves the record empty. With the authorizer taken away the record stays empty under every preset as well, which it does not if extension loading is left as `on_connect` set it |
 | `tests/schema_reuse.rs` | trees of branches whose schemas diverge, compared node by node with independent copies: statement results, schema rows, table contents, `PRAGMA integrity_check`; pools of 0, 1 and 16 |
@@ -532,23 +543,27 @@ one, and what the tests answer to each.
 
 **What becomes of the connection?**
 
-- Held: the pooled read that follows each call shows the three plain
-  tables of the fixture as the stock database has them. After a call that
-  left the schema as it was, that read is on the connection the call gave
-  back, which is where a transaction left open or a page left in a cache
-  would show: the counters of the pool say it opened none and reused one. A
-  call that changed the schema gives its connection back for the snapshot
-  it made. That snapshot is then read through the pool, on that connection
-  by the same counters, and holds what the stock database holds. A refusal in `read`, `apply` or `begin`, a
-  transaction rolled back or dropped, and a statement stopped by the
-  deadline cost no connection: the counters of the pool say one was opened
-  and none closed. With a transaction that is abandoned and not rolled
-  back, or a connection counted as clean while one is open, these fail.
-- Two things do cost a connection, and the test names them from what stock
-  SQLite does with the statement. A `read` has no transaction of the
-  library's around it. One whose SQL changed the schema, which `DmlDdl`
-  allows, or left a savepoint open, which `Dml` allows, gives back a
-  connection that is closed and not reused. Nothing of the call is kept
+- Held: the pooled read that follows each call shows the three plain tables
+  of the fixture as the stock database has them. The fixture has virtual
+  tables, so a change of a row counts as a change of the schema does. After a
+  call that left the file as it was, that read is on the connection the call
+  gave back, which is where a transaction left open or a page left in a cache
+  would show: the counters of the pool say it opened none and reused one. An
+  `apply` or a committed transaction that changed the file gives its
+  connection back for the snapshot it made. That snapshot is then read
+  through the pool, on that connection by the same counters, and holds what
+  the stock database holds. A refusal in `read`, `apply` or `begin`, a
+  transaction rolled back or dropped, and a statement stopped by the deadline
+  (on the fixture without its virtual tables) cost no connection: the
+  counters of the pool say one was opened and none closed. With a transaction
+  that is abandoned and not rolled back, or a connection counted as clean
+  while one is open, these fail.
+- Two things do cost a connection, and the test names them from what the
+  statement does on a fork. A `read` has no transaction of the library's
+  around it. One whose SQL changed the file, or left a savepoint open, gives
+  back a connection that is closed and not reused. `Dml` allows both. In a
+  database with no virtual table a changed row costs nothing, and only a
+  changed schema does, which takes `DmlDdl`. Nothing of the call is kept
   either way; the next call opens a connection.
 - Not held: that next read compares three tables and not the whole
   database, because the preset that only reads cannot read every table of

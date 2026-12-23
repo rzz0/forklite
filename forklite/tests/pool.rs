@@ -454,14 +454,15 @@ fn a_limit_of_the_hook_does_not_hide_a_virtual_table() -> Result<(), Error> {
     siblings_rank_apart(&Db::import_bytes(&image, opts)?.head())
 }
 
+/// Two changes of the configuration, as many as `secure-delete` and the first
+/// delete under it make.
+const TWO_SETTINGS: &str = "INSERT INTO ft(ft, rank) VALUES ('automerge', 4);
+                            INSERT INTO ft(ft, rank) VALUES ('usermerge', 4);";
+
 /// An index of FTS5 in which a delete was made with the configuration of a
-/// sibling. `usermerge` stands for any second change: two on each side.
+/// sibling.
 fn cut_beside_a_secure_sibling(base: &Snapshot) -> Result<Snapshot, Error> {
-    let plain = after(
-        base,
-        "INSERT INTO ft(ft, rank) VALUES ('automerge', 4);
-         INSERT INTO ft(ft, rank) VALUES ('usermerge', 4);",
-    )?;
+    let plain = after(base, TWO_SETTINGS)?;
     // The first such delete writes the version of the format, which is the
     // second change of the configuration here.
     let _secure = after(
@@ -484,6 +485,21 @@ fn a_write_to_a_sibling_leaves_its_fts5_index_sound() -> Result<(), Error> {
         assert_eq!(text(fork.conn(), LAST)?, "53,52,51", "pool of {pool_size}");
         assert_eq!(text(fork.conn(), CHECK)?, "ok", "pool of {pool_size}");
     }
+    Ok(())
+}
+
+/// The other way round: the index is sound, and read as if no delete in it had
+/// been made under `secure-delete`. No check of the index tells.
+#[test]
+fn a_search_of_a_secure_sibling_finds_its_own_rows() -> Result<(), Error> {
+    let (_db, base) = db_with_fts5(pool_of(1), 100)?;
+    let secure = after(
+        &base,
+        "INSERT INTO ft(ft, rank) VALUES ('secure-delete', 1);
+         DELETE FROM ft WHERE rowid >= 54;",
+    )?;
+    let _plain = after(&base, TWO_SETTINGS)?;
+    assert_eq!(secure.read(|c| text(c, LAST))?, "53,52,51");
     Ok(())
 }
 
@@ -580,6 +596,24 @@ fn a_virtual_table_made_or_dropped_later_is_noticed() -> Result<(), Error> {
         snapshot.read(|c| text(c, CHECK))?;
     }
     assert_eq!(pool_counts(&db).0, opened + 1);
+    Ok(())
+}
+
+/// Forks share the last schema that one of them found to have no virtual
+/// table. A schema that has one must not be taken for it by the next fork.
+#[test]
+fn a_second_fork_of_one_version_knows_of_the_virtual_table() -> Result<(), Error> {
+    let _forks = forks();
+    let (_db, base) = db_with_fts5(pool_of(1), 3)?;
+    base.fork()?.snapshot()?;
+    let fork = base.fork()?;
+    fork.conn().execute_batch("INSERT INTO ft(ft) VALUES ('optimize');")?;
+    let one = fork.snapshot()?;
+    fork.conn().execute_batch("INSERT INTO ft VALUES ('bird', '');")?;
+    let two = fork.snapshot()?;
+    for snapshot in [&one, &two, &one] {
+        assert_eq!(snapshot.read(|c| text(c, CHECK))?, "ok");
+    }
     Ok(())
 }
 
@@ -722,6 +756,7 @@ fn siblings_with_virtual_tables_answer_as_on_connections_of_their_own() -> Resul
     assert!(wrong.is_empty(), "{wrong:#?}");
     Ok(())
 }
+
 /// The value of the row `id`, read on the connection of a transaction that
 /// is open.
 fn seen_inside(tx: &OpenTransaction, id: i64) -> i64 {

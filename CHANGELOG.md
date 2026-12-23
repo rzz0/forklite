@@ -6,25 +6,44 @@ moving to a new major version of `rusqlite` counts as a breaking change.
 
 ## Unreleased
 
-- **In 0.1.1 a pooled call could commit a damaged FTS5 index.** It took two
-  branches of one snapshot. On one, `secure-delete` was set and a row
-  deleted. On the other, settings of the same table were changed as many
-  times, the first such delete counting as one, and then a `DELETE`, an
-  `UPDATE` or an `INSERT OR REPLACE` ran through `apply` or `begin`. A search
-  of the snapshot this made could return rows that do not exist and miss some
-  that do, with no error, and so could one of a file exported from it.
-  `PRAGMA integrity_check` on a fork or on the exported file says whether a
-  snapshot is damaged, and `INSERT INTO ft(ft) VALUES('rebuild')`, with the
-  name of the table for `ft`, repairs it: the rows themselves were not
-  touched. A contentless table cannot be rebuilt and has to be filled again.
-  Two more wrong answers had the same cause: a sibling's `rank`, and a pooled
-  `integrity_check` that reported damage in a sound snapshot.
+- **In 0.1.1 a pooled call could commit a damaged FTS5 index or return wrong
+  rows.** Only an FTS5 table is concerned, and only one with `secure-delete`
+  set on one branch of a snapshot and not on another. A pooled connection kept
+  the settings of the table from the branch it served last, when they had been
+  changed as many times on both; the first delete under `secure-delete` counts
+  as one more change.
+  - On the branch without `secure-delete`, an `apply` that deleted from the
+    table could commit a damaged index. `DELETE`, `UPDATE` and
+    `INSERT OR REPLACE` delete, and so does
+    `INSERT INTO ft(ft, rowid, ...) VALUES('delete', ...)`, which keeps
+    external content and contentless tables up to date, often from a trigger.
+  - On such an index, in an exported file too, a search from the last row to
+    the first (`ORDER BY rowid DESC`, `max(rowid)`) could return a row 0 that
+    does not exist, miss rows that do, or fail with `fts5: corruption found`.
+  - On the branch with `secure-delete`, a `read` or an `apply` could give the
+    same wrong answers although the index is sound, so no check tells.
+
+  To look for damage, run `PRAGMA integrity_check` on a fork of the snapshot
+  or on the exported file. SQLite looks into FTS5 there since 3.44.0, and an
+  older version says `ok` of a damaged file; with one, run
+  `INSERT INTO ft(ft) VALUES('integrity-check')`, which fails if the index of
+  the table `ft` is damaged. `INSERT INTO ft(ft) VALUES('rebuild')` repairs
+  it: the rows themselves were not touched. A contentless table cannot be
+  rebuilt and has to be filled again. No check finds what a program wrote from
+  a wrong answer, and no rebuild repairs it.
+
+  Without `secure-delete` too, a search could sort by the `rank` set on
+  another branch, and `PRAGMA integrity_check` in a `read` could report damage
+  in a sound snapshot.
 - With a virtual table of any module in the schema, a pooled connection now
   goes from a snapshot only to the child it made, and a `read` that wrote
   closes its connection. Many calls on siblings of one base therefore open a
   connection each: `apply` after `apply` on one base took about 0.35 ms with
-  20 tables in the schema and 1.3 ms with 200, where it took 12 µs. A
-  database with no virtual table is served as before.
+  20 tables in the schema and 1.3 ms with 200, where it took 12 µs. With no
+  virtual table, pooled calls are served as before, but `Fork::snapshot` may
+  read the schema to see that there is none: once for each schema of a fork,
+  unless the last fork that looked had the same one. That took about 10 µs
+  with 20 tables and 50 µs with 200, for a call that took less than 1 µs.
 - The page cache of a reused connection is purged with
   `SQLITE_FCNTL_RESET_CACHE`, which SQLite documents, in place of a forged
   read of the file's change counter, which relied on how the pager is

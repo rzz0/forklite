@@ -457,6 +457,10 @@ pub struct Options {
     /// tables made with it. One that is used by its name alone, without
     /// `CREATE VIRTUAL TABLE`, is not in the schema and the library does not
     /// see it: it must keep nothing of the database between statements.
+    ///
+    /// A setup that changes the database, and not only the connection, costs
+    /// every [`Snapshot::read`] a new connection when the schema has a virtual
+    /// table: the connection no longer has the file of the snapshot.
     pub on_connect: Option<ConnectHook>,
     /// What the SQL run by [`Snapshot::apply`], [`Snapshot::read`] and
     /// [`Snapshot::begin`] may do; see [`Policy`]. The default asks
@@ -1027,9 +1031,13 @@ impl Lease {
     /// the lease was bound to and the schema has a virtual table. The schema
     /// is asked only when the file changed, and once.
     ///
-    /// The counter tells: a lease starts unlocked, so the first transaction
-    /// of a call that changes the file increments it, whatever the call does
-    /// to the locking mode.
+    /// The counter tells. A reused connection starts unlocked, so the first
+    /// transaction of a call that changes the file increments it, whatever
+    /// the call does to the locking mode. A new one may have the exclusive
+    /// mode from `on_connect`, in which the counter moves once: the first
+    /// change is the hook's then or the call's, and either is seen, because
+    /// `self.counter` is that of the snapshot. Such a connection keeps its
+    /// lock and is not reused.
     fn moved_virtual_tables(&mut self, counter: u32) -> bool {
         if counter == self.counter {
             return false;
@@ -1952,9 +1960,15 @@ impl Fork {
         &mut self.conn
     }
 
-    /// Freezes the committed state of this fork. O(1). Fails while a write
+    /// Freezes the committed state of this fork. Fails while a write
     /// transaction is in progress, and when the `main` database of the
     /// connection is no longer the fork ([`Error::MainReplaced`]).
+    ///
+    /// O(1), but for a look at the schema: a fork that does not know yet
+    /// whether its schema has a virtual table reads the rows of
+    /// `sqlite_schema` to see. It does so at most once for each schema it
+    /// has, and not at all for the one that the last fork of the database
+    /// that looked found to have none.
     pub fn snapshot(&self) -> Result<Snapshot, Error> {
         let opts = &self.shared.opts;
         // The table frozen below is what the fork's file holds. A connection
