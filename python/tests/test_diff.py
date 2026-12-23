@@ -19,6 +19,7 @@ package bundles. So outcomes and contents are compared, never the text of an
 error of the twin.
 """
 
+import ast
 import sqlite3
 import struct
 import subprocess
@@ -30,6 +31,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 import forklite
+from forklite.env import Environment
 
 
 def quoted(name):
@@ -901,6 +903,201 @@ def test_the_answer_does_not_change_and_says_what_it_holds():
 
 
 # ---------------------------------------------------------------------------
+# What a diff may take: the `max_rows`, `max_bytes` and `deadline` of the
+# databases of its snapshots.
+
+
+UNLIMITED = {"max_rows": None, "max_bytes": None}
+
+
+def under(snapshot, **limits):
+    """The same content in a database of its own, with `limits` and no
+    other."""
+    return forklite.loads(snapshot.to_bytes(), **{**UNLIMITED, **limits}).head
+
+
+# Each with the rows of its answer and the bytes in them, counted by hand:
+# eight for a value, and the length of a text or a blob.
+COUNTED = [
+    # A deleted row is its key.
+    (
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, v);"
+        "INSERT INTO t VALUES (1, 'x'), (2, 'y'), (3, 'z')",
+        "DELETE FROM t WHERE id > 1",
+        2,
+        2 * 8,
+    ),
+    (
+        "CREATE TABLE t(a TEXT, b BLOB, v, PRIMARY KEY (a, b)) WITHOUT ROWID;"
+        "INSERT INTO t VALUES ('é', x'0001', 'not of the key'), ('b', x'', 0)",
+        "DELETE FROM t",
+        2,
+        (8 + 2 + 8 + 2) + (8 + 1 + 8),
+    ),
+    # A row that was inserted or updated is its key and all its values, the
+    # columns of the key again among them, and NULL is a value.
+    (
+        "CREATE TABLE t(v, w)",
+        "INSERT INTO t VALUES (NULL, 1.5), (x'00ff00', 'déjà')",
+        2,
+        3 * 8 + (3 * 8 + 3 + 6),
+    ),
+    (
+        "CREATE TABLE t(k TEXT PRIMARY KEY, v, w) WITHOUT ROWID;"
+        "INSERT INTO t VALUES ('key', 1, 'same')",
+        "UPDATE t SET v = 'new'",
+        1,
+        4 * 8 + 3 + 3 + 3 + 4,
+    ),
+    # A key SQLite has to sort is not counted twice.
+    (
+        "CREATE TABLE t(a, b, PRIMARY KEY (a, b DESC)) WITHOUT ROWID; INSERT INTO t VALUES (1, 1)",
+        "DELETE FROM t; INSERT INTO t VALUES (2, 1), (2, 2)",
+        3,
+        2 * 8 + 2 * 4 * 8,
+    ),
+    # A row of the schema is its type, name, table and statement.
+    (
+        "CREATE TABLE t(v)",
+        "CREATE VIEW seen AS SELECT v FROM t",
+        1,
+        4 * 8 + len("view" "seen" "seen" "CREATE VIEW seen AS SELECT v FROM t"),
+    ),
+    # The index of a UNIQUE has none.
+    (
+        "CREATE TABLE t(v UNIQUE)",
+        "DROP TABLE t",
+        2,
+        4 * 8 + len("table" "t" "t" "CREATE TABLE t(v UNIQUE)")
+        + 4 * 8 + len("index" "sqlite_autoindex_t_1" "t"),
+    ),
+    # One of each at once.
+    (
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, v); INSERT INTO t VALUES (1, 'a'), (2, 'b')",
+        "DELETE FROM t WHERE id = 1; UPDATE t SET v = 'bb'; INSERT INTO t VALUES (3, 'ccc');"
+        "CREATE TABLE u(x); INSERT INTO u VALUES (7)",
+        5,
+        8 + (3 * 8 + 2) + (3 * 8 + 3) + (4 * 8 + len("table" "u" "u" "CREATE TABLE u(x)")) + 2 * 8,
+    ),
+]
+
+
+@pytest.mark.parametrize("setup, change, rows, size", COUNTED)
+def test_a_diff_has_no_more_rows_and_bytes_than_its_database_hands_over(setup, change, rows, size):
+    first, second = two(setup, change)
+    whole = plain(first.diff(second))
+    for limits in ({"max_rows": rows}, {"max_bytes": size}, {"max_rows": rows, "max_bytes": size}):
+        assert plain(under(first, **limits).diff(under(second, **limits))) == whole, limits
+    few = {"max_rows": rows - 1}
+    with pytest.raises(forklite.LimitError, match=f"the diff has more than {rows - 1} rows.*max_r"):
+        under(first, **few).diff(under(second, **few))
+    small = {"max_bytes": size - 1}
+    with pytest.raises(forklite.LimitError, match=f"the diff has more than {size - 1} bytes.*max_b"):
+        under(first, **small).diff(under(second, **small))
+
+
+def test_one_value_over_the_limit_fails_a_diff_and_the_snapshots_go_on():
+    db = forklite.Database(max_bytes=1_000)
+    first = db.head.executescript("CREATE TABLE t(id INTEGER PRIMARY KEY, v)")
+    most = first.execute("INSERT INTO t VALUES (1, zeroblob(?))", (1_000 - 3 * 8,))
+    over = first.execute("INSERT INTO t VALUES (1, zeroblob(?))", (1_000 - 3 * 8 + 1,))
+    assert pairs(only_table(first.diff(most)).inserted) == [((1,), (1, bytes(976)))]
+    for _ in range(3):
+        with pytest.raises(forklite.LimitError, match="more than 1000 bytes"):
+            first.diff(over)
+    # Back again the same row is its key.
+    assert only_table(over.diff(first)).deleted == ((1,),)
+    # What differs in a value is in the answer, and what is equal is not.
+    another = over.execute("INSERT INTO t VALUES (2, NULL)")
+    assert pairs(only_table(over.diff(another)).inserted) == [((2,), (2, None))]
+    assert over.query("SELECT length(v) FROM t") == [(977,)]
+
+
+def test_a_diff_of_two_databases_is_held_to_the_smaller_of_their_limits():
+    first, second = two("CREATE TABLE t(v)", "INSERT INTO t VALUES (1), (2), (3)")
+    # Three rows of a rowid and a value: 48 bytes.
+    for limit, enough, least in (("max_rows", 3, 2), ("max_bytes", 48, 47)):
+        for a, b, passes in (
+            (enough, enough, True),
+            (enough, None, True),
+            (None, enough, True),
+            (enough, least, False),
+            (least, enough, False),
+            (least, None, False),
+            (None, least, False),
+        ):
+            one, other = under(first, **{limit: a}), under(second, **{limit: b})
+            if passes:
+                assert len(only_table(one.diff(other)).inserted) == 3
+            else:
+                with pytest.raises(forklite.LimitError, match=f"more than {least} .*{limit}"):
+                    one.diff(other)
+    # Each limit from the database that has the smaller one of it.
+    one, other = under(first, max_rows=2, max_bytes=48), under(second, max_rows=3, max_bytes=47)
+    for a, b in ((one, other), (other, one)):
+        with pytest.raises(forklite.LimitError):
+            a.diff(b)
+
+
+def test_a_diff_has_the_limits_a_database_has_unless_it_is_opened_with_others():
+    first, second = two(
+        "CREATE TABLE t(id INTEGER PRIMARY KEY)",
+        "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 1000001) "
+        "INSERT INTO t SELECT n FROM c",
+    )
+    with pytest.raises(forklite.LimitError, match="more than 1000000 rows"):
+        second.diff(first)
+    fits = second.execute("DELETE FROM t WHERE id = 1")
+    assert len(only_table(fits.diff(first)).deleted) == 1_000_000
+
+
+def test_a_snapshot_is_equal_to_itself_before_any_limit_is_looked_at():
+    first, second = two("CREATE TABLE t(v)", "INSERT INTO t VALUES (1)")
+    nothing = {"max_rows": 0, "max_bytes": 0, "deadline": 0}
+    one, other = under(first, **nothing), under(second, **nothing)
+    assert one.diff(one).is_empty and other.diff(other).is_empty
+    with pytest.raises(forklite.SqliteError, match="interrupted"):
+        one.diff(other)
+    # Two that share no page and hold the same are read, and have no row.
+    assert under(first, max_rows=0, max_bytes=0).diff(under(first)).is_empty
+
+
+def test_the_diff_of_an_episode_is_held_to_what_its_environment_was_opened_with():
+    first, _ = two("CREATE TABLE t(id INTEGER PRIMARY KEY, v)", "")
+    fill = "INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c')"
+    for limits, said in (
+        ({"max_rows": 2}, "more than 2 rows.*max_rows"),
+        ({"max_bytes": 3 * (3 * 8 + 1) - 1}, "more than 74 bytes.*max_bytes"),
+    ):
+        episode = Environment.loads(first.to_bytes(), **limits).episode()
+        episode.sql(fill)
+        with pytest.raises(forklite.LimitError, match=said):
+            episode.diff()
+        # The episode is where it was, and its next diff is its own.
+        episode.sql("DELETE FROM t WHERE id = 3")
+        assert len(only_table(episode.diff()).inserted) == 2
+
+
+def test_a_diff_that_runs_long_is_stopped_when_the_time_is_up():
+    deadline = 0.05
+    fill = (
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, v);"
+        "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 1000000) "
+        "INSERT INTO t SELECT n, 'the same' FROM c"
+    )
+    # The same rows on pages of their own: all of them are read, and no row
+    # of an answer is ever found.
+    first, _ = two(fill, "")
+    one, other = under(first, deadline=deadline), under(first)
+    for a, b in ((one, other), (other, one), (one, under(first, deadline=3600))):
+        with pytest.raises(forklite.SqliteError, match="interrupted") as error:
+            a.diff(b)
+        assert error.value.code == error.value.extended_code == sqlite3.SQLITE_INTERRUPT
+        assert a.query("SELECT v FROM t WHERE id = 7") == [("the same",)]
+    assert other.diff(under(first, deadline=3600)).is_empty
+
+
+# ---------------------------------------------------------------------------
 # Threads. Each test measures what other threads do meanwhile, or reads
 # counters of the whole process, so it runs in a process of its own.
 
@@ -1016,3 +1213,153 @@ def test_threads_compare_the_same_snapshots_at_once_and_nothing_is_left():
         """
     )
     assert out.strip() == "ok"
+
+
+def test_a_diff_that_was_stopped_leaves_nothing_behind():
+    out = in_a_new_process(
+        """
+        import gc
+
+        import forklite
+
+        FILL = (
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, v);"
+            "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 50000) "
+            "INSERT INTO t SELECT n, 'v' || n FROM c"
+        )
+        whole = forklite.Database().head.executescript(FILL).to_bytes()
+        reports = forklite.Database(pool_size=0)
+
+        def live():
+            stats = reports.stats()
+            return stats["live_pages"], stats["live_nodes"], stats["live_forks"]
+
+        nothing = live()
+        for limits, error in (
+            ({"max_rows": 3}, forklite.LimitError),
+            ({"max_bytes": 100}, forklite.LimitError),
+            ({"deadline": 0.0}, forklite.SqliteError),
+            ({"deadline": 0.002}, forklite.SqliteError),
+        ):
+            db = forklite.loads(whole, pool_size=0, **limits)
+            first = db.head
+            with first.fork() as fork:
+                fork.executescript("UPDATE t SET v = -id; CREATE TABLE u(x)")
+                second = fork.snapshot()
+            before = live()
+            for a, b in ((first, second), (second, first)) * 5:
+                try:
+                    a.diff(b)
+                except error:
+                    pass
+                else:
+                    raise AssertionError(f"{limits}: not stopped")
+                assert live() == before, (limits, live(), before)
+            assert first.query("SELECT v FROM t WHERE id = 7") == [("v7",)]
+            del db, first, second, fork, a, b
+            gc.collect()
+            assert live() == nothing, (limits, live(), nothing)
+        print("ok")
+        """
+    )
+    assert out.strip() == "ok"
+
+
+# 64 MiB in 16,384 rows of table `t`.
+ROWS = """
+    WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 16384)
+    INSERT INTO t(k, l, v) SELECT 0, n, zeroblob(4096) FROM c;
+"""
+
+
+def diff_in_a_new_process(limits, setup, change):
+    # The most memory a process ever had only grows, so each diff has a
+    # process of its own. Gives by how much it grew during the diff, and the
+    # number of rows of `t` in the answer, or None when it was refused.
+    out = in_a_new_process(
+        f"""
+        import sys
+
+        import forklite
+
+        def most():
+            if sys.platform == "linux":
+                # What this program had. `ru_maxrss` is that of the process,
+                # and starts at the most the one that made it ever had.
+                with open("/proc/self/status") as status:
+                    peak = next(line for line in status if line.startswith("VmHWM:"))
+                return int(peak.split()[1]) * 1024
+            if sys.platform != "win32":
+                import resource
+                peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+                return peak if sys.platform == "darwin" else peak * 1024
+            import ctypes
+            from ctypes import wintypes
+
+            class Counters(ctypes.Structure):
+                _fields_ = [("cb", wintypes.DWORD), ("faults", wintypes.DWORD)] + [
+                    (name, ctypes.c_size_t)
+                    for name in ("peak_set", "set", "a", "b", "c", "d", "page", "peak_page")
+                ]
+
+            counters = Counters()
+            counters.cb = ctypes.sizeof(counters)
+            ask = ctypes.WinDLL("psapi").GetProcessMemoryInfo
+            ask.argtypes = [wintypes.HANDLE, ctypes.POINTER(Counters), wintypes.DWORD]
+            process = ctypes.WinDLL("kernel32").GetCurrentProcess
+            process.restype = wintypes.HANDLE
+            assert ask(process(), ctypes.byref(counters), counters.cb)
+            return counters.peak_page
+
+        first = forklite.Database(**{limits!r}).head.executescript({setup!r})
+        second = first.executescript({change!r})
+        before = most()
+        try:
+            table = first.diff(second).tables[-1]
+            rows = len(table.deleted) + len(table.inserted) + len(table.updated)
+        except forklite.LimitError:
+            rows = None
+        print((most() - before, rows))
+        """
+    )
+    return ast.literal_eval(out)
+
+
+@pytest.mark.parametrize(
+    ("setup", "change"),
+    [
+        ("CREATE TABLE t(k INTEGER, l INTEGER, v)", ROWS),
+        # SQLite sorts the answers for the tables below, and has read all of
+        # one before it gives its first row. Here by the key, which goes both
+        # ways: the rows of one `k` at a time, and all have the same.
+        (
+            "CREATE TABLE t(k INTEGER, l INTEGER, v, PRIMARY KEY (k, l DESC)) WITHOUT ROWID",
+            ROWS,
+        ),
+        # Here a table that is new, by what `ANALYZE` left. The index was
+        # analyzed with one row in the table, and is taken for a small one.
+        # The key was analyzed again.
+        (
+            "",
+            "CREATE TABLE t(k INTEGER, l INTEGER, v, PRIMARY KEY (k, l)) WITHOUT ROWID;"
+            "CREATE INDEX i ON t(v);"
+            f"INSERT INTO t VALUES (1, 1, 1); ANALYZE; {ROWS} ANALYZE sqlite_autoindex_t_1",
+        ),
+        # The same for a table with a rowid, by an index made later.
+        (
+            "",
+            "CREATE TABLE t(k INTEGER, l INTEGER, v); CREATE INDEX i ON t(k);"
+            f"INSERT INTO t VALUES (1, 1, 1); ANALYZE; CREATE INDEX j ON t(l); {ROWS}",
+        ),
+    ],
+)
+def test_a_diff_over_a_limit_is_refused_before_its_answer_is_in_memory(setup, change):
+    # The answer is some 64 MiB, and the limits are passed at once.
+    mib = 1024 * 1024
+    grew, rows = diff_in_a_new_process(UNLIMITED, setup, change)
+    assert rows >= 16384
+    assert grew > 40 * mib, "the measure does not see the answer"
+    for limits in ({"max_rows": 100}, {"max_bytes": mib}):
+        grew, rows = diff_in_a_new_process(limits, setup, change)
+        assert rows is None
+        assert grew < 20 * mib, limits

@@ -37,7 +37,8 @@ create_exception!(
     forklite,
     LimitError,
     Error,
-    "A statement returned more rows or more bytes than its database hands to Python."
+    "A statement returned more rows or more bytes than its database hands to Python, or a \
+     diff has more than the databases of its two snapshots do."
 );
 
 /// A failure met while the interpreter lock is released. It becomes a Python
@@ -48,7 +49,8 @@ pub(crate) enum Fail {
     Closed(&'static str),
     /// The caller passed something that does not fit the statement.
     Usage(String),
-    /// The statement returned more than the database hands to Python.
+    /// The statement returned more than the database hands to Python, or
+    /// the diff has more.
     Limit(String),
 }
 
