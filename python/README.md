@@ -59,6 +59,16 @@ transaction open, `LimitError` for a statement that returns more than its
 database hands over. Parameters that do not fit the statement raise `ValueError`
 or `TypeError`, and a file that cannot be read or written raises `OSError`.
 
+A `SqliteError` says which error it was: `code` is SQLite's result code and
+`extended_code` its extended one, the number the standard module calls
+`sqlite_errorcode`. The names of the numbers are in that module:
+`sqlite3.SQLITE_CONSTRAINT`, `sqlite3.SQLITE_CONSTRAINT_UNIQUE`. A statement
+a policy refuses has `sqlite3.SQLITE_AUTH`, with one exception that is
+SQLite's own: a function a policy refuses fails with `sqlite3.SQLITE_ERROR`,
+as a misspelt one does, and only its message, `not authorized to use
+function`, tells the two apart. Both codes are `None` for an error SQLite did
+not report, such as text with a second statement in it.
+
 SQL with a NUL character in it raises `ValueError` from every method that
 takes SQL, and none of it runs: SQLite reads a statement up to the first NUL
 and would run that much without a word about the rest. A NUL in a value that

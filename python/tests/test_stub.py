@@ -93,6 +93,8 @@ def test_every_class_has_the_members_the_stub_gives_it():
         if issubclass(thing, BaseException):
             bases = [base.id for base in node.bases]
             assert bases == [thing.__mro__[1].__name__], name
+            # What an error carries besides its message.
+            assert public(thing) == set(defined(node.body)), name
             continue
         members = defined(node.body)
         assert public(thing) == set(members) - {"__new__"}, name
