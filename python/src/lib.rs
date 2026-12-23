@@ -54,6 +54,7 @@ mod values;
 
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use forklite::rusqlite::{self, Connection};
 use pyo3::exceptions::PyValueError;
@@ -97,6 +98,7 @@ fn opened(
     policy: &str,
     max_rows: Option<u64>,
     max_bytes: Option<u64>,
+    deadline: Option<f64>,
 ) -> PyResult<Opened> {
     let policy = match policy {
         "trusted" => forklite::Policy::Trusted,
@@ -109,11 +111,23 @@ fn opened(
             )));
         }
     };
+    // Seconds, as Python counts time. What is not a length of time is
+    // refused here: a negative number, one that is not a number, and one
+    // too large to count.
+    let deadline = match deadline {
+        None => None,
+        Some(seconds) => Some(Duration::try_from_secs_f64(seconds).map_err(|_| {
+            PyValueError::new_err(format!(
+                "deadline is a number of seconds, zero or more, or None, not {seconds:?}"
+            ))
+        })?),
+    };
     let opts = forklite::Options {
         pool_size,
         cache_pages,
         lookaside,
         policy,
+        deadline,
         ..forklite::Options::default()
     };
     Ok(Opened { opts, limits: Limits { rows: max_rows, bytes: max_bytes } })
@@ -143,6 +157,14 @@ fn opened(
 /// `LimitError` and returns nothing. The bytes of a result are eight for
 /// each value and the length of each text and blob. `None` is no limit,
 /// and a `Fork` has none.
+///
+/// `deadline` is how many seconds the SQL of one such call has, and of one
+/// transaction from its `begin` to its end, the time Python takes between
+/// its statements included. A statement that is running when the time is
+/// up, or is run after it, fails with `SqliteError` and the code
+/// `SQLITE_INTERRUPT`. It stops a statement that runs long, not a call made
+/// of short ones, and a commit is never what is stopped. `None` is no
+/// deadline, and a `Fork` has none.
 #[pyclass(module = "forklite", frozen)]
 struct Database {
     db: forklite::Db,
@@ -153,6 +175,7 @@ struct Database {
 impl Database {
     /// An empty database.
     #[new]
+    #[expect(clippy::too_many_arguments, reason = "the keyword arguments, one by one")]
     #[pyo3(signature = (
         *,
         pool_size=16,
@@ -161,6 +184,7 @@ impl Database {
         policy="dml_ddl",
         max_rows=Some(MAX_ROWS),
         max_bytes=Some(MAX_BYTES),
+        deadline=None,
     ))]
     fn new(
         py: Python<'_>,
@@ -170,9 +194,10 @@ impl Database {
         policy: &str,
         max_rows: Option<u64>,
         max_bytes: Option<u64>,
+        deadline: Option<f64>,
     ) -> PyResult<Self> {
         let Opened { opts, limits } =
-            opened(pool_size, cache_pages, lookaside, policy, max_rows, max_bytes)?;
+            opened(pool_size, cache_pages, lookaside, policy, max_rows, max_bytes, deadline)?;
         let db = py.detach(|| forklite::Db::new(opts)).map_err(Fail::Lib)?;
         Ok(Database { db, limits })
     }
@@ -238,6 +263,7 @@ impl Database {
     policy="dml_ddl",
     max_rows=Some(MAX_ROWS),
     max_bytes=Some(MAX_BYTES),
+    deadline=None,
 ))]
 #[expect(clippy::too_many_arguments, reason = "the keyword arguments of `Database`, one by one")]
 fn load(
@@ -249,9 +275,10 @@ fn load(
     policy: &str,
     max_rows: Option<u64>,
     max_bytes: Option<u64>,
+    deadline: Option<f64>,
 ) -> PyResult<Database> {
     let Opened { opts, limits } =
-        opened(pool_size, cache_pages, lookaside, policy, max_rows, max_bytes)?;
+        opened(pool_size, cache_pages, lookaside, policy, max_rows, max_bytes, deadline)?;
     let db = py.detach(|| forklite::Db::import_file(path, opts)).map_err(Fail::Lib)?;
     Ok(Database { db, limits })
 }
@@ -270,6 +297,7 @@ fn load(
     policy="dml_ddl",
     max_rows=Some(MAX_ROWS),
     max_bytes=Some(MAX_BYTES),
+    deadline=None,
 ))]
 #[expect(clippy::too_many_arguments, reason = "the keyword arguments of `Database`, one by one")]
 fn loads(
@@ -281,9 +309,10 @@ fn loads(
     policy: &str,
     max_rows: Option<u64>,
     max_bytes: Option<u64>,
+    deadline: Option<f64>,
 ) -> PyResult<Database> {
     let Opened { opts, limits } =
-        opened(pool_size, cache_pages, lookaside, policy, max_rows, max_bytes)?;
+        opened(pool_size, cache_pages, lookaside, policy, max_rows, max_bytes, deadline)?;
     // `bytes` never change, and the caller holds them for the length of the
     // call, so they are read with the interpreter lock released.
     let db = py.detach(|| forklite::Db::import_bytes(data, opts)).map_err(Fail::Lib)?;
