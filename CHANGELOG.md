@@ -6,6 +6,49 @@ moving to a new major version of `rusqlite` counts as a breaking change.
 
 ## Unreleased
 
+- **In 0.1.0 and 0.1.1 an FTS5 table could be damaged, give wrong rows, or
+  keep words that were deleted.** `apply` and `read` reuse connections, and a
+  reused one could work on one branch with the settings that FTS5 had read on
+  another.
+
+  *Are you affected?* Yes, if you set `secure-delete` on an FTS5 table, before
+  you branched or after, unless `pool_size` was 0. It took two branches that
+  had changed the settings of the table as often, but not in the same way, and
+  the first delete under `secure-delete` counts as a change. Then:
+  - An `apply` that deleted or updated rows could damage the index, also with
+    the `'delete'` command of external content and contentless tables.
+  - A search from the last row to the first (`ORDER BY rowid DESC`,
+    `max(rowid)`) could return a row 0 that does not exist, miss rows, or fail
+    with `fts5: corruption found`, on a damaged index and on a sound one.
+  - A deleted word could stay in the index, as if `secure-delete` were off,
+    and in every file exported since.
+
+  With `secure-delete` or without, there were two lesser effects: a search
+  could be sorted by the `rank` set on another branch, and
+  `PRAGMA integrity_check` in a `read` could report damage that is not there.
+
+  *How do you tell?* `PRAGMA integrity_check` on a fork or on an exported file
+  finds a damaged index, with SQLite 3.44.0 or later. With an older one run
+  `INSERT INTO ft(ft) VALUES('integrity-check')`, with the name of the table
+  for `ft`, which fails if the index is damaged. No check shows a word that
+  stayed or a wrong answer that was given.
+
+  *What do you do?* On a fork of each snapshot you keep, run
+  `INSERT INTO ft(ft) VALUES('rebuild')` and then `VACUUM`. The first repairs
+  the index and takes the deleted words out of it, the second takes them out
+  of the file. Replace what you exported. A contentless table cannot be
+  rebuilt: `'optimize'` in place of `'rebuild'` takes the words out, and a
+  damaged one has to be emptied with `'delete-all'` and filled again. What a
+  program wrote from a wrong answer stays as it is.
+- With a virtual table of any module in the schema, a pooled connection now
+  goes from a snapshot only to the child it made, and a `read` that wrote
+  closes its connection. Many calls on siblings of one base therefore open a
+  connection each: `apply` after `apply` on one base took about 0.35 ms with
+  20 tables in the schema and 1.3 ms with 200, where it took 12 µs. With no
+  virtual table, pooled calls are served as before, but `Fork::snapshot` may
+  read the schema to see that there is none: once for each schema of a fork,
+  unless the last fork that looked had the same one. That took about 10 µs
+  with 20 tables and 50 µs with 200, for a call that took less than 1 µs.
 - The page cache of a reused connection is purged with
   `SQLITE_FCNTL_RESET_CACHE`, which SQLite documents, in place of a forged
   read of the file's change counter, which relied on how the pager is

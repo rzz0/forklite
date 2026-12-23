@@ -680,16 +680,17 @@ const PLAIN: &str = "SELECT 't', id, v FROM t UNION ALL SELECT 'u', a, b FROM u 
 ///   connection, with everything the database holds and the integrity
 ///   check. The second is a pooled read.
 /// - **The connection a call gave back serves the next one.** A call that
-///   left the schema as it was gives back a connection the next read of the
+///   left the file as it was gives back a connection the next read of the
 ///   snapshot takes: the counters of the pool say none was opened and one
 ///   reused, and a transaction left open or a page left in a cache would
-///   show in what that read sees. A call that changed the schema gives its
-///   connection back for the snapshot it made, and it is that snapshot
+///   show in what that read sees. The fixture has virtual tables, so a call
+///   that changed anything makes a snapshot with a schema id of its own. It
+///   gives its connection back for the snapshot it made, and it is that snapshot
 ///   whose pooled read takes it and is held to the stock database; the read
-///   of the first snapshot then finds no connection of its schema, and what
+///   of the first snapshot then finds no connection of its id, and what
 ///   it reads is still held.
 /// - **No connection is lost to a refusal.** The only connections closed
-///   are those of a `read` that changed the schema or left a transaction of
+///   are those of a `read` that changed the file or left a transaction of
 ///   its own open.
 #[test]
 fn a_statement_keeps_what_its_call_keeps_and_nothing_else() {
@@ -718,7 +719,7 @@ fn a_statement_keeps_what_its_call_keeps_and_nothing_else() {
             (after.pool_opened - before.pool_opened, after.pool_reused - before.pool_reused)
         };
         // `same_schema` says the call before gave back a connection that
-        // has the schema of `base`. The read then takes that connection.
+        // has the schema id of `base`. The read then takes that connection.
         let unchanged = |what: &str, same_schema: bool| {
             let pool = counted(&|| {
                 let pooled = base.read(|conn| rows_of(conn, PLAIN)).unwrap();
@@ -764,18 +765,17 @@ fn a_statement_keeps_what_its_call_keeps_and_nothing_else() {
             let allowed = allows(policy, *least);
 
             // A `read` has no transaction of the library's around it. One
-            // that changed the schema, or left a transaction of its own
-            // open, which a savepoint does, costs its connection: it is
-            // closed and not reused. The stock database says which
-            // statements those are.
-            let stock = copy_of(&twin);
-            let cookie = |conn: &Connection| {
-                conn.query_row("PRAGMA schema_version", [], |row| row.get::<_, i64>(0)).unwrap()
-            };
-            let before = cookie(&stock);
+            // that changed the file, or left a transaction of its own open,
+            // which a savepoint does, costs its connection: it is closed and
+            // not reused. A fork says which statements those are, and the
+            // change counter SQLite keeps in the header whether one changed
+            // the file.
+            let alone = base.fork().unwrap();
+            let counter = |snapshot: &Snapshot| snapshot.export_bytes()[24..28].to_vec();
+            let before = counter(&base);
             let closes = allowed
-                && stock.execute_batch(sql).is_ok()
-                && (!stock.is_autocommit() || cookie(&stock) != before);
+                && alone.conn().execute_batch(sql).is_ok()
+                && (!alone.conn().is_autocommit() || counter(&alone.snapshot().unwrap()) != before);
 
             let closed = db.stats().pool_discarded;
             let _ = base.read(|conn| conn.execute_batch(sql));
@@ -790,7 +790,7 @@ fn a_statement_keeps_what_its_call_keeps_and_nothing_else() {
                     expected.execute_batch(&format!("BEGIN; {sql}; COMMIT")).unwrap();
                     same(&format!("apply of `{sql}`"), &next, &expected);
                     kept(&format!("apply of `{sql}`"), &next, &expected);
-                    cookie(&expected) == before
+                    counter(&next) == before
                 }
                 Err(why) => {
                     assert!(!allowed, "{policy:?}: `{sql}` in apply: {why}");
@@ -828,13 +828,13 @@ fn a_statement_keeps_what_its_call_keeps_and_nothing_else() {
                     both(AFTER);
                 }
                 // A transaction that is rolled back or dropped leaves its
-                // connection with the schema it had.
+                // connection with the schema id it had.
                 let same_schema = match end {
                     "commit" => {
                         let next = open.commit().unwrap();
                         same(&format!("a transaction with `{sql}`"), &next, &expected);
                         kept(&format!("a transaction with `{sql}`"), &next, &expected);
-                        cookie(&expected) == before
+                        counter(&next) == before
                     }
                     "rollback" => {
                         open.rollback();
@@ -906,6 +906,8 @@ fn a_statement_that_never_ends_stops_within_its_budget() {
         let db = Db::new(Options { policy, deadline: Some(BUDGET), ..Options::default() }).unwrap();
         let fork = db.fork().unwrap();
         fork.conn().execute_batch(FIXTURE).unwrap();
+        // One connection serves every call below only without these.
+        fork.conn().execute_batch("DROP TABLE f; DROP TABLE h; DROP TABLE g;").unwrap();
         let base = fork.into_snapshot().unwrap();
         let writes = allows(policy, Least::Dml);
         let endless = if writes { ENDLESS_WRITE } else { ENDLESS };
