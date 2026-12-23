@@ -274,7 +274,7 @@ what its cost follows:
 | Running SQL | SQLite runs it, reading pages from the tree through the virtual file system | SQLite itself. The layer cost about 10% on point reads and was within noise on writes and scans |
 | Dropping a snapshot | The pages no other snapshot holds are freed, one by one | The pages it alone held: up to about 0.4 µs each |
 | Import and export | The whole image is read or built in memory | The size of the database. Not timed |
-| `Snapshot::diff` (experimental, repository only) | Two snapshots that share every page are found equal without reading a row. Any other two are read in full on a connection opened for the call, and the whole answer is held in memory | The size of the tables of both snapshots, not what changed between them. Not timed, and no limit on rows, bytes or time applies to it |
+| `Snapshot::diff` (experimental, repository only) | Two snapshots that share every page are found equal without reading a row. Any other two are read in full on a connection opened for the call, and the whole answer is held in memory | The size of the tables of both snapshots, not what changed between them. Not timed. The deadline of a database is the time of the whole call. The size of the answer is bounded in the Python package, by `max_rows` and `max_bytes`, and not in the crate |
 
 The figures are from the measurements of the next section and carry its
 conditions.

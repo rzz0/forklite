@@ -8,12 +8,24 @@
 //! default of a column added later are compared as any query would see
 //! them, and the cost follows the size of the tables compared.
 //!
+//! Every row of the answer passes [`Held::row`] before it is copied out of
+//! SQLite, which is where a deadline and a caller's count of what the
+//! answer holds can end the call. That bounds the memory of a diff only
+//! while SQLite holds no rows itself, and where it sorts them it has read
+//! every one before it gives the first. Whether it does is for its planner
+//! to say, which goes by the keys and indexes of the table and by the
+//! statistics the snapshots hold. So SQLite is asked for its plan of each
+//! query ([`holds_no_rows`]), and the rows of one it would sort are counted
+//! by the query without its order first.
+//!
 //! Not part of the stable API.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use rusqlite::types::Value;
-use rusqlite::{Connection, ffi};
+use rusqlite::types::{Value, ValueRef};
+use rusqlite::{Connection, Row, ffi};
+
+use crate::deadline::Clock;
 
 /// The schema name of the second snapshot on the connection that compares.
 /// The first is `main`.
@@ -114,14 +126,108 @@ fn failure(message: String) -> rusqlite::Error {
     rusqlite::Error::SqliteFailure(ffi::Error::new(ffi::SQLITE_ERROR), Some(message))
 }
 
-fn schema(conn: &Connection, of: &str) -> rusqlite::Result<Vec<SchemaRow>> {
-    let mut stmt = conn.prepare(&format!(
-        "SELECT type, name, tbl_name, sql FROM {of}.sqlite_schema ORDER BY type, name"
-    ))?;
-    stmt.query_map([], |row| {
-        Ok(SchemaRow { kind: row.get(0)?, name: row.get(1)?, table: row.get(2)?, sql: row.get(3)? })
+/// What a caller counts the answer with: it is told of each row before any
+/// of the row is copied, how many values it has and how many bytes of text
+/// and blob are in them. Its error ends the diff.
+pub(crate) type Count<'a> = &'a mut dyn FnMut(u64, u64) -> rusqlite::Result<()>;
+
+/// What one diff is held to while its answer is built.
+pub(crate) struct Held<'a> {
+    /// When its time is up.
+    pub(crate) clock: Clock,
+    /// The caller's count, when the caller has one.
+    pub(crate) count: Option<Count<'a>>,
+}
+
+impl Held<'_> {
+    /// Asks for room for one more row of the answer, the one SQLite is at.
+    fn row(&mut self, row: &Row<'_>) -> rusqlite::Result<()> {
+        self.clock.check()?;
+        let Some(count) = &mut self.count else { return Ok(()) };
+        let (mut values, mut content) = (0_u64, 0_u64);
+        for at in 0..row.as_ref().column_count() {
+            values = values.saturating_add(1);
+            if let ValueRef::Text(bytes) | ValueRef::Blob(bytes) = row.get_ref(at)? {
+                content = content.saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+            }
+        }
+        count(values, content)
+    }
+}
+
+/// A row of `sqlite_schema` by what names it, and where it is there. The
+/// statement, which can be of any length, is left where it is.
+struct Object {
+    /// The type, the name and the table, as in [`SchemaRow`].
+    names: (String, String, String),
+    rowid: i64,
+}
+
+/// The objects of the schema of database `of`, by type and name.
+fn objects(conn: &Connection, of: &str) -> rusqlite::Result<Vec<Object>> {
+    conn.prepare(&format!(
+        "SELECT type, name, tbl_name, rowid FROM {of}.sqlite_schema ORDER BY type, name"
+    ))?
+    .query_map([], |row| {
+        Ok(Object { names: (row.get(0)?, row.get(1)?, row.get(2)?), rowid: row.get(3)? })
     })?
     .collect()
+}
+
+/// Which objects both schemas have under one statement: their rowids in the
+/// first and in the second. SQLite compares the statements, so one that is
+/// in no answer is never copied out of it.
+fn unchanged(
+    conn: &Connection,
+    before: &[Object],
+    after: &[Object],
+) -> rusqlite::Result<(BTreeSet<i64>, BTreeSet<i64>)> {
+    let mut named: BTreeMap<_, Vec<i64>> = BTreeMap::new();
+    for is in after {
+        named.entry(&is.names).or_default().push(is.rowid);
+    }
+    let mut same = conn.prepare(&format!(
+        "SELECT a.sql IS b.sql FROM main.sqlite_schema AS a, {SECOND}.sqlite_schema AS b \
+         WHERE a.rowid = ?1 AND b.rowid = ?2"
+    ))?;
+    let (mut in_first, mut in_second) = (BTreeSet::new(), BTreeSet::new());
+    for was in before {
+        // One, but in a schema somebody wrote to by hand.
+        for is in named.get(&was.names).into_iter().flatten() {
+            if same.query_row([was.rowid, *is], |row| row.get(0))? {
+                in_first.insert(was.rowid);
+                in_second.insert(*is);
+            }
+        }
+    }
+    Ok((in_first, in_second))
+}
+
+/// The rows of `sqlite_schema` of database `of` for its `objects`, but for
+/// those that are `unchanged`.
+fn schema(
+    conn: &Connection,
+    of: &str,
+    objects: &[Object],
+    unchanged: &BTreeSet<i64>,
+    held: &mut Held<'_>,
+) -> rusqlite::Result<Vec<SchemaRow>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT type, name, tbl_name, sql FROM {of}.sqlite_schema WHERE rowid = ?1"
+    ))?;
+    let mut out = Vec::new();
+    for object in objects.iter().filter(|object| !unchanged.contains(&object.rowid)) {
+        out.push(stmt.query_row([object.rowid], |row| {
+            held.row(row)?;
+            Ok(SchemaRow {
+                kind: row.get(0)?,
+                name: row.get(1)?,
+                table: row.get(2)?,
+                sql: row.get(3)?,
+            })
+        })?);
+    }
+    Ok(out)
 }
 
 /// How the rows of one table are told apart and read.
@@ -196,13 +302,68 @@ fn shape(conn: &Connection, name: &str) -> rusqlite::Result<Option<Shape>> {
     Ok(Some(Shape { key, collations, columns }))
 }
 
-/// The rows `sql` answers: `keys` values of the key, then the columns.
-fn rows(conn: &Connection, sql: &str, keys: usize) -> rusqlite::Result<Vec<DiffRow>> {
-    let mut stmt = conn.prepare(sql)?;
+/// A query for rows of the answer, and the order they are given in.
+struct Query {
+    rows: String,
+    order: String,
+}
+
+/// Whether SQLite gives the rows of `sql` as it reads them, by its plan of
+/// this very statement.
+///
+/// The text of a plan is for people, and a later version may word it
+/// another way. So what is looked for is not a sort but the steps that are
+/// known to hold no rows, and a plan with any other step is taken for one
+/// that sorts. To be wrong that way costs a second reading of the rows and
+/// changes nothing in the answer.
+fn holds_no_rows(conn: &Connection, sql: &str) -> rusqlite::Result<bool> {
+    // A `SEARCH` with an index SQLite made for the statement does hold
+    // rows, and `compare` turns those indexes off.
+    const KNOWN: [&[u8]; 3] = [b"SCAN ", b"SEARCH ", b"CORRELATED SCALAR SUBQUERY "];
+    let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+    let mut plan = stmt.query([])?;
+    let mut steps = 0_u32;
+    while let Some(step) = plan.next()? {
+        // As bytes: an index is named there, and its name may be no text.
+        let ValueRef::Text(step) = step.get_ref("detail")? else { return Ok(false) };
+        if !KNOWN.iter().any(|known| step.starts_with(known)) {
+            return Ok(false);
+        }
+        steps = steps.saturating_add(1);
+    }
+    Ok(steps > 0)
+}
+
+/// The rows `query` answers, in its order: `keys` values of the key, then
+/// the columns.
+fn rows(
+    conn: &Connection,
+    query: &Query,
+    keys: usize,
+    held: &mut Held<'_>,
+) -> rusqlite::Result<Vec<DiffRow>> {
+    let in_order = format!("{} ORDER BY {}", query.rows, query.order);
+    // A sort has read every row before it gives the first, and holds them
+    // in memory. So the rows are counted without it first, and kept by
+    // nobody. No statement writes here: the ones that come sorted are the
+    // same, and are not counted twice.
+    let mut counted = Held { clock: held.clock.clone(), count: None };
+    let held = if held.count.is_some() && !holds_no_rows(conn, &in_order)? {
+        let mut stmt = conn.prepare(&query.rows)?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            held.row(row)?;
+        }
+        &mut counted
+    } else {
+        held
+    };
+    let mut stmt = conn.prepare(&in_order)?;
     let width = stmt.column_count();
     let mut rows = stmt.query([])?;
     let mut out = Vec::new();
     while let Some(row) = rows.next()? {
+        held.row(row)?;
         let mut all =
             (0..width).map(|i| row.get::<_, Value>(i)).collect::<rusqlite::Result<Vec<_>>>()?;
         let values = all.split_off(keys.min(all.len()));
@@ -297,73 +458,94 @@ impl Queries {
     }
 
     /// Every row of the second snapshot.
-    fn all(&self) -> String {
-        format!("SELECT {} FROM {} ORDER BY {}", self.row_of_b, self.second, self.order_of_b)
+    fn all(&self) -> Query {
+        Query {
+            rows: format!("SELECT {} FROM {}", self.row_of_b, self.second),
+            order: self.order_of_b.clone(),
+        }
     }
 
-    fn deleted(&self) -> String {
-        format!(
-            "SELECT {key} FROM {first} \
-             WHERE NOT EXISTS (SELECT 1 FROM {second} WHERE {same}) ORDER BY {order}",
-            key = self.key_of_a,
-            first = self.first,
-            second = self.second,
-            same = self.same_key,
-            order = self.order_of_a
-        )
+    fn deleted(&self) -> Query {
+        Query {
+            rows: format!(
+                "SELECT {key} FROM {first} \
+                 WHERE NOT EXISTS (SELECT 1 FROM {second} WHERE {same})",
+                key = self.key_of_a,
+                first = self.first,
+                second = self.second,
+                same = self.same_key,
+            ),
+            order: self.order_of_a.clone(),
+        }
     }
 
-    fn inserted(&self) -> String {
-        format!(
-            "SELECT {row} FROM {second} \
-             WHERE NOT EXISTS (SELECT 1 FROM {first} WHERE {same}) ORDER BY {key}",
-            row = self.row_of_b,
-            first = self.first,
-            second = self.second,
-            same = self.same_key,
-            key = self.order_of_b
-        )
+    fn inserted(&self) -> Query {
+        Query {
+            rows: format!(
+                "SELECT {row} FROM {second} \
+                 WHERE NOT EXISTS (SELECT 1 FROM {first} WHERE {same})",
+                row = self.row_of_b,
+                first = self.first,
+                second = self.second,
+                same = self.same_key,
+            ),
+            order: self.order_of_b.clone(),
+        }
     }
 
-    fn updated(&self) -> String {
-        format!(
-            "SELECT {row} FROM {first} JOIN {second} ON {same} WHERE {differs} ORDER BY {key}",
-            row = self.row_of_b,
-            first = self.first,
-            second = self.second,
-            same = self.same_key,
-            differs = self.differs,
-            key = self.order_of_b
-        )
+    /// `CROSS JOIN` has SQLite read the second table and look each row up
+    /// in the first. A plain join lets it choose, by how many rows `ANALYZE`
+    /// found in each, and the other way round it has to sort the answer.
+    fn updated(&self) -> Query {
+        Query {
+            rows: format!(
+                "SELECT {row} FROM {second} CROSS JOIN {first} ON {same} WHERE {differs}",
+                row = self.row_of_b,
+                first = self.first,
+                second = self.second,
+                same = self.same_key,
+                differs = self.differs,
+            ),
+            order: self.order_of_b.clone(),
+        }
     }
 }
 
 /// Compares the database `main` of `conn`, the first snapshot, with its
-/// database [`SECOND`].
-pub(crate) fn compare(conn: &Connection) -> rusqlite::Result<Diff> {
-    let (before, after) = (schema(conn, "main")?, schema(conn, SECOND)?);
-    let (was, is): (BTreeSet<&SchemaRow>, BTreeSet<&SchemaRow>) =
-        (before.iter().collect(), after.iter().collect());
+/// database [`SECOND`], as long as `held` lets it.
+pub(crate) fn compare(conn: &Connection, held: &mut Held<'_>) -> rusqlite::Result<Diff> {
+    // A row is looked up by its key, and the table has an index of that. By
+    // some statistics SQLite would rather copy the table into an index of
+    // its own first: in memory, and before there is a row to count.
+    conn.execute_batch("PRAGMA automatic_index=OFF")?;
+    let (before, after) = (objects(conn, "main")?, objects(conn, SECOND)?);
+    let (in_first, in_second) = unchanged(conn, &before, &after)?;
+    let schema_removed = schema(conn, "main", &before, &in_first, held)?;
+    let schema_added = schema(conn, SECOND, &after, &in_second, held)?;
     let mut tables = Vec::new();
-    for table in after.iter().filter(|row| row.kind == "table") {
-        let Some(shape) = shape(conn, &table.name)? else { continue };
-        let queries = Queries::new(&table.name, &shape);
-        let keys = shape.key.len();
+    for table in after.iter().filter(|object| object.names.0 == "table") {
+        // The statements about a small table are over before SQLite asks
+        // the clock, and there can be any number of small tables.
+        held.clock.check()?;
+        let name = &table.names.1;
+        let Some(shape) = shape(conn, name)? else { continue };
+        let (queries, keys) = (Queries::new(name, &shape), shape.key.len());
         // A table the first snapshot does not have, or has under another
         // statement, is new as a whole: its columns may not be those the
         // first has.
-        let (deleted, inserted, updated) = if was.contains(table) {
+        let (deleted, inserted, updated) = if in_second.contains(&table.rowid) {
+            let deleted = rows(conn, &queries.deleted(), keys, held)?;
             (
-                rows(conn, &queries.deleted(), keys)?.into_iter().map(|row| row.key).collect(),
-                rows(conn, &queries.inserted(), keys)?,
-                rows(conn, &queries.updated(), keys)?,
+                deleted.into_iter().map(|row| row.key).collect(),
+                rows(conn, &queries.inserted(), keys, held)?,
+                rows(conn, &queries.updated(), keys, held)?,
             )
         } else {
-            (Vec::new(), rows(conn, &queries.all(), keys)?, Vec::new())
+            (Vec::new(), rows(conn, &queries.all(), keys, held)?, Vec::new())
         };
         if !(deleted.is_empty() && inserted.is_empty() && updated.is_empty()) {
             tables.push(TableDiff {
-                name: table.name.clone(),
+                name: name.clone(),
                 key: shape.key,
                 columns: shape.columns,
                 deleted,
@@ -373,16 +555,402 @@ pub(crate) fn compare(conn: &Connection) -> rusqlite::Result<Diff> {
         }
     }
     tables.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(Diff {
-        schema_removed: before.iter().filter(|row| !is.contains(row)).cloned().collect(),
-        schema_added: after.iter().filter(|row| !was.contains(row)).cloned().collect(),
-        tables,
-    })
+    Ok(Diff { schema_removed, schema_added, tables })
 }
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use rusqlite::StatementStatus;
+
     use super::*;
+    use crate::{Db, Error, Options, Snapshot};
+
+    /// What `setup` makes, and what `change` makes of it.
+    fn two(opts: Options, setup: &str, change: &str) -> (Snapshot, Snapshot) {
+        let fork = Db::new(opts).unwrap().fork().unwrap();
+        fork.conn().execute_batch(setup).unwrap();
+        let first = fork.snapshot().unwrap();
+        fork.conn().execute_batch(change).unwrap();
+        (first, fork.into_snapshot().unwrap())
+    }
+
+    /// Two snapshots with a difference of every kind, and after the last of
+    /// them, by name, a table that is as it was.
+    fn one_of_each(opts: Options) -> (Snapshot, Snapshot) {
+        two(
+            opts,
+            "CREATE TABLE gone(x);
+             CREATE TABLE k(a TEXT, b INT, v, PRIMARY KEY (a, b)) WITHOUT ROWID;
+             INSERT INTO k VALUES ('x', 1, x'00ff00'), ('yy', 2, 1.5);
+             CREATE TABLE r(id INTEGER PRIMARY KEY, v);
+             INSERT INTO r VALUES (1, 'aa'), (2, 'bb'), (3, NULL);
+             CREATE TABLE same(z);
+             INSERT INTO same VALUES (1);",
+            "DROP TABLE gone;
+             CREATE TABLE new(y);
+             INSERT INTO new VALUES ('new');
+             DELETE FROM k WHERE a = 'x';
+             UPDATE k SET v = NULL;
+             DELETE FROM r WHERE id = 1;
+             UPDATE r SET v = 'bbbb' WHERE id = 2;
+             INSERT INTO r VALUES (4, 'd\u{e9}'), (5, 7);",
+        )
+    }
+
+    /// The rows of the answer to `one_of_each` in the order they are made:
+    /// the values each has, and the bytes of its texts and blobs.
+    const COUNTED: [(u64, u64); 9] = [
+        // table, gone, gone, CREATE TABLE gone(x)
+        (4, 5 + 4 + 4 + 20),
+        // table, new, new, CREATE TABLE new(y)
+        (4, 5 + 3 + 3 + 19),
+        // Deleted from k: its key. Updated: the key again among the columns.
+        (2, 1),
+        (5, 2 + 2),
+        // The row of the new table, and its rowid.
+        (2, 3),
+        // Deleted from r, inserted twice, updated. Text is counted in bytes.
+        (1, 0),
+        (3, 3),
+        (3, 0),
+        (3, 4),
+    ];
+
+    const STOP: &str = "that is enough";
+
+    /// Counts a diff until its row `last`, where `then` says how it goes on.
+    /// Gives what the diff gave and what was counted.
+    fn counted(
+        (first, second): &(Snapshot, Snapshot),
+        last: usize,
+        mut then: impl FnMut() -> rusqlite::Result<()>,
+    ) -> (Result<Diff, Error>, Vec<(u64, u64)>) {
+        let mut seen = Vec::new();
+        let result = first.diff_counting(second, |values, content| {
+            seen.push((values, content));
+            if seen.len() == last { then() } else { Ok(()) }
+        });
+        (result, seen)
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "calls into SQLite, which Miri cannot run")]
+    fn each_row_of_the_answer_is_counted_once_and_the_first_refused_is_the_last_read() {
+        let both = one_of_each(Options::default());
+        let (whole, seen) = counted(&both, 0, || unreachable!());
+        assert_eq!(seen, COUNTED);
+        assert_eq!(whole.unwrap(), both.0.diff(&both.1).unwrap());
+        for last in 1..=COUNTED.len() {
+            let (stopped, seen) = counted(&both, last, || Err(failure(STOP.to_owned())));
+            assert!(stopped.is_err_and(|why| why.to_string().contains(STOP)), "row {last}");
+            assert_eq!(seen, COUNTED[..last]);
+        }
+        // Nothing is counted where nothing differs.
+        let (nothing, seen) = counted(&(both.0.clone(), both.0.clone()), 0, || unreachable!());
+        assert!(nothing.unwrap().is_empty() && seen.is_empty());
+    }
+
+    /// Text that is not UTF-8 cannot be copied, so the error says which came
+    /// first. A value too large for its caller is not copied to learn that.
+    #[test]
+    #[cfg_attr(miri, ignore = "calls into SQLite, which Miri cannot run")]
+    fn a_row_is_counted_before_any_of_it_is_copied() {
+        let both = two(
+            Options::default(),
+            "CREATE TABLE t(v)",
+            "INSERT INTO t VALUES (CAST(x'ff' AS TEXT))",
+        );
+        let (refused, seen) = counted(&both, 1, || Err(failure(STOP.to_owned())));
+        assert_eq!(seen, [(2, 1)]);
+        assert!(refused.unwrap_err().to_string().contains(STOP));
+        let (copied, seen) = counted(&both, 1, || Ok(()));
+        assert_eq!(seen, [(2, 1)]);
+        assert!(!copied.unwrap_err().to_string().contains(STOP));
+    }
+
+    /// SQLite reads a statement in the schema as bytes, and so runs with one
+    /// that is a blob or is not UTF-8. It is in the way of a diff only when
+    /// the answer has to hold it.
+    #[test]
+    #[cfg_attr(miri, ignore = "calls into SQLite, which Miri cannot run")]
+    fn a_statement_that_is_no_text_is_no_obstacle_where_it_did_not_change() {
+        for (sql, why) in [
+            ("CAST(sql AS BLOB)", "Invalid column type Blob"),
+            ("CAST(CAST(sql AS BLOB) || x'202d2dff' AS TEXT)", "invalid utf-8"),
+        ] {
+            let (first, second) = two(
+                Options::default(),
+                &format!(
+                    "CREATE TABLE t(v);
+                     CREATE VIEW w AS SELECT 1;
+                     PRAGMA writable_schema=ON;
+                     UPDATE sqlite_schema SET sql = {sql} WHERE name = 'w';
+                     PRAGMA writable_schema=RESET;"
+                ),
+                "INSERT INTO t VALUES (1)",
+            );
+            let changed = first.diff(&second).unwrap();
+            assert!(changed.schema_added.is_empty() && changed.schema_removed.is_empty());
+            assert_eq!(changed.tables.len(), 1, "{sql}");
+            let empty = Db::new(Options::default()).unwrap().head();
+            let failed = empty.diff(&second).unwrap_err().to_string();
+            assert!(failed.contains(why), "{failed}");
+        }
+    }
+
+    /// The test moves the clock of the diff and waits for nothing. SQLite is
+    /// not asked for the time here: each statement about these tables is over
+    /// within the hundred instructions before it would be.
+    #[test]
+    #[cfg_attr(miri, ignore = "calls into SQLite, which Miri cannot run")]
+    fn the_time_is_asked_between_two_rows_and_between_two_tables() {
+        // Counts a diff whose time is up at row `last` of its answer.
+        let up_at = |(first, second): &(Snapshot, Snapshot), last: usize| {
+            let clock = Clock::started(Some(Duration::from_secs(3600)));
+            let mut seen = Vec::new();
+            let result = first.held_diff(
+                second,
+                &clock,
+                Some(&mut |values, content| {
+                    seen.push((values, content));
+                    if seen.len() == last {
+                        clock.set(Duration::ZERO);
+                    }
+                    Ok(())
+                }),
+            );
+            let Err(Error::Sqlite(why)) = result else { panic!("row {last}: {result:?}") };
+            (why, seen)
+        };
+        let both = one_of_each(Options::default());
+        for last in 1..=COUNTED.len() {
+            let (why, seen) = up_at(&both, last);
+            assert_eq!(why.sqlite_error_code(), Some(ffi::ErrorCode::OperationInterrupted));
+            assert_eq!(seen, COUNTED[..last]);
+        }
+        // A table that is refused tells whether anything of it was read
+        // after the last row of the table before.
+        let both = two(
+            Options::default(),
+            "CREATE TABLE t(v); CREATE TABLE u(rowid, _rowid_, oid)",
+            "INSERT INTO t VALUES (1)",
+        );
+        let refused = both.0.diff(&both.1).unwrap_err();
+        assert!(refused.to_string().contains("table u has a column for every name of its rowid"));
+        let (why, seen) = up_at(&both, 1);
+        assert_eq!(why.sqlite_error_code(), Some(ffi::ErrorCode::OperationInterrupted), "{why}");
+        assert_eq!(seen, [(2, 0)]);
+    }
+
+    /// What a sort does to the memory of a diff is not seen in its answer,
+    /// but in when the rows are counted: before it, in the order SQLite has
+    /// them in.
+    #[test]
+    #[cfg_attr(miri, ignore = "calls into SQLite, which Miri cannot run")]
+    fn an_answer_sqlite_has_to_sort_is_counted_before_the_sort() {
+        let both = two(
+            Options::default(),
+            "CREATE TABLE m(k INT, l INT, v, PRIMARY KEY (k DESC, l)) WITHOUT ROWID;
+             INSERT INTO m VALUES (1, 1, ''), (1, 2, ''), (2, 1, ''), (3, 1, '');",
+            "DELETE FROM m WHERE k = 3;
+             UPDATE m SET v = 'u' || k || l;
+             INSERT INTO m VALUES (4, 1, 'four'), (4, 2, 'for 2'), (5, 1, '5');",
+        );
+        let counts = [(2, 0), (5, 1), (5, 4), (5, 5), (5, 3), (5, 3), (5, 3)];
+        let (whole, seen) = counted(&both, 0, || unreachable!());
+        assert_eq!(seen, counts);
+        let whole = whole.unwrap();
+        assert_eq!(whole, both.0.diff(&both.1).unwrap());
+        let keys = |rows: &[DiffRow]| rows.iter().map(|row| row.key.clone()).collect::<Vec<_>>();
+        let key = |k: i64, l: i64| vec![Value::Integer(k), Value::Integer(l)];
+        assert_eq!(keys(&whole.tables[0].inserted), [key(4, 1), key(4, 2), key(5, 1)]);
+        assert_eq!(keys(&whole.tables[0].updated), [key(1, 1), key(1, 2), key(2, 1)]);
+        for last in 1..=counts.len() {
+            let (stopped, seen) = counted(&both, last, || Err(failure(STOP.to_owned())));
+            assert!(stopped.is_err_and(|why| why.to_string().contains(STOP)), "row {last}");
+            assert_eq!(seen, counts[..last]);
+        }
+    }
+
+    /// By the statistics in a snapshot SQLite can prefer another index to
+    /// the key of any table, and sort what it read by it. Plain SQL gets it
+    /// there: an index that was analyzed when the table was small is taken
+    /// for a small one.
+    ///
+    /// The first row of each answer here cannot be copied, being text that
+    /// is not UTF-8. So a diff that counts as it copies counts one row, and
+    /// one that counts before a sort counts them all.
+    #[test]
+    #[cfg_attr(miri, ignore = "calls into SQLite, which Miri cannot run")]
+    fn an_answer_sqlite_sorts_for_its_statistics_is_counted_before_the_sort() {
+        const ONE: &str = "INSERT INTO a VALUES (1, CAST(x'ff' AS TEXT));";
+        const MORE: &str = "INSERT INTO a VALUES (2, 'two'), (3, 'three'), (4, 'four');";
+        let of_key = "CREATE TABLE a(k INTEGER PRIMARY KEY, v) WITHOUT ROWID;";
+        let of_rowid = "CREATE TABLE a(k, v);";
+        for (setup, change, counted_first) in [
+            (of_key, format!("{ONE} {MORE} ANALYZE;"), false),
+            (of_rowid, format!("{ONE} {MORE} ANALYZE;"), false),
+            // The key is analyzed again after the table has grown, and the
+            // index is not.
+            (
+                of_key,
+                format!(
+                    "CREATE INDEX i ON a(v); {ONE} ANALYZE; {MORE} ANALYZE sqlite_autoindex_a_1;"
+                ),
+                true,
+            ),
+            // An index was made after the other was analyzed.
+            (
+                of_rowid,
+                format!("CREATE INDEX i ON a(v); {ONE} ANALYZE; CREATE INDEX j ON a(k); {MORE}"),
+                true,
+            ),
+            // A word a person can write there: the rows of the index are in
+            // no order to go by.
+            (
+                of_key,
+                format!("{ONE} {MORE} ANALYZE; UPDATE sqlite_stat1 SET stat = '4 1 unordered';"),
+                true,
+            ),
+        ] {
+            let both = two(Options::default(), setup, &change);
+            let (failed, seen) = counted(&both, 0, || unreachable!());
+            assert!(failed.unwrap_err().to_string().contains("utf-8"));
+            // A row of the table has three values here. Those of the schema
+            // and of the statistics have four.
+            let of_table = seen.iter().filter(|(values, _)| *values == 3).count();
+            assert_eq!(of_table, if counted_first { 4 } else { 1 }, "{setup} {change}");
+        }
+    }
+
+    /// Runs `sql` to its end. Gives whether SQLite sorted for it, and whether
+    /// it made an index for it, which SQLite counts for each statement.
+    fn gathered(conn: &Connection, sql: &str) -> (bool, bool) {
+        let mut stmt = conn.prepare(sql).unwrap();
+        let mut rows = stmt.query([]).unwrap();
+        while rows.next().unwrap().is_some() {}
+        drop(rows);
+        let count = |status| stmt.get_status(status) > 0;
+        (count(StatementStatus::Sort), count(StatementStatus::AutoIndex))
+    }
+
+    /// What [`holds_no_rows`] reads in a plan is held to what SQLite did: it
+    /// counts the sorts of a statement. A version that words its plans
+    /// another way fails here, whether it then sorts more or less.
+    #[test]
+    #[cfg_attr(miri, ignore = "calls into SQLite, which Miri cannot run")]
+    fn a_plan_is_said_to_hold_no_rows_where_sqlite_held_none() {
+        // Whether SQLite has to sort the answer whatever it knows of the
+        // rows: it reads a table forwards or backwards, and is in the order
+        // of a key of two directions neither way.
+        let tables = [
+            ("t(k INTEGER PRIMARY KEY, v)", false),
+            ("t(k TEXT PRIMARY KEY, v)", false),
+            ("t(k TEXT PRIMARY KEY, v) WITHOUT ROWID", false),
+            ("t(k TEXT PRIMARY KEY DESC, v) WITHOUT ROWID", false),
+            ("t(k, v, l DEFAULT 7, PRIMARY KEY (k, l)) WITHOUT ROWID", false),
+            ("t(k, v, l DEFAULT 7, PRIMARY KEY (k DESC, l DESC)) WITHOUT ROWID", false),
+            ("t(k COLLATE NOCASE, v, PRIMARY KEY (k COLLATE BINARY)) WITHOUT ROWID", false),
+            ("t(k, v, l DEFAULT 7, PRIMARY KEY (k DESC, l)) WITHOUT ROWID", true),
+            ("t(k, v, l DEFAULT 7, PRIMARY KEY (k, l DESC)) WITHOUT ROWID", true),
+        ];
+        // What a snapshot says of the table and its key, and of its index
+        // `i`: at first the same, as when all of it was analyzed at once.
+        let said = &[
+            None,
+            Some(("1 1 1", "1 1 1")),
+            Some(("1000000 1 1", "1000000 1 1")),
+            Some(("1000000 1 1", "1 1 1")),
+            Some(("1 1 1", "1000000 1 1")),
+            Some(("1000 1 1 unordered", "1000 1 1")),
+        ];
+        // The statements SQLite sorts and those it does not, of the tables
+        // with a rowid and of the others.
+        let (mut sorted, mut straight) = ([0; 2], [0; 2]);
+        for ((table, two_ways), first, second) in tables
+            .iter()
+            .flat_map(move |t| said.iter().flat_map(move |a| said.iter().map(move |b| (t, a, b))))
+        {
+            let fork = Db::new(Options::default()).unwrap().fork().unwrap();
+            let conn = fork.conn();
+            conn.execute_batch(&format!("ATTACH ':memory:' AS {SECOND}")).unwrap();
+            let without_rowid = table.ends_with("WITHOUT ROWID");
+            for (of, said, v) in [("main", first, 1), (SECOND, second, 2)] {
+                conn.execute_batch(&format!(
+                    "CREATE TABLE {of}.{table};
+                     CREATE INDEX {of}.i ON t(v);
+                     INSERT INTO {of}.t(k, v) VALUES (1, 1), (2, {v}), ({v} + 2, 1);"
+                ))
+                .unwrap();
+                let Some((of_table, of_index)) = said else { continue };
+                let name = if without_rowid { "'t'" } else { "NULL" };
+                conn.execute_batch(&format!(
+                    "ANALYZE {of};
+                     DELETE FROM {of}.sqlite_stat1;
+                     INSERT INTO {of}.sqlite_stat1
+                     VALUES ('t', {name}, '{of_table}'), ('t', 'i', '{of_index}');
+                     INSERT INTO {of}.sqlite_stat1
+                     SELECT 't', name, '{of_table}' FROM {of}.sqlite_schema
+                     WHERE type = 'index' AND name <> 'i';
+                     ANALYZE {of}.sqlite_schema;"
+                ))
+                .unwrap();
+            }
+            let at_once = [first, second].iter().all(|said| said.is_none_or(|(t, i)| t == i));
+            let queries = Queries::new("t", &shape(conn, "t").unwrap().unwrap());
+            for query in [queries.all(), queries.deleted(), queries.inserted(), queries.updated()] {
+                let sql = format!("{} ORDER BY {}", query.rows, query.order);
+                let what = format!("{table}, {first:?} and {second:?}: {sql}");
+                let (sorts, _) = gathered(conn, &sql);
+                assert_eq!(holds_no_rows(conn, &sql).unwrap(), !sorts, "{what}");
+                // The pass that counts before a sort does not sort.
+                assert!(!gathered(conn, &query.rows).0, "{what}");
+                assert!(sorts || !two_ways, "{what}");
+                if at_once {
+                    assert_eq!(sorts, *two_ways, "{what}");
+                }
+                let of = if sorts { &mut sorted } else { &mut straight };
+                of[usize::from(without_rowid)] += 1;
+            }
+        }
+        assert!(sorted.iter().chain(&straight).all(|n| *n > 0), "{sorted:?} {straight:?}");
+    }
+
+    /// By these statistics SQLite would copy the first table into an index
+    /// by `l`, to look up in it each row of the second. A diff has the
+    /// memory of its answer and not that of a table.
+    #[test]
+    #[cfg_attr(miri, ignore = "calls into SQLite, which Miri cannot run")]
+    fn sqlite_makes_no_index_of_its_own_for_a_diff() {
+        let fork = Db::new(Options::default()).unwrap().fork().unwrap();
+        let conn = fork.conn();
+        conn.execute_batch(&format!("ATTACH ':memory:' AS {SECOND}")).unwrap();
+        for of in ["main", SECOND] {
+            conn.execute_batch(&format!(
+                "CREATE TABLE {of}.t(k INT, v, l INT, PRIMARY KEY (k, l)) WITHOUT ROWID;
+                 CREATE INDEX {of}.i ON t(v) WHERE v > 0;
+                 INSERT INTO {of}.t VALUES (1, 1, 1), (1, 1, 2), (1, 1, 3);"
+            ))
+            .unwrap();
+        }
+        conn.execute_batch(
+            "ANALYZE main;
+             DELETE FROM main.sqlite_stat1;
+             INSERT INTO main.sqlite_stat1
+             VALUES ('t', 't', '1 1 1 sz=10000'), ('t', 'i', '0 0 0');
+             ANALYZE main.sqlite_schema;",
+        )
+        .unwrap();
+        let queries = Queries::new("t", &shape(conn, "t").unwrap().unwrap());
+        let updated = queries.updated();
+        let updated = format!("{} ORDER BY {}", updated.rows, updated.order);
+        assert_eq!(gathered(conn, &updated), (false, true), "SQLite makes none here any more");
+        let mut held = Held { clock: Clock::started(None), count: None };
+        compare(conn, &mut held).unwrap();
+        assert_eq!(gathered(conn, &updated), (false, false));
+    }
 
     // Under Miri the lists of terms are short. This is safe code that
     // writes text, the lines that run are the same for 60 terms as for

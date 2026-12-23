@@ -3,7 +3,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use forklite::rusqlite::{self, Connection};
 use forklite::{ConnectHook, Db, Error, Options, Snapshot};
@@ -851,5 +852,166 @@ fn forks_run_on_other_threads() -> Result<(), Error> {
     for (n, handle) in handles.into_iter().enumerate() {
         assert_eq!(handle.join().expect("thread panicked")?, 400 * n as i64);
     }
+    Ok(())
+}
+
+const HOUR: Option<Duration> = Some(Duration::from_secs(3600));
+
+/// The bytes of a database `sql` makes.
+fn image_from(sql: &str) -> Result<Vec<u8>, Error> {
+    let fork = Db::new(Options::default())?.fork()?;
+    fork.conn().execute_batch(sql)?;
+    Ok(fork.into_snapshot()?.export_bytes())
+}
+
+/// `image` as a database of its own, whose diffs have `deadline`.
+fn within(image: &[u8], deadline: Option<Duration>) -> Result<Snapshot, Error> {
+    Ok(Db::import_bytes(image, Options { deadline, ..Options::default() })?.head())
+}
+
+/// Rows `1..=n` of a table `t`, with `v` in the column of that name.
+fn filled(n: u32, v: &str) -> String {
+    format!(
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, v);
+         WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < {n})
+         INSERT INTO t SELECT x, {v} FROM c;"
+    )
+}
+
+fn is_interrupt<T>(result: &Result<T, Error>) -> bool {
+    matches!(result, Err(Error::Sqlite(why))
+        if why.sqlite_error_code() == Some(rusqlite::ErrorCode::OperationInterrupted))
+}
+
+/// The two hold the same rows and share no page, so the diff reads all of
+/// both and never has a row of an answer to stop at: it is SQLite that has
+/// to be stopped.
+#[test]
+fn a_diff_of_two_large_snapshots_is_stopped_when_its_time_is_up() -> Result<(), Error> {
+    let image = image_from(&filled(200_000, "'the same'"))?;
+    let short = Some(Duration::from_millis(5));
+    let stopped = within(&image, short)?.diff(&within(&image, short)?);
+    assert!(is_interrupt(&stopped), "{:?}", stopped.map(|diff| diff.is_empty()));
+    assert!(within(&image, HOUR)?.diff(&within(&image, HOUR)?)?.is_empty());
+    Ok(())
+}
+
+/// Wherever the time runs out, what comes back is the whole answer or the
+/// error, and nothing between the two.
+#[test]
+fn a_diff_that_is_stopped_gives_no_part_of_its_answer() -> Result<(), Error> {
+    let first = image_from(&(filled(9_000, "x") + "CREATE TABLE gone(x);"))?;
+    let second = image_from(
+        &(filled(12_000, "x")
+            + "DELETE FROM t WHERE id <= 3000;
+               UPDATE t SET v = -v WHERE id <= 6000;
+               CREATE TABLE u(x); INSERT INTO u SELECT v FROM t;"),
+    )?;
+    let started = Instant::now();
+    let whole = within(&first, None)?.diff(&within(&second, None)?)?;
+    let took = started.elapsed();
+    let of_t = &whole.tables[0];
+    assert_eq!((of_t.deleted.len(), of_t.inserted.len(), of_t.updated.len()), (3000, 3000, 3000));
+
+    let mut stopped = 0;
+    for part in 0..20 {
+        let first = within(&first, Some(took * part / 20))?;
+        match first.diff(&within(&second, None)?) {
+            Ok(diff) => assert!(diff == whole, "a part of the answer after {part}/20 of its time"),
+            late => {
+                assert!(is_interrupt(&late), "{part}/20: {:?}", late.map(|_| ()));
+                stopped += 1;
+            }
+        }
+    }
+    assert!(stopped > 0);
+    Ok(())
+}
+
+#[test]
+fn a_diff_of_two_databases_has_the_smaller_of_their_deadlines() -> Result<(), Error> {
+    let (first, second) = (image_from(&filled(3, "x"))?, image_from(&filled(4, "x"))?);
+    let none_left = Some(Duration::ZERO);
+    for (a, b, enough) in [
+        (None, None, true),
+        (HOUR, None, true),
+        (None, HOUR, true),
+        (HOUR, HOUR, true),
+        (none_left, None, false),
+        (None, none_left, false),
+        (none_left, HOUR, false),
+        (HOUR, none_left, false),
+    ] {
+        let (first, second) = (within(&first, a)?, within(&second, b)?);
+        let result = first.diff(&second);
+        if enough {
+            assert_eq!(result?.tables[0].inserted.len(), 1, "{a:?} and {b:?}");
+        } else {
+            assert!(is_interrupt(&result), "{a:?} and {b:?}: {result:?}");
+            // Pages that are all shared are equal however little time there is.
+            assert!(first.diff(&first.clone())?.is_empty());
+            assert!(second.diff(&second)?.is_empty());
+        }
+    }
+    // No row and no table to look at the time before.
+    let (one, two) = (image_from("PRAGMA user_version=1")?, image_from("PRAGMA user_version=2")?);
+    assert!(within(&one, HOUR)?.diff(&within(&two, HOUR)?)?.is_empty());
+    assert!(is_interrupt(&within(&one, none_left)?.diff(&within(&two, None)?)));
+    Ok(())
+}
+
+/// The caller's `on_connect` is part of opening the connection of a diff,
+/// and the longest part when the caller makes it so. Its SQL is stopped,
+/// and the time of its own code counts.
+#[test]
+fn the_opening_of_its_connection_is_in_the_time_of_a_diff() -> Result<(), Error> {
+    const BUDGET: Duration = Duration::from_secs(1);
+    /// What the hook does: nothing, long SQL, or something else for long.
+    static DOES: AtomicU32 = AtomicU32::new(0);
+    static SQL_ENDED: AtomicBool = AtomicBool::new(false);
+    let on_connect: ConnectHook = Arc::new(|conn| {
+        match DOES.load(Ordering::Relaxed) {
+            0 => {}
+            1 => {
+                // Ends by itself, but after many times the budget.
+                conn.execute_batch(
+                    "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c \
+                     WHERE x < 60000000) SELECT count(*) FROM c",
+                )?;
+                SQL_ENDED.store(true, Ordering::Relaxed);
+            }
+            _ => std::thread::sleep(BUDGET + Duration::from_millis(50)),
+        }
+        Ok(())
+    });
+    let opts =
+        Options { deadline: Some(BUDGET), on_connect: Some(on_connect), ..Options::default() };
+    let fork = Db::new(opts)?.fork()?;
+    let empty = fork.snapshot()?;
+    fork.conn().execute_batch("PRAGMA user_version=1")?;
+    let numbered = fork.snapshot()?;
+    fork.conn().execute_batch(&filled(3, "x"))?;
+    let first = fork.snapshot()?;
+    fork.conn().execute_batch("DELETE FROM t WHERE id = 2")?;
+    let second = fork.into_snapshot()?;
+
+    let whole = first.diff(&second)?;
+    assert_eq!(whole.tables[0].deleted.len(), 1);
+    for does in [1, 2] {
+        DOES.store(does, Ordering::Relaxed);
+        let stopped = first.diff(&second);
+        assert!(is_interrupt(&stopped), "{does}: {stopped:?}");
+        assert!(!SQL_ENDED.load(Ordering::Relaxed), "the SQL of the hook ran to its end");
+        // The next diff has a time of its own, and so has the next call.
+        DOES.store(0, Ordering::Relaxed);
+        assert_eq!(first.diff(&second)?, whole);
+        assert_eq!(second.read(count)?, 2);
+    }
+    // With no row and no table to read after the opening, the answer is
+    // late all the same.
+    assert!(empty.diff(&numbered)?.is_empty());
+    DOES.store(2, Ordering::Relaxed);
+    let late = empty.diff(&numbered);
+    assert!(is_interrupt(&late), "{late:?}");
     Ok(())
 }

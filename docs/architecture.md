@@ -93,6 +93,58 @@ compared by rowid and a table without one by its primary key, as SQLite's
 that is new or whose statement changed is given whole. It is hidden from the
 documentation and not part of the stable API.
 
+A diff has the `Options::deadline` of its database, the smaller one when the
+snapshots are of two databases, as the time of the whole call: it starts
+before the walk of the page trees and is asked until the answer is whole.
+The connection has a progress handler from before its first statement, so
+opening it, the SQL of the caller's `on_connect`, the attach and every query
+are stopped by SQLite, which here looks at the clock every hundred
+instructions and not every thousand. The library looks at it too, before
+each row it copies and before each table, because the statements about a
+small table end before SQLite asks, and once more before it gives the
+answer. A diff that is stopped fails with
+`SQLITE_INTERRUPT`, gives no part of the answer, and closes the connection it
+opened, which is all it held.
+
+The time is not a guarantee. Four things are not interrupted, and a diff can
+be late by any of them. The walk of the page trees is one, on purpose: it
+reads nodes and no page. With every node of both trees copied and every page
+still shared, the longest walk there is, it took 0.3 ms for 1 GiB and 3 ms
+for 3 GiB on one desktop, and it is followed by a look at the clock. The
+others are one step of SQLite, such as the comparison of two long values;
+what `on_connect` does outside SQL; and freeing the rows that were already
+copied, some tens of milliseconds for 400,000 of them.
+
+The size of the answer is bounded by the caller, through
+`Snapshot::diff_counting`: a closure is told of each row, how many values it
+has and how many bytes are in them, before any of the row is copied, and its
+error ends the diff. The Python package counts `max_rows` and `max_bytes`
+there. For this to bound the memory, SQLite must not gather the rows itself,
+and it does where it sorts them: it has read them all when it gives the
+first. It has to for a table `WITHOUT ROWID` whose primary key has columns
+of both directions, `(a, b DESC)`. And it can for any table, by the
+statistics `ANALYZE` left in the snapshots: an index that was analyzed when
+its table was small is taken for a small one, and read in place of the key.
+So SQLite is asked for its plan of each query whose rows are counted
+(`EXPLAIN QUERY PLAN`), and unless every step of it is known to hold no
+rows, they are counted by the query without its order first and sorted
+after. The text of a plan can change with the version of SQLite. A step that
+is not known is taken for a sort, which costs a second reading and no
+memory, and a unit test holds what is read in the plans to the number of
+sorts SQLite counts for each statement. The sort is one step of SQLite and
+is not interrupted. After a count it has no more rows than the caller let
+pass.
+
+By other statistics SQLite would copy a table into an index of its own to
+look up rows in it, however small the answer is. That is turned off for the
+connection of a diff (`PRAGMA automatic_index`): a row is looked up by its
+key, and every table has an index of that.
+
+All of this comes after the walk. Two snapshots that share every page are
+equal with no time left, and also where every other diff of the database is
+refused: with a table whose key and columns are more than 2000 values, or
+one with a column for every name of its rowid.
+
 `Snapshot::export_file` copies the pages to the file 256 KiB at a time,
 through a buffer of that size, where `export_bytes` makes one buffer of the
 whole database. While it writes it keeps its snapshot alive, as any holder of
@@ -229,7 +281,8 @@ that is set then, and SQLite stops the statement that is running when the
 time is up, with `SQLITE_INTERRUPT`. The handler does not look at the clock
 while the library runs a statement of its own, so a commit or a rollback is
 never what is stopped, and the connection goes back to the pool. A `Fork` has
-no deadline.
+no deadline. A `Snapshot::diff` has the same time for the whole call, as said
+under "Db, Snapshot, Fork" above.
 
 The deadline stops a statement that runs long, and is not a bound on the
 call. SQLite calls the handler once every thousand instructions of a
@@ -394,8 +447,9 @@ Measured on a table of 4,000 rows in 269 pages (`tests/quota.rs`):
 | `tests/quota.rs` | the page quota beside a stock SQLite database that is given the statements that succeeded and no other: the pages alive in the process, read from another thread while a call runs, never pass what was alive before plus the quota; a call that is refused keeps nothing, the snapshot it began on reads as before and passes the integrity check, and its connection is idle in the pool or was closed and counted; the calls after it read what the stock database holds. A transaction has one quota and the next call its own; four threads each have theirs; a sort on SQLite's worker threads stays within its quota; a sort and a temporary table are counted, and are in files only under a quota; what `on_connect` allocates is within the quota of the call, a hook that moves what is temporary to memory is refused, and a call that does loses its connection; savepoints are refused only under one. Sixteen seeded runs of random calls, quotas and cache sizes, a third of them under `Policy::DmlDdl`. The budget and the VFS of a connection have unit tests that call the callbacks without SQLite, eight threads writing to files of one budget among them, under Miri too |
 | `tests/escape.rs` | a recorder in the place of every VFS of the platform, the default first, that opens, deletes and loads nothing and writes down what it was asked for. On a database with no policy an `ATTACH` or a `VACUUM INTO` through a VFS of the platform and the load of an extension are recorded; under every preset nothing is, for those and for every other way SQL has to a file or to code, on a connection whose `on_connect` turned extension loading on; and with no policy the library's own work, temporary files and `VACUUM` included, leaves the record empty. With the authorizer taken away the record stays empty under every preset as well, which it does not if extension loading is left as `on_connect` set it |
 | `tests/schema_reuse.rs` | trees of branches whose schemas diverge, compared node by node with independent copies: statement results, schema rows, table contents, `PRAGMA integrity_check`; pools of 0, 1 and 16 |
-| `tests/pool.rs`, `promotion.rs`, `stress.rs`, `leak.rs`, `smoke.rs` | pool rules, head promotion, 12-thread stress, live-object counters back to zero, API basics. In `smoke.rs` an exported file is held to `export_bytes`, byte for byte: at lengths around each power of two from 64 KiB to 2 MiB, whole pages and not; for a database with nothing in it and for one with pages that were never written; over a longer file, through a second name of the file and through a symbolic link. A path that cannot be written, and a write the system refuses, give the error a plain write gives. An export opens no connection and moves no counter of the pool |
-| unit tests in `db.rs` | the copy of a database to a writer that refuses one write and takes those after it, which has to end there with that error, whichever write it is; and to one that takes fewer bytes than it is given, which has to get them all. Also run under Miri |
+| `tests/pool.rs`, `promotion.rs`, `stress.rs`, `leak.rs`, `smoke.rs` | pool rules, head promotion, 12-thread stress, live-object counters back to zero, API basics. In `smoke.rs` an exported file is held to `export_bytes`, byte for byte: at lengths around each power of two from 64 KiB to 2 MiB, whole pages and not; for a database with nothing in it and for one with pages that were never written; over a longer file, through a second name of the file and through a symbolic link. A path that cannot be written, and a write the system refuses, give the error a plain write gives. An export opens no connection and moves no counter of the pool. The deadline of a diff is held there too: two large snapshots that hold the same are stopped; wherever the time runs out the answer is whole or there is none; of two databases the smaller deadline holds; the SQL of `on_connect` is stopped and the time of its other code counts, and the next diff has its own time |
+| unit tests in `diff.rs` | what a diff counts, row by row in the order of the answer and before the row is copied, and that the first row refused is the last one read; that the clock is looked at between two rows and between two tables, with a clock the test moves; that rows SQLite sorts are counted before the sort, for a key that goes both ways and for statistics that make it prefer another index; that a plan is taken to hold no rows exactly where SQLite counts no sort, for nine shapes of table under statistics that differ between the two snapshots and between a table and its index; and that SQLite makes no index of its own |
+| unit tests in `db.rs` | the copy of a database to a writer that refuses one write and takes those after it, which has to end there with that error, whichever write it is; and to one that takes fewer bytes than it is given, which has to get them all. These two also run under Miri. That a diff whose time is up when its connection is open is stopped in the attach, and one with nothing left to read before it gives its answer; and that two snapshots that share every page and are not of one length, made by hand because no SQL is known to make them, are not equal |
 | `bench/tests/export_memory.rs` | what an export to a file allocates, counted by the allocator of the benchmarks: 512 KiB at one time at most, for a database of 1.6 MB and for one of 32 MB. With the image built first and then written, it fails |
 | unit tests in `page_table.rs` | the tree against a plain vector model, with every page whose bytes differ between two files among the pages `changed_pages` lists; whether two tables share every page, and how many they do not, against that list; how many nodes each of the three looks into, counted; also run under Miri, the random cases fewer and shorter there |
 | `tests/page_table_model.rs` | the page table against a model that stores only the pages that exist and counts who holds each: offsets up to the 512 GiB limit and past it, the sizes at which the tree gains a level, `live_pages` and `stats` after every operation, the counters falling by what `stats` said when a table is dropped, `ptr_eq`, `changed_pages` of every two tables against the pages the two models do not share, an emptied file that keeps only its root, reads into a buffer that is not zero |

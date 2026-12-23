@@ -9,7 +9,26 @@ use pyo3::PyTypeInfo;
 use pyo3::prelude::*;
 use pyo3::types::PyTuple;
 
+use crate::fail::{Fail, back, through};
+use crate::sql::{Limits, Returned};
 use crate::values::into_tuple;
+
+/// Compares two snapshots, and holds the answer to `limits` as the library
+/// builds it: a row that is one too many ends the comparison before it is
+/// copied out of SQLite, and nothing of the answer is returned. No Python
+/// object is touched, so the caller releases the interpreter lock.
+pub(crate) fn compare(
+    first: &forklite::Snapshot,
+    second: &forklite::Snapshot,
+    limits: Limits,
+) -> Result<forklite::Diff, Fail> {
+    let mut returned = Returned::by_a_diff(limits);
+    let mut slot = None;
+    let result = first.diff_counting(second, |values, content| {
+        through(|| returned.whole_row(values, content), &mut slot)
+    });
+    back(result, slot)
+}
 
 /// A tuple of objects of one class of this module.
 fn tuple_of<T: PyTypeInfo>(py: Python<'_>, items: Vec<Py<T>>) -> PyResult<Py<PyTuple>> {

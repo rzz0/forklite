@@ -12,7 +12,7 @@ use parking_lot::Mutex;
 use rusqlite::{Connection, OpenFlags, TransactionState, ffi};
 
 use crate::deadline::{self, Clock};
-use crate::diff::{self, Diff};
+use crate::diff::{self, Count, Diff, Held};
 use crate::ffi::conn as raw;
 use crate::ffi::vfs::{self, ForkFile};
 use crate::page_table::{self, PAGE_SIZE, PageTable};
@@ -412,6 +412,9 @@ pub struct Options {
     /// - The statements the library runs for itself are not asked: a commit
     ///   or a rollback is never what is stopped.
     ///
+    /// A [`Snapshot::diff`] has as long too, and there it is the time of the
+    /// whole call: see there.
+    ///
     /// `None`, the default, is no deadline. A [`Fork`] has none. The time
     /// is counted in nanoseconds in 64 bits, so a deadline of 2^64
     /// nanoseconds or more, some 584 years, is no deadline either.
@@ -783,10 +786,16 @@ fn length_in_header(image: &[u8]) -> Option<u64> {
 /// Opens a connection on `table`. With a `slot` the connection is one whose
 /// calls have a page quota: it is opened on the VFS of the slot, and its
 /// files, the temporary ones included, charge to the budget of the slot.
+///
+/// With a `clock` the opening is part of a call that has a deadline as a
+/// whole: SQLite asks the clock from the first statement on, those of the
+/// caller's `on_connect` included, and goes on asking it on the connection
+/// that is returned.
 fn open_connection(
     table: PageTable,
     opts: &Options,
     slot: Option<&vfs::Slot>,
+    clock: Option<&Clock>,
 ) -> Result<(Connection, Arc<ForkFile>, u64), Error> {
     let _probe = probe::span(Phase::Open);
     let file = match slot {
@@ -806,11 +815,14 @@ fn open_connection(
         slot.map_or(vfs::VFS_NAME, vfs::Slot::vfs_name),
     );
     vfs::unpublish(id);
-    let conn = opened?;
+    let mut conn = opened?;
     if !opts.lookaside {
         // Before any statement: SQLite refuses the change once the
         // connection has used lookaside.
         raw::disable_lookaside(&conn);
+    }
+    if let Some(clock) = clock {
+        clock.watch(&mut conn)?;
     }
     // The rollback journal must stay in memory: the VFS has no journal
     // files. Durability settings are meaningless here. What is temporary
@@ -833,6 +845,11 @@ fn open_connection(
                 ffi::Error::new(ffi::SQLITE_MISUSE),
                 Some(HOOK_MOVED_TEMP.to_owned()),
             )));
+        }
+        if let Some(clock) = clock {
+            // With the raw handle the hook can set a progress handler of
+            // its own, and a connection has one.
+            clock.watch(&mut conn)?;
         }
     }
     Ok((conn, file, id))
@@ -1126,7 +1143,7 @@ impl Shared {
         snapshot: &Snapshot,
         slot: Option<&vfs::Slot>,
     ) -> Result<(Connection, Arc<ForkFile>, Own, Clock), Error> {
-        let (mut conn, file, _) = open_connection(snapshot.table.clone(), &self.opts, slot)?;
+        let (mut conn, file, _) = open_connection(snapshot.table.clone(), &self.opts, slot, None)?;
         // From here on SQLite asks the policy about every statement it
         // compiles on this connection, but for those the library says are
         // its own. What `open_connection` ran, the caller's `on_connect`
@@ -1320,7 +1337,7 @@ impl Db {
         let pool = Pool::new(opts.pool_size);
         let schema_id = match opts.experiment().schema_identity {
             SchemaIdentity::ContentHash => {
-                let (conn, _file, _id) = open_connection(table.clone(), &opts, None)?;
+                let (conn, _file, _id) = open_connection(table.clone(), &opts, None, None)?;
                 schema_hash(&conn)?
             }
             identity if identity.rewrites_cookie() && table.size() >= 100 => {
@@ -1422,7 +1439,7 @@ impl Snapshot {
     /// For one unit of work, [`Snapshot::apply`] is faster because it reuses
     /// connections.
     pub fn fork(&self) -> Result<Fork, Error> {
-        let (conn, file, id) = open_connection(self.table.clone(), &self.shared.opts, None)?;
+        let (conn, file, id) = open_connection(self.table.clone(), &self.shared.opts, None, None)?;
         LIVE_FORKS.fetch_add(1, Ordering::Relaxed);
         Ok(Fork {
             conn,
@@ -1563,13 +1580,83 @@ impl Snapshot {
     ///   no obstacle. A query with `CAST(.. AS BLOB)` reads such bytes.
     /// - The answer is held in memory, every changed row of it.
     ///
+    /// With an [`Options::deadline`] the call has that long from its start
+    /// to its end, and the smaller of the two when the snapshots are of two
+    /// databases. Once the time is up it fails with `SQLITE_INTERRUPT`, as
+    /// a statement of a call does, and gives no part of the answer. SQLite
+    /// asks the clock during the statements that open the connection,
+    /// attach and compare, and the library asks it before each row it
+    /// takes and before it gives the answer. The call can be late by what
+    /// is not asked:
+    ///
+    /// - finding out which pages the two share, which reads no page: some
+    ///   milliseconds for a database of gigabytes;
+    /// - one step of SQLite, such as the comparison of two long values, or
+    ///   the sort of the rows one table has in the answer. SQLite sorts them
+    ///   for a table `WITHOUT ROWID` whose primary key has columns of both
+    ///   directions, `(a, b DESC)`, and for any table when the statistics
+    ///   `ANALYZE` left in a snapshot make it prefer another index to the
+    ///   key;
+    /// - what [`Options::on_connect`] does between its statements;
+    /// - giving back the memory of the rows that were read.
+    ///
+    /// Two snapshots that share every page are equal before any of this is
+    /// looked at. So a snapshot compared with itself gives an empty answer
+    /// with no time left, and also where any other diff of that database is
+    /// refused for one of the reasons above.
+    ///
     /// Not part of the stable API.
     #[doc(hidden)]
     pub fn diff(&self, other: &Snapshot) -> Result<Diff, Error> {
+        self.held_diff(other, &self.clock_with(other), None)
+    }
+
+    /// [`Snapshot::diff`] for a caller that bounds the size of the answer.
+    /// `count` is told of each row of it before any of the row is copied:
+    /// how many values the row has, and how many bytes of text and blob are
+    /// in them. An error from `count` ends the call, which returns it and
+    /// no part of the answer.
+    ///
+    /// A row of the schema is one of four values, those of [`SchemaRow`]. A
+    /// deleted row is its key, and one inserted or updated its key and its
+    /// columns. The names of tables and columns beside the rows are not
+    /// counted, and neither is what two snapshots that share every page
+    /// have in common: `count` is then not called.
+    ///
+    /// Not part of the stable API.
+    ///
+    /// [`SchemaRow`]: crate::SchemaRow
+    #[doc(hidden)]
+    pub fn diff_counting(
+        &self,
+        other: &Snapshot,
+        mut count: impl FnMut(u64, u64) -> rusqlite::Result<()>,
+    ) -> Result<Diff, Error> {
+        self.held_diff(other, &self.clock_with(other), Some(&mut count))
+    }
+
+    /// The clock of a diff with `other` that starts now: it has the smaller
+    /// deadline of the two databases.
+    fn clock_with(&self, other: &Snapshot) -> Clock {
+        let budgets = [self, other].into_iter().filter_map(|side| side.shared.opts.deadline);
+        Clock::started(budgets.min())
+    }
+
+    /// The diff, until `clock` is up. It is a parameter for the tests, which
+    /// move it to where they want it instead of waiting.
+    pub(crate) fn held_diff(
+        &self,
+        other: &Snapshot,
+        clock: &Clock,
+        count: Option<Count<'_>>,
+    ) -> Result<Diff, Error> {
         if self.table.size() == other.table.size() && self.table.shares_every_page(&other.table) {
             return Ok(Diff::default());
         }
-        let (conn, _first, _) = open_connection(self.table.clone(), &self.shared.opts, None)?;
+        // The walk of the two trees is not stopped, and its time counts.
+        clock.check()?;
+        let (conn, _first, _) =
+            open_connection(self.table.clone(), &self.shared.opts, None, Some(clock))?;
         // The second snapshot is a file of its own under a name that the
         // attach takes, as the open of a connection takes its name.
         let (id, name) = vfs::publish(ForkFile::new(other.table.clone()));
@@ -1578,7 +1665,10 @@ impl Snapshot {
         attached?;
         // Nothing here writes; this makes it a property of the connection.
         conn.execute_batch("PRAGMA query_only=ON")?;
-        Ok(diff::compare(&conn)?)
+        let diff = diff::compare(&conn, &mut Held { clock: clock.clone(), count })?;
+        // After the last row, or where there was none to ask before.
+        clock.check()?;
+        Ok(diff)
     }
 
     /// True when both snapshots are the same version.
@@ -1924,5 +2014,110 @@ mod tests {
         write_pieces(&table, &mut sink).unwrap();
         assert_eq!(sink.taken.len(), image.len());
         assert!(sink.taken == image, "other bytes than the image");
+    }
+
+    /// Two snapshots of a database whose diff finds its time up as soon as it
+    /// has opened its connection: the hook that runs there moves the clock,
+    /// which is given to the diff.
+    fn two_with_the_time_up_once_open(first: &str, second: &str) -> (Snapshot, Snapshot, Clock) {
+        let clock = Clock::started(None);
+        let moved = clock.clone();
+        let hook = move |_: &Connection| -> rusqlite::Result<()> {
+            moved.set(Duration::ZERO);
+            Ok(())
+        };
+        let db =
+            Db::new(Options { on_connect: Some(Arc::new(hook)), ..Options::default() }).unwrap();
+        let fork = db.fork().unwrap();
+        fork.conn().execute_batch(first).unwrap();
+        let before = fork.snapshot().unwrap();
+        fork.conn().execute_batch(second).unwrap();
+        let after = fork.into_snapshot().unwrap();
+        // Every connection the database opened until now had the hook too.
+        clock.set(Duration::from_secs(3600));
+        (before, after, clock)
+    }
+
+    fn is_interrupted(result: &Result<diff::Diff, Error>) -> bool {
+        matches!(result, Err(Error::Sqlite(why))
+            if why.sqlite_error_code() == Some(ffi::ErrorCode::OperationInterrupted))
+    }
+
+    /// The attach reads the whole schema of the second snapshot. The last
+    /// row of this one is damaged, so an attach that is not stopped fails
+    /// with that.
+    #[test]
+    #[cfg_attr(miri, ignore = "calls into SQLite, which Miri cannot run")]
+    fn a_diff_whose_time_is_up_is_stopped_in_its_attach() {
+        let tables: String = (0..200).map(|i| format!("CREATE TABLE t{i}(a, b);")).collect();
+        let (first, second, clock) = two_with_the_time_up_once_open(
+            "CREATE TABLE t(v)",
+            &format!(
+                "{tables} CREATE VIEW w AS SELECT 1; PRAGMA writable_schema=ON;
+                 UPDATE sqlite_schema SET sql = 'damaged' WHERE name = 'w'"
+            ),
+        );
+        let alone = (first.table.stats(), second.table.stats());
+        let stopped = first.held_diff(&second, &clock, None);
+        assert!(is_interrupted(&stopped), "{stopped:?}");
+        assert_eq!((first.table.stats(), second.table.stats()), alone, "something holds the pages");
+        let damaged = first.held_diff(&second, &Clock::started(None), None).unwrap_err();
+        assert!(damaged.to_string().contains("malformed database schema"), "{damaged}");
+    }
+
+    /// No table and no row of the schema comes after the opening here, and
+    /// every statement is over before SQLite would ask for the time.
+    #[test]
+    #[cfg_attr(miri, ignore = "calls into SQLite, which Miri cannot run")]
+    fn a_diff_does_not_give_an_answer_when_its_time_is_up() {
+        let (first, second, clock) =
+            two_with_the_time_up_once_open("PRAGMA user_version=1", "PRAGMA user_version=2");
+        // With no time left after the walk nothing is opened: the hook, which
+        // would move its clock, does not run.
+        let up = Clock::started(Some(Duration::ZERO));
+        assert!(is_interrupted(&first.held_diff(&second, &up, None)));
+        assert!(!clock.is_up(), "a connection was opened");
+        let late = first.held_diff(&second, &clock, None);
+        assert!(is_interrupted(&late), "{late:?}");
+        assert!(first.held_diff(&second, &Clock::started(None), None).unwrap().is_empty());
+    }
+
+    /// Two snapshots can share every page and not be the same bytes: one
+    /// ends later, in a part of the file that no page was ever written to.
+    /// No SQL is known to make two such snapshots, because every commit
+    /// writes the first page, so they are made by hand here.
+    ///
+    /// The header of both counts the page that only the longer one has.
+    /// SQLite reads that one, and refuses the other as damaged, which is
+    /// how a diff that did not compare the lengths is told from one that
+    /// did: it would call the two equal and never ask SQLite.
+    #[test]
+    #[cfg_attr(miri, ignore = "calls into SQLite, which Miri cannot run")]
+    fn two_snapshots_of_two_lengths_are_not_equal_for_sharing_every_page() {
+        let db = Db::new(Options::default()).unwrap();
+        let (_, base) = db
+            .head()
+            .apply(|tx| tx.execute_batch("CREATE TABLE t(v); INSERT INTO t VALUES (1)"))
+            .unwrap();
+        let of = |table: &PageTable| Snapshot { table: table.clone(), ..base.clone() };
+        let mut short = base.table.clone();
+        let pages = u32::try_from(short.page_count()).unwrap().checked_add(1).unwrap();
+        short.write_at(28, &pages.to_be_bytes()).unwrap();
+        let mut long = short.clone();
+        long.truncate(u64::from(pages).checked_mul(4096).unwrap()).unwrap();
+        assert!(long.shares_every_page(&short) && long.size() > short.size());
+
+        let (long, short) = (of(&long), of(&short));
+        let rows = |c: &Connection| c.query_row("SELECT count(*) FROM t", [], |r| r.get(0));
+        assert_eq!(long.read::<i64>(rows).unwrap(), 1);
+        for (first, second) in [(&long, &short), (&short, &long)] {
+            let Err(Error::Sqlite(why)) = first.diff(second) else {
+                panic!("two snapshots of two lengths were called equal");
+            };
+            assert_eq!(why.sqlite_error_code(), Some(ffi::ErrorCode::DatabaseCorrupt), "{why}");
+        }
+        // Of one length and with every page shared they are equal, and no
+        // row is read: SQLite would refuse this one with itself too.
+        assert!(short.diff(&short.clone()).unwrap().is_empty());
     }
 }

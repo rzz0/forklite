@@ -61,6 +61,13 @@ moving to a new major version of `rusqlite` counts as a breaking change.
   by rowid or, for a table without one, by primary key. Two snapshots
   that share every page are known to be equal without asking SQLite. It
   is hidden from the documentation and not part of the stable API yet.
+- `Snapshot::diff` has the `Options::deadline` of its database as the time
+  of the whole call, the opening of its connection included, and fails with
+  `SQLITE_INTERRUPT` and no part of the answer when it is up.
+  `Snapshot::diff_counting`, hidden as well, is the same call for a caller
+  that bounds the size of the answer: it is told of each row before the row
+  is copied, and can end the call. The Python package holds `diff` to
+  `max_rows` and `max_bytes` with it.
 - `PageTable::changed_pages` lists the pages two tables do not share, at a
   cost that follows what was written and not the size of the file.
 - `Error` has a new variant, `MainReplaced`. `Fork::snapshot`,
