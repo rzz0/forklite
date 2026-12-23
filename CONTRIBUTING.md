@@ -24,6 +24,15 @@ its exit code and time, and the end of the output of any that failed.
 `just evidence` prints that file. The steps are listed in
 `xtask/src/steps.rs`, and the full run needs `tar`.
 
+A step that runs tests has a time limit, named beside it in that file. A
+step that is still running at its limit is ended, with the processes it
+started; the evidence says that it timed out and what the limit was, and the
+run exits with 124 and not with 1. A test that hangs where it should fail is
+then neither left to hold the run nor taken for a test that failed, and
+`cargo xtask prove` does not count such a run as the failure it asks for. A
+step that comes near its limit while it passes needs the limit raised, with
+the run that shows it.
+
 CI runs `just evidence` on Linux and Windows for every pull request. No job
 a merge waits for runs on macOS now: GitHub's hosted macOS runners were
 assigned to few of the runs, and a job that waits for one fails without

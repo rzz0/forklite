@@ -5,7 +5,7 @@
 //! earlier run left could still hold the wheel that run installed, and the
 //! tests would pass on it.
 
-use crate::run::{self, Exit};
+use crate::run::{self, Exit, Until};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 
@@ -38,7 +38,7 @@ fn python_of_the_venv(root: &Path) -> PathBuf {
 }
 
 /// Removes what the run before left and makes an empty environment.
-pub fn new_venv(root: &Path, log: &mut File) -> Exit {
+pub fn new_venv(root: &Path, log: &mut File, until: Until) -> Exit {
     let work = root.join(WORK);
     if work.exists()
         && let Err(e) = fs::remove_dir_all(&work)
@@ -48,11 +48,17 @@ pub fn new_venv(root: &Path, log: &mut File) -> Exit {
     if let Err(e) = fs::create_dir_all(&work) {
         return Exit::NotRun(format!("cannot create {}: {e}", work.display()));
     }
-    run::command(root, &[python_of_the_machine(), "-m", "venv", VENV], &[], None, log)
+    run::command(root, &[python_of_the_machine(), "-m", "venv", VENV], &[], None, log, until)
 }
 
 /// Runs the Python of the environment with `argv`, in the repository.
-pub fn in_venv(root: &Path, argv: &[&str], env: &[(&str, &str)], log: &mut File) -> Exit {
+pub fn in_venv(
+    root: &Path,
+    argv: &[&str],
+    env: &[(&str, &str)],
+    log: &mut File,
+    until: Until,
+) -> Exit {
     let python = python_of_the_venv(root);
     if !python.is_file() {
         return Exit::NotRun(format!(
@@ -65,7 +71,7 @@ pub fn in_venv(root: &Path, argv: &[&str], env: &[(&str, &str)], log: &mut File)
     };
     let mut words = vec![python];
     words.extend_from_slice(argv);
-    run::command(root, &words, env, None, log)
+    run::command(root, &words, env, None, log, until)
 }
 
 #[cfg(test)]
@@ -77,7 +83,7 @@ mod tests {
     fn nothing_runs_in_an_environment_that_was_not_made() {
         let root = scratch::dir("python-no-venv");
         let mut log = File::create(root.join("log")).unwrap();
-        let exit = in_venv(&root, &["--version"], &[], &mut log);
+        let exit = in_venv(&root, &["--version"], &[], &mut log, Until::NEVER);
         assert!(matches!(&exit, Exit::NotRun(why) if why.contains("did not pass")), "{exit:?}");
         assert!(!exit.passed());
     }

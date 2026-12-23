@@ -4,6 +4,8 @@
 //! checking something the full run does not, and so that the toolchains the
 //! slower checks need are named in one place.
 
+use std::time::Duration;
+
 /// The nightly that Miri and the sanitizers run on, named here and nowhere
 /// else. Stable comes from `rust-toolchain.toml`; `cargo +name` takes
 /// precedence over that file.
@@ -202,6 +204,25 @@ pub struct Step {
     pub name: &'static str,
     pub action: Action,
     pub modes: &'static [Mode],
+    /// The time the step has, from its first command to its last, the build
+    /// of what it runs included. `None` is no limit.
+    ///
+    /// A step that runs tests has one. A test that hangs where it should
+    /// fail holds a run until somebody ends it by hand, and a job in CI for
+    /// the six hours GitHub lets it. A step still running at its limit is
+    /// ended with the processes it started, and the run says that it timed
+    /// out, which is not the same as a test that failed.
+    ///
+    /// A limit is there to end a hang, not to hold a step to a time: each is
+    /// at least two and a half times the slowest green run seen in CI when
+    /// it was set (2026-12-23, builds from nothing), rounded up to five
+    /// minutes. A step that comes near its limit while it passes needs the
+    /// limit raised, with the run that shows it.
+    ///
+    /// The other steps have none: a lint, a build or an install ends by
+    /// itself or fails, and `fuzz-import` and `mutants-page-table` are held
+    /// to a time by their own tools.
+    pub limit: Option<Duration>,
 }
 
 pub enum Action {
@@ -237,6 +258,11 @@ fn typed(argv: &[&str], env: &[(&str, &str)]) -> String {
     let mut words: Vec<String> = env.iter().map(|(k, v)| format!("{k}=\"{v}\"")).collect();
     words.extend(argv.iter().map(|w| (*w).to_string()));
     words.join(" ")
+}
+
+/// A limit of so many minutes.
+const fn minutes(minutes: u64) -> Option<Duration> {
+    Some(Duration::from_secs(minutes.saturating_mul(60)))
 }
 
 impl Step {
@@ -300,6 +326,7 @@ pub fn all() -> Vec<Step> {
             name: "fmt",
             action: command(&["cargo", "fmt", "--all", "--", "--check"]),
             modes: BOTH,
+            limit: None,
         },
         Step {
             name: "clippy",
@@ -314,6 +341,7 @@ pub fn all() -> Vec<Step> {
                 "warnings",
             ]),
             modes: BOTH,
+            limit: None,
         },
         Step {
             // The library as an application gets it: no feature turned on.
@@ -322,6 +350,7 @@ pub fn all() -> Vec<Step> {
                 "cargo", "clippy", "-p", "forklite", "--lib", "--locked", "--", "-D", "warnings",
             ]),
             modes: BOTH,
+            limit: None,
         },
         Step {
             // The phase counters are compiled only with their feature, and
@@ -341,6 +370,7 @@ pub fn all() -> Vec<Step> {
                 "warnings",
             ]),
             modes: BOTH,
+            limit: None,
         },
         Step {
             // Unit tests and the integration files that finish in seconds.
@@ -379,11 +409,16 @@ pub fn all() -> Vec<Step> {
                 env: &[("PROPTEST_CASES", "16")],
             },
             modes: &[Mode::Fast],
+            // Not run in CI. 22 s where it was measured, on a build from
+            // nothing.
+            limit: minutes(5),
         },
         Step {
             name: "test",
             action: command(&["cargo", "test", "--workspace", "--locked"]),
             modes: &[Mode::Full],
+            // The slowest green run seen: 200 s, on Windows.
+            limit: minutes(10),
         },
         Step {
             // What operations cost, on counters. `cargo test --workspace`
@@ -401,6 +436,8 @@ pub fn all() -> Vec<Step> {
                 "cost",
             ]),
             modes: &[Mode::Full],
+            // The slowest green run seen: 5 s.
+            limit: minutes(5),
         },
         Step {
             name: "differential-long",
@@ -418,6 +455,8 @@ pub fn all() -> Vec<Step> {
                 "--ignored",
             ]),
             modes: &[Mode::Full],
+            // The slowest green run seen: 84 s.
+            limit: minutes(5),
         },
         Step {
             // The long run of `tests/diff.rs`: 64 trees of snapshots.
@@ -436,6 +475,8 @@ pub fn all() -> Vec<Step> {
                 "--ignored",
             ]),
             modes: &[Mode::Full],
+            // The slowest green run seen: 60 s.
+            limit: minutes(5),
         },
         Step {
             name: "doc",
@@ -444,12 +485,20 @@ pub fn all() -> Vec<Step> {
                 env: &[("RUSTDOCFLAGS", "-D warnings")],
             },
             modes: &[Mode::Full],
+            limit: None,
         },
-        Step { name: "packaged-crate", action: Action::PackagedCrate, modes: &[Mode::Full] },
+        Step {
+            name: "packaged-crate",
+            action: Action::PackagedCrate,
+            modes: &[Mode::Full],
+            // The slowest green run seen: 179 s, and up to 60 s of pauses for the index.
+            limit: minutes(10),
+        },
         Step {
             name: "msrv-toolchain",
             action: command(&["rustup", "toolchain", "install", msrv!(), "--profile", "minimal"]),
             modes: &[Mode::Msrv],
+            limit: None,
         },
         Step {
             name: "msrv-check",
@@ -463,6 +512,7 @@ pub fn all() -> Vec<Step> {
                 "--locked",
             ]),
             modes: &[Mode::Msrv],
+            limit: None,
         },
         Step {
             name: "miri-toolchain",
@@ -477,6 +527,7 @@ pub fn all() -> Vec<Step> {
                 "miri",
             ]),
             modes: &[Mode::Miri],
+            limit: None,
         },
         Step {
             // Every unit test of the library: the page table, and the
@@ -496,6 +547,8 @@ pub fn all() -> Vec<Step> {
                 "--locked",
             ]),
             modes: &[Mode::Miri],
+            // The slowest green run seen: 337 s.
+            limit: minutes(15),
         },
         Step {
             name: "sanitizer-toolchain",
@@ -510,6 +563,7 @@ pub fn all() -> Vec<Step> {
                 "rust-src",
             ]),
             modes: &[Mode::Asan, Mode::Tsan],
+            limit: None,
         },
         Step {
             name: "asan-tests",
@@ -531,6 +585,8 @@ pub fn all() -> Vec<Step> {
                 ],
             },
             modes: &[Mode::Asan],
+            // The slowest green run seen: 990 s.
+            limit: minutes(45),
         },
         Step {
             name: "tsan-tests",
@@ -559,6 +615,8 @@ pub fn all() -> Vec<Step> {
                 env: &[("RUSTFLAGS", "-Zsanitizer=thread")],
             },
             modes: &[Mode::Tsan],
+            // The slowest green run seen: 121 s.
+            limit: minutes(15),
         },
         Step {
             // Does nothing when this version is already installed. A first
@@ -573,6 +631,7 @@ pub fn all() -> Vec<Step> {
                 cargo_deny!(),
             ]),
             modes: &[Mode::Deny],
+            limit: None,
         },
         Step {
             name: "deny",
@@ -587,6 +646,7 @@ pub fn all() -> Vec<Step> {
                 "sources",
             ]),
             modes: &[Mode::Deny],
+            limit: None,
         },
         Step {
             // The Python extension is a crate outside the workspace, with a
@@ -607,6 +667,7 @@ pub fn all() -> Vec<Step> {
                 "sources",
             ]),
             modes: &[Mode::Deny],
+            limit: None,
         },
         Step {
             // Does nothing when this version is already installed. A first
@@ -621,6 +682,7 @@ pub fn all() -> Vec<Step> {
                 cargo_mutants!(),
             ]),
             modes: &[Mode::Mutants],
+            limit: None,
         },
         Step {
             // The page table is the one file where every mutant is asked
@@ -651,6 +713,7 @@ pub fn all() -> Vec<Step> {
                 "page_table_model",
             ]),
             modes: &[Mode::Mutants],
+            limit: None,
         },
         Step {
             name: "fuzz-toolchain",
@@ -663,6 +726,7 @@ pub fn all() -> Vec<Step> {
                 "minimal",
             ]),
             modes: &[Mode::Fuzz],
+            limit: None,
         },
         Step {
             // Does nothing when this version is already installed.
@@ -676,6 +740,7 @@ pub fn all() -> Vec<Step> {
                 cargo_fuzz!(),
             ]),
             modes: &[Mode::Fuzz],
+            limit: None,
         },
         Step {
             name: "fuzz-import",
@@ -690,8 +755,14 @@ pub fn all() -> Vec<Step> {
                 fuzz_hang!(),
             ]),
             modes: &[Mode::Fuzz],
+            limit: None,
         },
-        Step { name: "newest-sqlite-copy", action: Action::CopyTree, modes: &[Mode::NewestSqlite] },
+        Step {
+            name: "newest-sqlite-copy",
+            action: Action::CopyTree,
+            modes: &[Mode::NewestSqlite],
+            limit: None,
+        },
         Step {
             // What `cargo update` gives a user of the library: the newest
             // versions the manifest accepts, and with them the newest SQLite
@@ -703,6 +774,7 @@ pub fn all() -> Vec<Step> {
                 env: &[],
             },
             modes: &[Mode::NewestSqlite],
+            limit: None,
         },
         Step {
             // Every test of the library, the variant matrix against its
@@ -713,6 +785,8 @@ pub fn all() -> Vec<Step> {
                 env: &[("FORKLITE_ANY_SQLITE", "1")],
             },
             modes: &[Mode::NewestSqlite],
+            // The slowest green run seen: 208 s.
+            limit: minutes(10),
         },
         Step {
             name: "newest-sqlite-cost",
@@ -721,6 +795,8 @@ pub fn all() -> Vec<Step> {
                 env: &[("FORKLITE_ANY_SQLITE", "1")],
             },
             modes: &[Mode::NewestSqlite],
+            // The slowest green run seen: 3 s.
+            limit: minutes(5),
         },
         Step {
             // Last, and with the variable off: prints the version that was
@@ -744,11 +820,14 @@ pub fn all() -> Vec<Step> {
                 env: &[("FORKLITE_ANY_SQLITE", "0")],
             },
             modes: &[Mode::NewestSqlite],
+            // The slowest green run seen: under a second.
+            limit: minutes(5),
         },
         Step {
             name: "trunk-sqlite-build",
             action: Action::TrunkBuild,
             modes: &[Mode::TrunkSqlite],
+            limit: None,
         },
         Step {
             // First, so that the log says which SQLite the tests below ran
@@ -768,11 +847,15 @@ pub fn all() -> Vec<Step> {
                 ],
             },
             modes: &[Mode::TrunkSqlite],
+            // The slowest green run seen: 8 s.
+            limit: minutes(5),
         },
         Step {
             name: "trunk-sqlite-tests",
             action: Action::WithTrunk { argv: &["cargo", "test", "-p", "forklite", "--locked"] },
             modes: &[Mode::TrunkSqlite],
+            // The slowest green run seen: 124 s.
+            limit: minutes(10),
         },
         Step {
             name: "trunk-sqlite-cost",
@@ -790,6 +873,8 @@ pub fn all() -> Vec<Step> {
                 ],
             },
             modes: &[Mode::TrunkSqlite],
+            // The slowest green run seen: 3 s.
+            limit: minutes(5),
         },
         Step {
             // The run of `differential-long`, on seeds no earlier run took.
@@ -812,6 +897,8 @@ pub fn all() -> Vec<Step> {
                 ],
             },
             modes: &[Mode::Seeds],
+            // The slowest green run seen: 84 s.
+            limit: minutes(5),
         },
         Step {
             name: "python-fmt",
@@ -824,14 +911,16 @@ pub fn all() -> Vec<Step> {
                 "--check",
             ]),
             modes: &[Mode::Python],
+            limit: None,
         },
         Step {
             // The extension starts with the lint levels of the library.
             name: "python-clippy",
             action: command(PYTHON_CLIPPY),
             modes: &[Mode::Python],
+            limit: None,
         },
-        Step { name: "python-venv", action: Action::NewVenv, modes: &[Mode::Python] },
+        Step { name: "python-venv", action: Action::NewVenv, modes: &[Mode::Python], limit: None },
         Step {
             name: "python-tools",
             action: Action::InVenv {
@@ -847,6 +936,7 @@ pub fn all() -> Vec<Step> {
                 env: &[],
             },
             modes: &[Mode::Python],
+            limit: None,
         },
         Step {
             // The wheel a user gets: optimized, from the lock file.
@@ -866,6 +956,7 @@ pub fn all() -> Vec<Step> {
                 env: &[],
             },
             modes: &[Mode::Python],
+            limit: None,
         },
         Step {
             // From the directory of the wheel and from nowhere else, so
@@ -885,6 +976,7 @@ pub fn all() -> Vec<Step> {
                 env: &[],
             },
             modes: &[Mode::Python],
+            limit: None,
         },
         Step {
             name: "python-test",
@@ -893,6 +985,8 @@ pub fn all() -> Vec<Step> {
                 env: &[(crate::python::TESTS_THE_WHEEL, "1")],
             },
             modes: &[Mode::Python],
+            // The slowest green run seen: 63 s.
+            limit: minutes(5),
         },
     ]
 }
@@ -1173,6 +1267,48 @@ mod tests {
             found.push(name);
         }
         assert_eq!(found, ["differential-long", "diff-long", "seeds-differential"]);
+    }
+
+    /// Whether a step runs tests: `cargo test` on any toolchain, under Miri
+    /// or not, pytest, or the tests of the packed crate.
+    fn runs_tests(step: &Step) -> bool {
+        match argv(step) {
+            Some(argv) => {
+                let cargo_test = argv[0] == "cargo" && argv.iter().take(4).any(|w| *w == "test");
+                cargo_test || argv.contains(&"pytest")
+            }
+            None => matches!(step.action, Action::PackagedCrate),
+        }
+    }
+
+    /// A step that runs tests can hang, so it has a limit; a new one that is
+    /// added without a limit fails here. No other step has one.
+    #[test]
+    fn every_step_that_runs_tests_has_a_time_limit_and_no_other_has() {
+        let steps = all();
+        let limited: Vec<&str> =
+            steps.iter().filter(|step| step.limit.is_some()).map(|step| step.name).collect();
+        let testing: Vec<&str> =
+            steps.iter().filter(|step| runs_tests(step)).map(|step| step.name).collect();
+        assert_eq!(limited, testing);
+        assert!(testing.len() >= 17, "{testing:?}");
+        for step in &steps {
+            let Some(limit) = step.limit else { continue };
+            // Whole minutes, at least five and under the hour: long enough
+            // for a build from nothing on a slow machine, and a hang is ended
+            // long before GitHub ends the job.
+            let seconds = limit.as_secs();
+            let whole = seconds.is_multiple_of(60) && limit.subsec_nanos() == 0;
+            assert!(whole && (300..3_600).contains(&seconds), "{}: {limit:?}", step.name);
+        }
+        // The quick run, which the stop hook waits for, and the full one.
+        let limit = |name: &str| steps.iter().find(|step| step.name == name).unwrap().limit;
+        assert_eq!(limit("test-quick"), minutes(5));
+        assert_eq!(limit("test"), Some(Duration::from_secs(600)));
+        assert_eq!(limit("clippy"), None);
+        // What holds itself to a time is left to its tool.
+        assert_eq!(limit("fuzz-import"), None);
+        assert_eq!(limit("mutants-page-table"), None);
     }
 
     #[test]
