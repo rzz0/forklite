@@ -12,10 +12,13 @@ package bundles. So outcomes and contents are compared, never error text.
 
 import gc
 import inspect
+import queue
 import sqlite3
+import threading
+import time
 
 import pytest
-from hypothesis import given, settings
+from hypothesis import Phase, given, settings
 from hypothesis import strategies as st
 
 import forklite
@@ -348,6 +351,84 @@ def test_an_episode_sees_what_its_twin_sees_after_every_step(policy, history):
     for snapshot, twin in kept:
         assert dump(snapshot.query) == twin_dump(twin)
     assert env.base.same_as(kept[0][0])
+
+
+@pytest.mark.parametrize("policy", PRESETS)
+@settings(max_examples=120, deadline=None)
+@given(history=st.lists(st.tuples(NODES, OPS), min_size=1, max_size=24))
+def test_episodes_taken_in_turns_each_see_what_their_twins_see(policy, history):
+    # One thread takes a step of one episode and then a step of another, in
+    # an order that is drawn, so every interleaving of the steps can be. The
+    # checkpoints are shared: an episode is rewound to one another took.
+    env, kept = opened(policy)
+    players = [Player(env.episode(), kept) for _ in range(4)]
+    for which, (op, arg) in history:
+        player = players[which % len(players)]
+        others = [(other, other.episode.checkpoint()) for other in players if other is not player]
+        player.step(op, arg)
+        for other, was in others:
+            assert other.episode.checkpoint().same_as(was)
+    for player in players:
+        assert at(player.episode) == twin_dump(player.twin)
+        player.diff()
+    for snapshot, twin in kept:
+        assert dump(snapshot.query) == twin_dump(twin)
+
+
+def alone(policy, history):
+    """What an episode is at after `history`, with no other episode."""
+    env, kept = opened(policy)
+    player = Player(env.episode(), kept)
+    for op, arg in history:
+        player.step(op, arg)
+    return at(player.episode)
+
+
+# The connections the database keeps and the threads asked for: as many
+# threads as connections, no pool and so one thread, more threads than
+# connections, and no pool under four threads.
+POOLS = [(16, None), (0, None), (2, 6), (0, 4)]
+# Every phase but the one that makes a failing example small. What fails
+# between threads fails in another place each time it is run again, and
+# hypothesis then spends minutes on it: a planted defect that shared one
+# episode between the calls took three minutes to fail, and five another
+# time. The test of the episodes taken in turns is the one that shrinks.
+AS_DRAWN = [Phase.explicit, Phase.reuse, Phase.generate]
+
+
+@pytest.mark.parametrize("policy", ["dml", "dml_ddl"])
+@pytest.mark.parametrize(("pool_size", "workers"), POOLS)
+@settings(max_examples=25, deadline=None, phases=AS_DRAWN)
+@given(histories=st.lists(st.lists(OPS, max_size=12), min_size=2, max_size=6))
+def test_episodes_run_at_once_each_see_what_they_see_alone(policy, pool_size, workers, histories):
+    env = Environment.loads(IMAGE, policy=policy, pool_size=pool_size)
+    gc.collect()
+    before = env.database.stats()
+    pending = queue.SimpleQueue()
+    for number, history in enumerate(histories):
+        pending.put((number, history))
+
+    def task(episode):
+        number, history = pending.get_nowait()
+        # A twin of its own: nothing here is shared between two threads.
+        player = Player(episode, [(env.base, stock())])
+        for op, arg in history:
+            player.step(op, arg)
+        return number, at(episode)
+
+    results = env.run(task, len(histories), workers)
+    assert sorted(number for number, _ in results) == list(range(len(histories)))
+    del task
+    gc.collect()
+    after = env.database.stats()
+    # Nothing an episode made is left: the pages are those of the base, no
+    # fork is alive and the pool holds no more than it is for.
+    assert after["live_pages"] == before["live_pages"]
+    assert after["live_forks"] == before["live_forks"]
+    assert after["pooled_connections"] <= pool_size
+    assert after["pool_discarded"] == 0
+    for number, seen in results:
+        assert seen == alone(policy, histories[number]), number
 
 
 # ---------------------------------------------------------------------------
@@ -735,3 +816,161 @@ def test_what_an_environment_and_an_episode_say_cannot_be_set():
     for thing in (env, episode):
         with pytest.raises(AttributeError):
             thing.current = env.base
+
+
+# ---------------------------------------------------------------------------
+# Many episodes at once.
+
+# How long a test waits for threads that should be there. A test that has to
+# fail does so after this long, and never hangs.
+WAIT = 10
+
+
+def meeting(env, parties, episodes=None, workers=None, wait=WAIT):
+    """Runs episodes that each wait for `parties` of them to be running at
+    one time. It returns if that many ran at once, and raises
+    `BrokenBarrierError` if they did not within `wait` seconds."""
+    barrier = threading.Barrier(parties, timeout=wait)
+
+    def task(_episode):
+        barrier.wait()
+
+    return env.run(task, parties if episodes is None else episodes, workers)
+
+
+def test_there_are_as_many_threads_as_the_database_keeps_connections():
+    env = Environment.loads(IMAGE, pool_size=3)
+    # Three at one time, twice over, and never four.
+    assert meeting(env, 3, episodes=6) == [None] * 6
+    with pytest.raises(threading.BrokenBarrierError):
+        meeting(env, 4, wait=1)
+
+
+def test_there_is_one_thread_when_the_database_keeps_no_connection():
+    env = Environment.loads(IMAGE, pool_size=0)
+    assert meeting(env, 1, episodes=3) == [None] * 3
+    with pytest.raises(threading.BrokenBarrierError):
+        meeting(env, 2, wait=1)
+    assert env.run(lambda episode: episode.sql("SELECT count(*) FROM t0"), 3) == [[(ROWS,)]] * 3
+
+
+def test_the_threads_asked_for_are_the_threads_there_are():
+    # More than the pool, fewer than the pool, and with no pool.
+    few = Environment.loads(IMAGE, pool_size=2)
+    assert meeting(few, 5, workers=5) == [None] * 5
+    with pytest.raises(threading.BrokenBarrierError):
+        meeting(few, 6, workers=5, wait=1)
+    many = Environment.loads(IMAGE, pool_size=8)
+    assert meeting(many, 2, episodes=4, workers=2) == [None] * 4
+    with pytest.raises(threading.BrokenBarrierError):
+        meeting(many, 3, workers=2, wait=1)
+    none = Environment.loads(IMAGE, pool_size=0)
+    assert meeting(none, 4, workers=4) == [None] * 4
+    assert meeting(none, 1, episodes=2, workers=1) == [None] * 2
+
+
+class Numbered(Environment):
+    """An environment that keeps the episodes it made, in order."""
+
+    __slots__ = ("made",)
+
+    def episode(self):
+        made = super().episode()
+        self.made.append(made)
+        return made
+
+
+def test_the_results_are_in_the_order_the_episodes_were_made():
+    env = Numbered(forklite.loads(IMAGE, policy="dml"))
+    env.made = []
+    count = 8
+
+    def task(episode):
+        number = next(n for n, made in enumerate(env.made) if made is episode)
+        # The later an episode was made, the sooner it is done.
+        time.sleep((count - number) * 0.03)
+        episode.sql("DELETE FROM t0 WHERE id <= ?", (number,))
+        return number, episode.sql("SELECT count(*) FROM t0")
+
+    results = env.run(task, count, workers=count)
+    assert results == [(number, [(ROWS - number,)]) for number in range(count)]
+    # An episode for each call, each of them new and none of them shared.
+    assert len(env.made) == len({id(made) for made in env.made}) == count
+    assert [made.sql("SELECT count(*) FROM t0") for made in env.made] == [
+        [(ROWS - number,)] for number in range(count)
+    ]
+
+
+def test_every_call_has_a_new_episode_at_the_base():
+    env = Environment.loads(IMAGE)
+    seen = []
+
+    def task(episode):
+        assert type(episode) is Episode and episode.environment is env
+        assert episode.checkpoint().same_as(env.base)
+        seen.append(episode)
+        episode.sql("DELETE FROM t0")
+        return episode.sql("SELECT count(*) FROM t0")
+
+    for workers in (None, 1, 3):
+        seen.clear()
+        assert env.run(task, 5, workers) == [[(0,)]] * 5
+        assert len({id(episode) for episode in seen}) == 5
+    assert env.run(task, 0) == [] and env.run(task, 0, 1) == []
+    assert env.run(task, episodes=2, workers=2) == [[(0,)]] * 2
+    assert env.episode().sql("SELECT count(*) FROM t0") == [(ROWS,)]
+
+
+def test_an_error_of_a_call_is_raised_and_the_calls_not_begun_are_not_made():
+    env = Environment.loads(IMAGE)
+    calls = []
+
+    class Stop(Exception):
+        pass
+
+    def task(episode):
+        calls.append(episode)
+        if len(calls) == 3:
+            raise Stop("the third")
+        return len(calls)
+
+    with pytest.raises(Stop, match="the third"):
+        env.run(task, 10, workers=1)
+    assert len(calls) == 3
+    # An error of SQL is an error like any other, with what it carries.
+    with pytest.raises(forklite.SqliteError) as refused:
+        env.run(lambda episode: episode.sql("DROP TABLE t0"), 4)
+    assert refused.value.code == sqlite3.SQLITE_AUTH
+    # The earliest episode that failed is the one that is heard, and the
+    # calls that had begun are waited for.
+    ended = []
+    barrier = threading.Barrier(3, timeout=WAIT)
+
+    def together(episode):
+        number = barrier.wait()
+        try:
+            if number != 1:
+                raise Stop(str(number))
+            time.sleep(0.2)
+        finally:
+            ended.append(number)
+
+    with pytest.raises(Stop):
+        env.run(together, 3, workers=3)
+    assert sorted(ended) == [0, 1, 2]
+    # The environment is not the worse for it.
+    assert env.run(lambda episode: episode.sql("SELECT count(*) FROM t0"), 2) == [[(ROWS,)]] * 2
+
+
+def test_the_counts_of_a_run_are_counts():
+    env = Environment.loads(IMAGE)
+    calls = []
+    for episodes, workers in ((-1, None), (1, 0), (1, -2), (0, 0), (3, 0)):
+        with pytest.raises(ValueError):
+            env.run(calls.append, episodes, workers)
+    for episodes, workers in ((1.0, None), ("3", None), (None, None), (1, 1.5), (1, "2")):
+        with pytest.raises(TypeError):
+            env.run(calls.append, episodes, workers)
+    assert calls == []
+    with pytest.raises(TypeError):
+        env.run(None, 1)

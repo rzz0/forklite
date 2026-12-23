@@ -26,7 +26,7 @@ MODULES = {
         30,
         3,
     ),
-    "forklite.env": (forklite.env, "env.pyi", {"Policy"}, 10, 0),
+    "forklite.env": (forklite.env, "env.pyi", {"T", "Policy"}, 10, 0),
 }
 EACH = pytest.mark.parametrize("name", MODULES)
 

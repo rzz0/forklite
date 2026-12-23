@@ -16,6 +16,12 @@ episode does no other sees.
     episode.rewind(before)
     episode.reset()
 
+    def task(episode):
+        episode.sql("UPDATE users SET name = upper(name)")
+        return episode.sql("SELECT name FROM users ORDER BY id")
+
+    results = env.run(task, episodes=4)
+
 The SQL of an episode is held to what its database was opened with: the
 policy, the limits on what a statement returns, the deadline and the page
 quota. :meth:`Environment.load` and :meth:`Environment.loads` open a database
@@ -23,6 +29,10 @@ with a deadline of 30 seconds, the policy ``"dml"`` and a quota of 16,384
 pages unless told. ``Environment(database)`` takes a database as it is and
 adds nothing: one opened with no deadline has none here.
 """
+
+import operator
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
 from . import Database, Snapshot
 from . import load as _load
@@ -129,6 +139,45 @@ class Environment:
     def episode(self):
         """A new episode, at the base."""
         return Episode(self)
+
+    def run(self, task, episodes, workers=None):
+        """Calls `task(episode)` for each of `episodes` new episodes, on
+        `workers` threads, and returns what the calls returned, in the order
+        the episodes were made.
+
+        Without `workers` there are as many threads as the database keeps
+        connections, `pool_size`, and one when it keeps none. If a call
+        raises, no call begins after it, those that had begun are waited
+        for, and the error of the earliest episode that failed is raised.
+        """
+        count = operator.index(episodes)
+        if count < 0:
+            raise ValueError(f"episodes is a count, zero or more, not {count}")
+        if workers is None:
+            workers = self._database.pool_size or 1
+        else:
+            workers = operator.index(workers)
+            if workers < 1:
+                raise ValueError(f"workers is a count, one or more, or None, not {workers}")
+        if count == 0:
+            return []
+        failed = threading.Event()
+
+        def call(episode):
+            if failed.is_set():
+                return None
+            try:
+                return task(episode)
+            except BaseException:
+                failed.set()
+                raise
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            calls = [pool.submit(call, self.episode()) for _ in range(count)]
+        # Every call is over here, or was not made. After a failure the
+        # first error in the order of the episodes is raised: a call that
+        # was not made has none, and is passed over on the way to it.
+        return [made.result() for made in calls]
 
 
 class Episode:

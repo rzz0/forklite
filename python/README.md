@@ -241,11 +241,17 @@ episode.sql("DELETE FROM users WHERE id = ?", (2,))
 changes = episode.diff()              # from the base to where the episode is
 episode.rewind(before)                # back to the checkpoint
 episode.reset()                       # back to the base
+
+def task(episode):                    # called once for each episode
+    episode.sql("UPDATE users SET name = upper(name)")
+    return episode.sql("SELECT name FROM users ORDER BY id")
+
+results = env.run(task, episodes=4)   # on threads; the results in order
 ```
 
 | Object | What it is |
 |---|---|
-| `Environment` | A database and a base: `database`, `base`, `episode()` for a new episode. `Environment(database, base=None)` is of a database you opened; `Environment.load(path)` and `Environment.loads(data)` open one |
+| `Environment` | A database and a base: `database`, `base`, `episode()` for a new episode, `run`. `Environment(database, base=None)` is of a database you opened; `Environment.load(path)` and `Environment.loads(data)` open one |
 | `Episode` | A line of snapshots from the base: `sql`, `checkpoint`, `rewind`, `reset`, `diff`, and `environment` |
 
 **What holds the SQL is the database.** An episode runs its statements under
@@ -277,6 +283,23 @@ somewhere that does not descend from its base. A snapshot of another
 database raises `ValueError`, and so does a `base` of another database. The
 base is the head of the database when the environment is made, and does not
 follow the head afterwards.
+
+**`run(task, episodes, workers=None)`** calls `task(episode)` for each of
+`episodes` new episodes on a pool of threads and returns what the calls
+returned, in the order the episodes were made. `workers` is the number of
+threads; without it there are as many as the database keeps connections
+(`pool_size`), and one when it keeps none. If a call raises, no call begins
+after it, those that had begun are waited for, and the error of the earliest
+episode that failed is raised. An episode is for one thread at a time.
+
+A quick measurement, not a benchmark, on one desktop with twelve logical
+processors and a release build: threads pay for themselves when a statement
+works inside SQLite, where the interpreter lock is let go, and not when it
+is over in microseconds. For a statement of about a millisecond, 16 threads
+ran 7,650 statements a second and one thread 1,308. For a one-row update,
+16 threads ran 69,000 a second, 4 threads 173,000 and one thread 132,000.
+With `pool_size=0` every statement opens a connection and reads the schema:
+19,000 one-row updates a second on its one thread.
 
 ## Three things to know
 
@@ -343,5 +366,6 @@ snapshot against an independent copy made with the backup API
 and returns for it (`tests/test_values.py`), and every diff by applying it to
 such a copy of the first snapshot, which must then hold what the copy of the
 second holds (`tests/test_diff.py`). Every episode is compared with a copy
-of its own after each step (`tests/test_env.py`). `FORKLITE_FIRST_SEED` moves the seeds of
+of its own after each step, taken alone, in turns with others and on
+threads (`tests/test_env.py`). `FORKLITE_FIRST_SEED` moves the seeds of
 the first.
