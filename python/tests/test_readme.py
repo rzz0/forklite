@@ -2,6 +2,7 @@
 
 import re
 import sqlite3
+import threading
 from pathlib import Path
 
 import forklite
@@ -21,8 +22,22 @@ def ran(number, tmp_path, monkeypatch):
     )
     stock.close()
     monkeypatch.chdir(tmp_path)
-    names = {}
-    exec(blocks[number], names)
+    names, errors = {}, []
+
+    def run():
+        try:
+            exec(blocks[number], names)
+        except BaseException as error:
+            errors.append(error)
+
+    # On a thread that can be left: an example that runs calls on threads
+    # and does not end has to fail here, and not to hold the run.
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    thread.join(20)
+    if errors:
+        raise errors[0]
+    assert not thread.is_alive(), "the example did not end"
     return names
 
 
@@ -67,6 +82,11 @@ def test_the_example_of_the_episodes_runs(tmp_path, monkeypatch):
     assert env.base.query(names_of) == all_three
     # Four episodes each saw their own change and nothing of the others.
     assert names["results"] == [[("AUGUSTA",), ("GRACE",), ("EDSGER",)]] * 4
+    # Of three statements the second failed, and it alone.
+    assert [outcome.ok for outcome in names["outcomes"]] == [True, False, True]
+    assert names["answers"] == [[(3,)], []]
+    (failure,) = names["failures"]
+    assert "no such table: missing" in failure
     # What the text beside the example says the database was opened with.
     db = env.database
     assert (db.policy, db.deadline, db.quota_pages) == ("dml", 30.0, 16_384)
@@ -79,8 +99,8 @@ def test_the_readme_names_every_class_and_function():
             assert f"`{name}`" in text or f"forklite.{name}" in text, name
     for name in forklite.env.__all__:
         assert f"`{name}`" in text, name
-    # And every member of the two classes of `forklite.env`.
-    for cls in (forklite.env.Environment, forklite.env.Episode):
+    # And every member of the classes of `forklite.env`.
+    for cls in (forklite.env.Environment, forklite.env.Episode, forklite.env.Outcome):
         for member in vars(cls):
             if not member.startswith("_"):
                 forms = (f"`{member}`", f"`{member}(", f".{member}`", f".{member}(")

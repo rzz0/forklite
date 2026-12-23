@@ -1,10 +1,12 @@
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from os import PathLike
-from typing import Literal, Self, TypeVar
+from threading import Event
+from typing import Generic, Literal, Self, TypeVar
 
 from . import Database, Diff, Params, Snapshot, Value
 
 T = TypeVar("T")
+Item = TypeVar("Item")
 # The policies an environment takes: every one but "trusted".
 Policy = Literal["read_only", "dml", "dml_ddl"]
 
@@ -46,6 +48,31 @@ class Environment:
     def run(
         self, task: Callable[[Episode], T], episodes: int, workers: int | None = None
     ) -> list[T]: ...
+    def map(
+        self,
+        task: Callable[[Episode, Item], T],
+        items: Iterable[Item],
+        workers: int | None = None,
+        *,
+        on_outcome: Callable[[Outcome[T], Item, int, Episode], object] | None = None,
+        cancel: Event | None = None,
+        keep_exceptions: bool = False,
+    ) -> list[Outcome[T]]: ...
+
+# Made by `Environment.map` and not by a program, so no `__init__` is here.
+class Outcome(Generic[T]):
+    @property
+    def ok(self) -> bool: ...
+    @property
+    def value(self) -> T: ...
+    @property
+    def error_type(self) -> type[Exception] | None: ...
+    @property
+    def error_message(self) -> str | None: ...
+    @property
+    def error_text(self) -> str | None: ...
+    @property
+    def exception(self) -> Exception | None: ...
 
 class Episode:
     def __init__(self, environment: Environment) -> None: ...

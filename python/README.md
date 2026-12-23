@@ -316,12 +316,21 @@ def task(episode):                    # called once for each episode
     return episode.sql("SELECT name FROM users ORDER BY id")
 
 results = env.run(task, episodes=4)   # on threads; the results in order
+
+def attempt(episode, statement):      # called once for each item
+    return episode.sql(statement)
+
+written = ["SELECT count(*) FROM users", "SELECT * FROM missing", "DELETE FROM users"]
+outcomes = env.map(attempt, written)  # a call that fails does not end the others
+answers = [outcome.value for outcome in outcomes if outcome.ok]
+failures = [outcome.error_message for outcome in outcomes if not outcome.ok]
 ```
 
 | Object | What it is |
 |---|---|
-| `Environment` | A database and a base: `database`, `base`, `episode()` for a new episode, `run`. `Environment(database, base=None)` is of a database you opened; `Environment.load(path)` and `Environment.loads(data)` open one |
+| `Environment` | A database and a base: `database`, `base`, `episode()` for a new episode, `run`, `map`. `Environment(database, base=None)` is of a database you opened; `Environment.load(path)` and `Environment.loads(data)` open one |
 | `Episode` | A line of snapshots, from the base or from where another episode was: `sql`, `checkpoint`, `branch`, `rewind`, `reset`, `diff`, and `environment` |
+| `Outcome` | What became of one item of `map`: `ok`, `value`, `error_type`, `error_message`, `error_text`, `exception` |
 
 **What holds the SQL is the database.** An episode runs its statements under
 the policy, the limits, the deadline and the quota its database was opened
@@ -378,6 +387,55 @@ threads; without it there are as many as the database keeps connections
 (`pool_size`), and one when it keeps none. If a call raises, no call begins
 after it, those that had begun are waited for, and the error of the earliest
 episode that failed is raised. An episode is for one thread at a time.
+
+**`map(task, items, workers=None)`** calls `task(episode, item)` for each
+item, with a new episode for each, and returns a list with one `Outcome` for
+each, in the order of the items. An exception a call raises is the outcome of
+its item, and the other calls go on. `workers` is as for `run`, and the
+episodes are made as `run` makes them, by `env.episode()` on the thread that
+called `map`.
+
+An `Outcome` has `ok`, true if the call returned. Then `value` is what it
+returned, `None` included. If the call raised, asking for `value` raises
+`AttributeError`, and `error_type`, `error_message` and `error_text` are the
+class of the exception, its `str()`, and the text Python would print for it.
+`map` keeps no episode and no exception, and takes the tracebacks off an
+exception it does not keep: one that the task stored somewhere has lost its
+own. `keep_exceptions=True` leaves them on and gives the exception as
+`exception`, with the `code` of a `SqliteError`, and the frames and the
+episode of the call stay with it.
+
+- **Items** are drawn one at a time, on the thread that called `map`, and
+  taken by the threads in their order. At most twice as many as there are
+  threads are drawn and not over, the hook included. A slow item keeps its
+  own thread and holds nothing else.
+- **`on_outcome(outcome, item, index, episode)`** is called once for each
+  outcome when its call ends, on the thread that ran it and before that
+  thread takes another item. This is where to save `episode.checkpoint()` or
+  read `episode.diff()`: `map` lets go of the episode when the hook returns.
+  Two hooks can run at once.
+- **`cancel`** is a `threading.Event`, looked at between calls. Once it is set
+  no call begins, those that had begun are waited for, and the list has their
+  outcomes: those of the first items. `map` does not interrupt a call: the
+  deadline of the database stops a statement, and nothing stops a task, or an
+  iterator, that waits for something else.
+- **What stops the calls and is raised**: an error of the iterator, of
+  `env.episode()` or of the hook, the `RuntimeError` of a thread that cannot
+  be started, and any exception of a task that is not an `Exception`, such as
+  `SystemExit`. Those that had begun are waited for, and the error has the
+  outcomes so far as its attribute `outcomes`, with `None` in the place of a
+  call that ended without one. An error that comes before the first item is
+  asked for, such as that of a wrong argument, has no `outcomes`.
+- **An interrupt** (`KeyboardInterrupt`) does the same. Another that follows
+  does not cut the wait short, unless it comes in the few steps in which
+  `map` puts an interrupt away: then it may leave at once, with calls still
+  under way and without `outcomes`.
+- **After a stop**, a cancel included, the iterator is past the items that
+  were drawn and had no call, at most twice as many as there are threads.
+  They are not given back.
+- **The threads** are daemon threads if the one that called `map` is, as
+  those of `run` are. A process that ends while a daemon thread is in `map`
+  does not wait for the calls; it does wait for those of `run`.
 
 A quick measurement, not a benchmark, on one desktop with twelve logical
 processors and a release build: threads pay for themselves when a statement
