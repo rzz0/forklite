@@ -35,8 +35,8 @@ has it.
 
 | Object | What it is | Its SQL methods return |
 |---|---|---|
-| `Database` | A pointer to the head snapshot: `head`, `fork`, `promote`, `compare_and_promote`, `stats` | |
-| `Snapshot` | A version that never changes: `query`, `query_dicts`, `execute`, `executemany`, `executescript`, `begin`, `fork`, `diff`, `to_bytes`, `save`, `page_count`, `same_as` | rows, or a **new snapshot** |
+| `Database` | A pointer to the head snapshot: `head`, `fork`, `promote`, `compare_and_promote`, `stats`; and what it was opened with: `pool_size`, `policy`, `deadline`, `quota_pages` | |
+| `Snapshot` | A version that never changes: `query`, `query_dicts`, `execute`, `executemany`, `executescript`, `begin`, `fork`, `diff`, `to_bytes`, `save`, `page_count`, `same_as`, `is_of` | rows, or a **new snapshot** |
 | `Transaction` | A transaction in progress on a branch, from `snapshot.begin()`. It commits at the end of its `with` block and rolls back on an exception; `snapshot` is what it committed | rows, or the number of rows changed |
 | `Fork` | A branch with a connection of its own, from `snapshot.fork()`. Statements commit one by one, `snapshot()` gives what is committed, `close()` discards the rest | rows, or the number of rows changed |
 
@@ -44,6 +44,15 @@ has it.
 database file and from its bytes; `Snapshot.save` and `Snapshot.to_bytes` go
 the other way. `forklite.sqlite_version()` is the version of the SQLite that
 is compiled in.
+
+A snapshot belongs to the database it came from: it runs its SQL on that
+database's connections, under the policy, the limits, the deadline and the
+quota that database was opened with, whoever holds it. `snapshot.is_of(db)`
+says whether `db` is that database. It is true of the head of `db`, of every
+snapshot made from one of its snapshots by a statement, a transaction or a
+fork, and of what `db.promote` returns. It says which database and not which
+line of versions, and it is not about contents: a database loaded from the
+bytes of a snapshot is another database.
 
 Parameters are a sequence for `?` or a mapping for `:name`, `@name` and
 `$name`: a dict, or any other `collections.abc.Mapping`, such as a

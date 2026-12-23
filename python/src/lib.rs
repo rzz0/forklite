@@ -53,7 +53,7 @@ mod transaction;
 mod values;
 
 use std::path::PathBuf;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use forklite::rusqlite::{self, Connection};
@@ -85,10 +85,53 @@ const MAX_ROWS: u64 = 1_000_000;
 /// that any row a statement may read can be returned.
 const MAX_BYTES: u64 = 64 * 1024 * 1024;
 
+/// What every snapshot has from the database it is of: the limits on what
+/// a statement returns to Python, and a mark that tells that database from
+/// every other.
+///
+/// The two are one value, and no snapshot, transaction or fork is made
+/// without it, so no way to come by a snapshot can keep the limits of its
+/// database and lose the mark. The library ties a snapshot to its database
+/// in the same places: a snapshot runs on the connections and under the
+/// options of the database it came from, and `promote` gives one back as a
+/// snapshot of the database that promoted it.
+#[derive(Clone)]
+pub(crate) struct Home {
+    pub(crate) limits: Limits,
+    /// Told apart by where it is. It holds nothing.
+    mark: Arc<()>,
+}
+
+impl Home {
+    /// The home of a database that is being opened: no other has its mark.
+    fn new(limits: Limits) -> Home {
+        Home { limits, mark: Arc::new(()) }
+    }
+
+    fn is(&self, other: &Home) -> bool {
+        Arc::ptr_eq(&self.mark, &other.mark)
+    }
+}
+
 /// What the keyword arguments of `Database`, `load` and `loads` say.
 struct Opened {
     opts: forklite::Options,
     limits: Limits,
+    /// The policy by the name it was given with.
+    policy: &'static str,
+}
+
+impl Opened {
+    /// The database, once the library has made it from these options.
+    fn database(
+        self,
+        make: impl FnOnce(forklite::Options) -> Result<forklite::Db, Fail>,
+    ) -> PyResult<Database> {
+        let Opened { opts, limits, policy } = self;
+        let (pool_size, deadline, quota_pages) = (opts.pool_size, opts.deadline, opts.quota_pages);
+        let db = make(opts)?;
+        Ok(Database { db, home: Home::new(limits), pool_size, policy, deadline, quota_pages })
+    }
 }
 
 #[expect(clippy::too_many_arguments, reason = "the keyword arguments of `Database`, one by one")]
@@ -102,11 +145,11 @@ fn opened(
     deadline: Option<f64>,
     quota_pages: Option<u64>,
 ) -> PyResult<Opened> {
-    let policy = match policy {
-        "trusted" => forklite::Policy::Trusted,
-        "read_only" => forklite::Policy::ReadOnly,
-        "dml" => forklite::Policy::Dml,
-        "dml_ddl" => forklite::Policy::DmlDdl,
+    let (policy, named) = match policy {
+        "trusted" => (forklite::Policy::Trusted, "trusted"),
+        "read_only" => (forklite::Policy::ReadOnly, "read_only"),
+        "dml" => (forklite::Policy::Dml, "dml"),
+        "dml_ddl" => (forklite::Policy::DmlDdl, "dml_ddl"),
         other => {
             return Err(PyValueError::new_err(format!(
                 "policy is 'trusted', 'read_only', 'dml' or 'dml_ddl', not {other:?}"
@@ -133,7 +176,7 @@ fn opened(
         quota_pages,
         ..forklite::Options::default()
     };
-    Ok(Opened { opts, limits: Limits { rows: max_rows, bytes: max_bytes } })
+    Ok(Opened { opts, limits: Limits { rows: max_rows, bytes: max_bytes }, policy: named })
 }
 
 /// A database: a pointer to its current snapshot, the head.
@@ -180,7 +223,12 @@ fn opened(
 #[pyclass(module = "forklite", frozen)]
 struct Database {
     db: forklite::Db,
-    limits: Limits,
+    home: Home,
+    /// What the database was opened with, to be read back.
+    pool_size: usize,
+    policy: &'static str,
+    deadline: Option<Duration>,
+    quota_pages: Option<u64>,
 }
 
 #[pymethods]
@@ -210,7 +258,7 @@ impl Database {
         deadline: Option<f64>,
         quota_pages: Option<u64>,
     ) -> PyResult<Self> {
-        let Opened { opts, limits } = opened(
+        opened(
             pool_size,
             cache_pages,
             lookaside,
@@ -219,15 +267,40 @@ impl Database {
             max_bytes,
             deadline,
             quota_pages,
-        )?;
-        let db = py.detach(|| forklite::Db::new(opts)).map_err(Fail::Lib)?;
-        Ok(Database { db, limits })
+        )?
+        .database(|opts| py.detach(|| forklite::Db::new(opts)).map_err(Fail::Lib))
     }
 
     /// The current head, as a snapshot.
     #[getter]
     fn head(&self) -> Snapshot {
-        Snapshot { snapshot: self.db.head(), limits: self.limits }
+        Snapshot { snapshot: self.db.head(), home: self.home.clone() }
+    }
+
+    /// How many idle connections the database keeps for its calls, as it
+    /// was opened. With 0 every call opens a connection of its own.
+    #[getter]
+    fn pool_size(&self) -> usize {
+        self.pool_size
+    }
+
+    /// The policy the SQL of its calls is held to, by its name.
+    #[getter]
+    fn policy(&self) -> &'static str {
+        self.policy
+    }
+
+    /// The seconds the SQL of one call has, or `None` for no deadline.
+    #[getter]
+    fn deadline(&self) -> Option<f64> {
+        self.deadline.map(|deadline| deadline.as_secs_f64())
+    }
+
+    /// The pages one call may hold beyond its snapshot, or `None` for no
+    /// quota.
+    #[getter]
+    fn quota_pages(&self) -> Option<u64> {
+        self.quota_pages
     }
 
     /// Opens a writable branch of the head with a connection of its own.
@@ -235,12 +308,14 @@ impl Database {
     fn fork(&self, py: Python<'_>) -> PyResult<Fork> {
         let db = &self.db;
         let fork = py.detach(|| db.fork()).map_err(Fail::Lib)?;
-        Ok(Fork::opened(fork, self.limits))
+        Ok(Fork::opened(fork, self.home.clone()))
     }
 
-    /// Makes `winner` the head and returns the head it replaces.
+    /// Makes `winner` the head and returns the head it replaces. Both the
+    /// new head and the one returned are snapshots of this database,
+    /// whichever database `winner` was of.
     fn promote(&self, winner: &Snapshot) -> Snapshot {
-        Snapshot { snapshot: self.db.promote(&winner.snapshot), limits: self.limits }
+        Snapshot { snapshot: self.db.promote(&winner.snapshot), home: self.home.clone() }
     }
 
     /// Makes `winner` the head only if the head is still `expected`, and
@@ -305,18 +380,8 @@ fn load(
     deadline: Option<f64>,
     quota_pages: Option<u64>,
 ) -> PyResult<Database> {
-    let Opened { opts, limits } = opened(
-        pool_size,
-        cache_pages,
-        lookaside,
-        policy,
-        max_rows,
-        max_bytes,
-        deadline,
-        quota_pages,
-    )?;
-    let db = py.detach(|| forklite::Db::import_file(path, opts)).map_err(Fail::Lib)?;
-    Ok(Database { db, limits })
+    opened(pool_size, cache_pages, lookaside, policy, max_rows, max_bytes, deadline, quota_pages)?
+        .database(|opts| py.detach(|| forklite::Db::import_file(path, opts)).map_err(Fail::Lib))
 }
 
 /// Loads a SQLite database image held in memory as `bytes`: the contents of
@@ -349,20 +414,10 @@ fn loads(
     deadline: Option<f64>,
     quota_pages: Option<u64>,
 ) -> PyResult<Database> {
-    let Opened { opts, limits } = opened(
-        pool_size,
-        cache_pages,
-        lookaside,
-        policy,
-        max_rows,
-        max_bytes,
-        deadline,
-        quota_pages,
-    )?;
     // `bytes` never change, and the caller holds them for the length of the
     // call, so they are read with the interpreter lock released.
-    let db = py.detach(|| forklite::Db::import_bytes(data, opts)).map_err(Fail::Lib)?;
-    Ok(Database { db, limits })
+    opened(pool_size, cache_pages, lookaside, policy, max_rows, max_bytes, deadline, quota_pages)?
+        .database(|opts| py.detach(|| forklite::Db::import_bytes(data, opts)).map_err(Fail::Lib))
 }
 
 /// The version of the SQLite compiled into this package.
@@ -376,9 +431,9 @@ fn sqlite_version() -> &'static str {
 #[pyclass(module = "forklite", frozen)]
 struct Snapshot {
     pub(crate) snapshot: forklite::Snapshot,
-    /// The limits of the database the snapshot came from, which every
-    /// snapshot made from this one has too.
-    pub(crate) limits: Limits,
+    /// The limits and the mark of the database the snapshot is of, which
+    /// every snapshot made from this one has too.
+    pub(crate) home: Home,
 }
 
 impl Snapshot {
@@ -412,7 +467,7 @@ impl Snapshot {
             let result = snapshot.apply(|tx| through(|| work(tx), &mut slot));
             back(result, slot).map(|((), child)| child)
         })?;
-        Ok(Snapshot { snapshot: child, limits: self.limits })
+        Ok(Snapshot { snapshot: child, home: self.home.clone() })
     }
 
     fn rows(
@@ -422,7 +477,7 @@ impl Snapshot {
         params: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Table> {
         let params = to_params(params)?;
-        self.read(py, |conn| sql::query(conn, sql, &params, self.limits))
+        self.read(py, |conn| sql::query(conn, sql, &params, self.home.limits))
     }
 }
 
@@ -495,7 +550,7 @@ impl Snapshot {
     fn begin(&self, py: Python<'_>) -> PyResult<Transaction> {
         let snapshot = &self.snapshot;
         let tx = py.detach(|| snapshot.begin()).map_err(Fail::Lib)?;
-        Ok(Transaction::begun(tx, self.limits))
+        Ok(Transaction::begun(tx, self.home.clone()))
     }
 
     /// Opens a writable branch of this snapshot with a connection of its
@@ -505,7 +560,7 @@ impl Snapshot {
     fn fork(&self, py: Python<'_>) -> PyResult<Fork> {
         let snapshot = &self.snapshot;
         let fork = py.detach(|| snapshot.fork()).map_err(Fail::Lib)?;
-        Ok(Fork::opened(fork, self.limits))
+        Ok(Fork::opened(fork, self.home.clone()))
     }
 
     /// What `other` holds and this snapshot does not, and the reverse: the
@@ -555,6 +610,20 @@ impl Snapshot {
     /// Whether both are the same version of the database.
     fn same_as(&self, other: &Snapshot) -> bool {
         self.snapshot.ptr_eq(&other.snapshot)
+    }
+
+    /// Whether this is a snapshot of `database`: its head, or one made from
+    /// a snapshot of it by a statement, a transaction or a fork, or one it
+    /// returned from `promote`. Such a snapshot runs its SQL on the
+    /// connections of that database, under its policy, its limits, its
+    /// deadline and its quota.
+    ///
+    /// It says which database, not which line of versions: two snapshots
+    /// of one database need not have a version in common. And it is not
+    /// about contents: a database loaded from the bytes of a snapshot is
+    /// another database.
+    fn is_of(&self, database: &Database) -> bool {
+        self.home.is(&database.home)
     }
 
     fn __repr__(&self) -> String {
