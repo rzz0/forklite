@@ -385,6 +385,11 @@ pub struct Options {
     /// pooled call on a connection that has either fails with SQLite's
     /// `SQLITE_MISUSE`.
     ///
+    /// What the policy keeps from a schema, the module `dbstat` and eight
+    /// functions of SQLite's, is replaced on the connection after
+    /// `on_connect`. A function the hook registered under one of those
+    /// names, with as many arguments, is replaced too; any other stays.
+    ///
     /// Not part of the stable API.
     #[doc(hidden)]
     pub policy: Policy,
@@ -1136,7 +1141,7 @@ impl Shared {
         if policy.asks() {
             refuse_what_the_hook_left(&conn)?;
         }
-        policy.harden(&conn)?;
+        policy.harden(&conn, self.opts.on_connect.is_some())?;
         // A quota refuses savepoints, and it does under a policy that asks
         // nothing else too.
         let bounded = slot.is_some();

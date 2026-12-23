@@ -1,11 +1,11 @@
 //! Calls on a connection that rusqlite does not offer.
 //!
-//! Each function borrows the [`Connection`] for one call into SQLite and
+//! Each function borrows the [`Connection`] while it calls into SQLite and
 //! leaves it in a state rusqlite expects, whenever it is called. That is why
 //! they are safe functions. `Connection` is not `Sync`, so the borrow also
 //! means no other thread is using the handle.
 
-use std::ffi::{CStr, c_int, c_void};
+use std::ffi::{CStr, c_char, c_int, c_void};
 use std::ptr;
 
 use rusqlite::{Connection, ffi};
@@ -43,6 +43,149 @@ pub(crate) fn forbid_extensions(conn: &Connection) -> c_int {
     // two flags of the connection and touches nothing else, so it leaves
     // the connection in a state rusqlite expects.
     unsafe { ffi::sqlite3_enable_load_extension(handle, 0) }
+}
+
+/// Puts in the place of the SQL function `name` of `arguments` arguments one
+/// that fails with `SQLITE_AUTH` and the words `why`, and returns SQLite's
+/// result code. Who registered the function that was there, SQLite, an
+/// extension or the caller, makes no difference, and neither does the text
+/// encoding it was registered for. One of the same name with another number
+/// of arguments stays.
+///
+/// The function is innocuous, SQLite's word for one a schema may call: a
+/// schema that calls it is read, and only the call fails. With
+/// `deterministic` it is that too, which SQLite asks of what an index or a
+/// generated column calls before it reads the schema.
+///
+/// SQLite replaces no function while a statement of the connection is
+/// running, and answers `SQLITE_BUSY`. A statement that was prepared and is
+/// not running is compiled again when it is next used.
+pub(crate) fn refuse_function(
+    conn: &Connection,
+    name: &CStr,
+    arguments: u8,
+    deterministic: bool,
+    why: &'static CStr,
+) -> c_int {
+    // What SQLite does with a larger number is not defined.
+    if arguments > 127 {
+        return ffi::SQLITE_MISUSE;
+    }
+    let deterministic = if deterministic { ffi::SQLITE_DETERMINISTIC } else { 0 };
+    // Of two functions that take the same arguments SQLite calls the one
+    // registered for the encoding of the database.
+    for encoding in [ffi::SQLITE_UTF8, ffi::SQLITE_UTF16LE, ffi::SQLITE_UTF16BE] {
+        // SAFETY: the raw handle goes to the one call below and is not kept.
+        let handle = unsafe { conn.handle() };
+        // SAFETY: the handle is valid for the life of `conn`, and the name is
+        // a NUL-terminated string, which SQLite copies. The number of
+        // arguments is within the range it takes. It keeps the pointer to
+        // `why` for as long as it has the function: the string is static, so
+        // there is no destructor to give, and `refused_call` only reads it. A
+        // scalar function has the first callback and not the other two.
+        let rc = unsafe {
+            ffi::sqlite3_create_function_v2(
+                handle,
+                name.as_ptr(),
+                c_int::from(arguments),
+                encoding | ffi::SQLITE_INNOCUOUS | deterministic,
+                why.as_ptr().cast_mut().cast::<c_void>(),
+                Some(refused_call),
+                None,
+                None,
+                None,
+            )
+        };
+        if rc != ffi::SQLITE_OK {
+            return rc;
+        }
+    }
+    ffi::SQLITE_OK
+}
+
+/// What SQLite calls for a function [`refuse_function`] put on a connection.
+///
+/// # Safety
+/// To be called by SQLite alone, for a function registered with a pointer to
+/// a static NUL-terminated string as its user data.
+unsafe extern "C" fn refused_call(
+    context: *mut ffi::sqlite3_context,
+    _count: c_int,
+    _arguments: *mut *mut ffi::sqlite3_value,
+) {
+    // SAFETY: SQLite passes the context of the call, valid until this
+    // function returns. The call returns the pointer the function was
+    // registered with.
+    let why = unsafe { ffi::sqlite3_user_data(context) };
+    // SAFETY: the same context. `why` points to a static NUL-terminated
+    // string, and a negative length says to read up to the NUL. SQLite
+    // copies the words.
+    unsafe { ffi::sqlite3_result_error(context, why.cast::<c_char>(), -1) };
+    // SAFETY: the same context. The code is set after the words, which it
+    // leaves as they are.
+    unsafe { ffi::sqlite3_result_error_code(context, ffi::SQLITE_AUTH) };
+}
+
+/// Puts in the place of the virtual table module `name` one whose tables
+/// cannot be opened: SQLite fails with `SQLITE_AUTH` and the words `why`.
+/// Returns SQLite's result code.
+///
+/// A table that was opened before keeps the module it was opened with until
+/// SQLite reads the schema again, and so does a statement that is running.
+pub(crate) fn refuse_module(conn: &Connection, name: &CStr, why: &'static CStr) -> c_int {
+    // SAFETY: the raw handle goes to the one call below and is not kept.
+    let handle = unsafe { conn.handle() };
+    // SAFETY: the handle is valid for the life of `conn`, and the name is a
+    // NUL-terminated string, which SQLite copies. It keeps the pointers to
+    // the module and to `why` for as long as it has the module: both are
+    // static, so there is no destructor to give, and nothing writes through
+    // either. SQLite frees the module that was there once no open table uses
+    // it.
+    unsafe {
+        ffi::sqlite3_create_module_v2(
+            handle,
+            name.as_ptr(),
+            &raw const REFUSED_MODULE,
+            why.as_ptr().cast_mut().cast::<c_void>(),
+            None,
+        )
+    }
+}
+
+/// The module [`refuse_module`] registers. No table of it is ever open, so
+/// SQLite has nothing to pass to the callbacks that are left out.
+static REFUSED_MODULE: ffi::sqlite3_module = ffi::sqlite3_module {
+    xCreate: Some(refused_table),
+    // The same function as `xCreate`: SQLite then takes the name of the
+    // module for a table that is there without being created, as `dbstat`
+    // is, and what it says of it is this refusal.
+    xConnect: Some(refused_table),
+    // SAFETY: an all-zero sqlite3_module is valid (version 0, no callbacks).
+    ..unsafe { std::mem::zeroed() }
+};
+
+/// `xCreate` and `xConnect` of [`REFUSED_MODULE`]: opens nothing.
+///
+/// # Safety
+/// To be called by SQLite alone, for a module registered with a pointer to a
+/// static NUL-terminated string as its client data.
+unsafe extern "C" fn refused_table(
+    _conn: *mut ffi::sqlite3,
+    why: *mut c_void,
+    _count: c_int,
+    _arguments: *const *const c_char,
+    _table: *mut *mut ffi::sqlite3_vtab,
+    message: *mut *mut c_char,
+) -> c_int {
+    // SAFETY: SQLite passes the pointer the module was registered with, to a
+    // static NUL-terminated string, which is the one argument the format
+    // takes. The copy is SQLite's own memory, or null when there is none.
+    let copy = unsafe { ffi::sqlite3_mprintf(c"%s".as_ptr(), why.cast::<c_char>()) };
+    // SAFETY: SQLite passes the place where it looks for the message when
+    // this function fails. It frees what it finds there with `sqlite3_free`,
+    // and has words of its own for null.
+    unsafe { *message = copy };
+    ffi::SQLITE_AUTH
 }
 
 /// Whether `conn` has a database attached beside `main` and `temp`.
@@ -112,4 +255,219 @@ pub(crate) fn clear_last_insert_rowid(conn: &Connection) {
     let handle = unsafe { conn.handle() };
     // SAFETY: the handle is valid for the life of `conn`.
     unsafe { ffi::sqlite3_set_last_insert_rowid(handle, 0) };
+}
+
+#[cfg(test)]
+mod tests {
+    //! What a policy replaces, beside what the caller's `on_connect` put on
+    //! the same connection. Registering a function takes `unsafe`, so these
+    //! are here; `tests/sandbox.rs` holds the rest. All of them run SQLite,
+    //! which Miri cannot.
+
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+    use crate::{ConnectHook, Db, Error, Options, Policy, Snapshot};
+
+    const PRESETS: [Policy; 3] = [Policy::ReadOnly, Policy::Dml, Policy::DmlDdl];
+
+    /// A function of the caller's: it returns 7.
+    unsafe extern "C" fn seven(
+        context: *mut ffi::sqlite3_context,
+        _count: c_int,
+        _arguments: *mut *mut ffi::sqlite3_value,
+    ) {
+        // SAFETY: SQLite passes the context of the call, valid until this
+        // function returns.
+        unsafe { ffi::sqlite3_result_int(context, 7) };
+    }
+
+    /// Registers [`seven`] under `name`, with no arguments.
+    fn register(conn: &Connection, name: &CStr, flags: c_int) {
+        // SAFETY: the raw handle goes to the one call below and is not kept.
+        let handle = unsafe { conn.handle() };
+        // SAFETY: the handle is valid for the life of `conn`, the name is a
+        // NUL-terminated string, which SQLite copies, and `seven` is a
+        // scalar function that reads no user data.
+        let rc = unsafe {
+            ffi::sqlite3_create_function_v2(
+                handle,
+                name.as_ptr(),
+                0,
+                flags,
+                ptr::null_mut(),
+                Some(seven),
+                None,
+                None,
+                None,
+            )
+        };
+        assert_eq!(rc, ffi::SQLITE_OK);
+    }
+
+    /// What a host does in `on_connect`: a function a schema may call, one
+    /// it may not, and one with a name SQLite has a function of, for every
+    /// encoding a database can have.
+    fn host() -> ConnectHook {
+        Arc::new(|conn| {
+            register(conn, c"host_innocuous", ffi::SQLITE_UTF8 | ffi::SQLITE_INNOCUOUS);
+            register(conn, c"host_plain", ffi::SQLITE_UTF8);
+            for encoding in [ffi::SQLITE_UTF8, ffi::SQLITE_UTF16LE, ffi::SQLITE_UTF16BE] {
+                register(conn, c"total_changes", encoding | ffi::SQLITE_INNOCUOUS);
+            }
+            Ok(())
+        })
+    }
+
+    fn number(conn: &Connection, sql: &str) -> rusqlite::Result<i64> {
+        conn.query_row(sql, [], |row| row.get(0))
+    }
+
+    /// The error of a call: SQLite's extended code and the words.
+    fn said<T>(result: Result<T, Error>) -> (c_int, String) {
+        match result.map(|_| ()).unwrap_err() {
+            Error::Sqlite(why) => {
+                (why.sqlite_error().map_or(0, |e| e.extended_code.get()), why.to_string())
+            }
+            why => panic!("not an error of SQLite: {why}"),
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "runs SQLite")]
+    fn a_policy_leaves_the_functions_of_the_host_and_takes_its_own_names() {
+        for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
+            // The host makes the file on a fork. Without the last table the
+            // schema is not read a second time, with it it is.
+            for pages in ["", "CREATE VIRTUAL TABLE pages USING dbstat;"] {
+                let trusted = Options { on_connect: Some(host()), ..Options::default() };
+                let made = Db::new(trusted.clone()).unwrap().fork().unwrap();
+                made.conn()
+                    .execute_batch(&format!(
+                        "PRAGMA encoding = '{encoding}';
+                         CREATE TABLE innocuous(a CHECK (host_innocuous() = 7));
+                         CREATE TABLE plain(a CHECK (host_plain() = 7));
+                         CREATE TABLE taken(a CHECK (total_changes() = 7));
+                         INSERT INTO innocuous VALUES (1);
+                         INSERT INTO plain VALUES (1);
+                         INSERT INTO taken VALUES (1);
+                         {pages}"
+                    ))
+                    .unwrap();
+                let image = made.into_snapshot().unwrap().export_bytes();
+                let what = format!("{encoding}, `{pages}`");
+
+                for policy in PRESETS {
+                    let opts = Options { policy, ..trusted.clone() };
+                    let base = Db::import_bytes(&image, opts).unwrap().head();
+                    let insert = |table: &str| {
+                        base.apply(|tx| tx.execute(&format!("INSERT INTO {table} VALUES (2)"), []))
+                    };
+                    for _ in 0..2 {
+                        for table in ["innocuous", "plain", "taken"] {
+                            let rows = format!("SELECT count(*) FROM {table}");
+                            let rows = base.read(|conn| number(conn, &rows));
+                            assert_eq!(rows.unwrap(), 1, "{policy:?}, {what}: {table}");
+                        }
+                        // To a statement each is a function no preset names.
+                        for name in ["host_innocuous", "host_plain", "total_changes"] {
+                            let called =
+                                base.read(|conn| number(conn, &format!("SELECT {name}()")));
+                            let (_, words) = said(called);
+                            let refusal = format!("not authorized to use function: {name}");
+                            assert!(words.contains(&refusal), "{policy:?}, {what}: {words}");
+                        }
+                        if policy == Policy::ReadOnly {
+                            continue;
+                        }
+                        // In a schema the host's own names do what they did:
+                        // the one it marked innocuous is called, and the
+                        // other SQLite refuses.
+                        assert_eq!(insert("innocuous").unwrap().0, 1, "{policy:?}, {what}");
+                        let (_, words) = said(insert("plain"));
+                        assert!(words.contains("unsafe use of host_plain()"), "{what}: {words}");
+                        // And the name of SQLite's is the policy's.
+                        let (code, words) = said(insert("taken"));
+                        assert_eq!(code, ffi::SQLITE_AUTH, "{policy:?}, {what}: {words}");
+                        assert!(words.contains("total_changes"), "{policy:?}, {what}: {words}");
+                    }
+                    // A fork has no policy, and calls the host's.
+                    let fork = base.fork().unwrap();
+                    assert_eq!(number(fork.conn(), "SELECT total_changes()").unwrap(), 7);
+                    let all = "INSERT INTO innocuous VALUES (2); INSERT INTO plain VALUES (2);
+                               INSERT INTO taken VALUES (2)";
+                    fork.conn().execute_batch(all).unwrap();
+                    // And so does a pooled call of a database with none.
+                    let head: Snapshot = Db::import_bytes(&image, trusted.clone()).unwrap().head();
+                    head.apply(|tx| tx.execute_batch(all)).unwrap();
+                    assert_eq!(head.read(|c| number(c, "SELECT total_changes()")).unwrap(), 7);
+                }
+            }
+        }
+    }
+
+    /// SQLite replaces no function while a statement runs. A `Statement` of
+    /// rusqlite's borrows the connection and ends with the hook, so it takes
+    /// a statement that was leaked, or one made through the raw handle as
+    /// here. The call then fails, and no SQL runs on a connection that has
+    /// half of its policy.
+    #[test]
+    #[cfg_attr(miri, ignore = "runs SQLite")]
+    fn a_connection_on_which_a_statement_runs_takes_no_policy() {
+        /// The connection and the statement the hook left, as addresses.
+        type Left = Arc<Mutex<Vec<(usize, usize)>>>;
+        let left = Left::default();
+        let leaves = left.clone();
+        let hook: ConnectHook = Arc::new(move |conn| {
+            // SAFETY: the handle is used by the calls below, and once more
+            // after the library has given up the connection.
+            let handle = unsafe { conn.handle() };
+            let mut statement = ptr::null_mut();
+            // SAFETY: the handle is valid for the life of `conn`, the SQL is
+            // NUL-terminated and `statement` is a valid out pointer.
+            let rc = unsafe {
+                ffi::sqlite3_prepare_v2(
+                    handle,
+                    c"SELECT 1 UNION ALL SELECT 2".as_ptr(),
+                    -1,
+                    &mut statement,
+                    ptr::null_mut(),
+                )
+            };
+            assert_eq!(rc, ffi::SQLITE_OK);
+            // SAFETY: the statement was just prepared on an open connection.
+            assert_eq!(unsafe { ffi::sqlite3_step(statement) }, ffi::SQLITE_ROW);
+            leaves.lock().unwrap().push((handle as usize, statement as usize));
+            Ok(())
+        });
+        for policy in PRESETS {
+            let opts = Options { policy, on_connect: Some(hook.clone()), ..Options::default() };
+            let db = Db::new(opts).unwrap();
+            let (code, words) = said(db.head().read(|conn| number(conn, "SELECT 1")));
+            assert_eq!(code, ffi::SQLITE_BUSY, "{policy:?}: {words}");
+            assert!(words.contains("`Options::on_connect` left a statement"), "{words}");
+            assert_eq!(db.stats().pool_opened, 0, "{policy:?}");
+        }
+        for (handle, statement) in left.lock().unwrap().drain(..) {
+            // SAFETY: the statement the hook prepared, which nobody finalized.
+            unsafe { ffi::sqlite3_finalize(statement as *mut ffi::sqlite3_stmt) };
+            // SAFETY: rusqlite tried to close the connection when the library
+            // dropped it. SQLite refused, because of the statement, so the
+            // handle is still open and nobody else has it.
+            let rc = unsafe { ffi::sqlite3_close(handle as *mut ffi::sqlite3) };
+            assert_eq!(rc, ffi::SQLITE_OK);
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "runs SQLite")]
+    fn a_function_has_a_number_of_arguments_sqlite_takes() {
+        let fork = Db::new(Options::default()).unwrap().fork().unwrap();
+        let conn = fork.conn();
+        for (arguments, rc) in
+            [(0, ffi::SQLITE_OK), (127, ffi::SQLITE_OK), (128, ffi::SQLITE_MISUSE)]
+        {
+            assert_eq!(refuse_function(conn, c"f", arguments, false, c"no"), rc, "{arguments}");
+        }
+    }
 }
