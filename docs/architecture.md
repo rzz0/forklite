@@ -110,8 +110,10 @@ The file at the destination is replaced whole or not at all, by
    short name too, `ALONGN~1.DB`, and in letters of either case. From here on
    the file has the name it has in its directory, which `fs::canonicalize`
    gives: its log is beside that one, and a rename to the short name would
-   take the long one away. Where the volume does not tell, a name with a `~`
-   is refused.
+   take the long one away. Where the volume does not tell, a file with a `~`
+   in its name is refused, `app.db~` as well. On macOS, too, letters of either
+   case find a file on most volumes, but the path is used as it is given, and
+   the file can have the letters of the path afterwards.
 2. A file that was not there is made in the same directory, under the name
    `fork<four digits>.tmp`. It must not be found at the destination before it
    is finished, so no other name may lead to it, and the destination has to
@@ -151,7 +153,12 @@ the directory lets the process do. Once it is closed for the rename, it stays
 if another program, such as a scanner, has it open without sharing it for
 deletion. On Unix a directory can let files be made and not removed, as one
 with `chattr +a` does, and nothing says so before the rename: the image was
-written, the file is emptied, and it stays.
+written, the file is emptied, and it stays. On macOS an access list does the
+same. A rename asks for the right to delete both files, and an entry of a file
+that denies it, such as `everyone deny delete`, goes before what the directory
+allows, except for root. The temporary file has the list of the old one by
+then, so it cannot be removed either, and each attempt leaves one. This was
+read in the sources of the kernel and not tried.
 
 This makes an export atomic and not durable: what a loss of power leaves is up
 to the file system, and nothing is claimed about it. Steps 1 and 5 are apart,
@@ -203,12 +210,15 @@ directory can have a list for new files, which the temporary one then has from
 the start. It is made with the mode `0600`, which leaves the entries of that
 list no access, and if the old file has no list, the new one's is removed. If
 the process may not give the group, the entry of the group gets no access, the
-others get no more than it had, and the entries with a name stay. The lists of
-a file server, `system.nfs4_acl` and `system.cifs_acl`, are compared and not
-copied, since the server makes its own of what it is given: if it does not
-give the new file the same one, the export fails. A volume of Windows mounted
-on Linux can have short names too. The one that is given is used as it is, and
-the file has no other afterwards.
+others get no more than it had, and the entries with a name stay. A process can
+have the right to give a file away and not the one to change the mode or the
+list of a file of another user, `CAP_CHOWN` without `CAP_FOWNER`. The new file
+is the other user's before it has its mode, so the export fails there unless
+that is `0600`. The lists of a file server, `system.nfs4_acl` and
+`system.cifs_acl`, are compared and not copied, since the server makes its own
+of what it is given: if it does not give the new file the same one, the export
+fails. A volume of Windows mounted on Linux can have short names too. The one
+that is given is used as it is, and the file has no other afterwards.
 
 On macOS the list is asked before the mode, so the entries a directory gives a
 new file let others open it from the start, and what they have open stays open.

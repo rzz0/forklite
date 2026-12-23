@@ -1686,10 +1686,13 @@ impl Snapshot {
     /// have room for the old file and the new one. On Windows a directory that
     /// lets files be made and not deleted is refused before anything is
     /// written. On Unix the system says so only at the rename: the call then
-    /// fails, and leaves a file that is empty. A file there that is named
+    /// fails, and leaves a file that is empty. It does the same on macOS when
+    /// the access list of the old file denies deleting it, as an entry
+    /// `everyone deny delete` does to all but root. A file there that is named
     /// `fork<four digits>.tmp` is one of those, or is left of a process that
     /// was killed, or on Windows of an export that failed while another
-    /// program had it open, and can be deleted.
+    /// program had it open, and can be deleted. One with such an entry has to
+    /// lose that first, with `chmod -N`.
     ///
     /// # What is refused
     ///
@@ -1703,6 +1706,9 @@ impl Snapshot {
     /// - a file this process may not write, one marked read-only included,
     ///   nor on Windows delete, or in a sticky directory such as `/tmp` a
     ///   file of another user;
+    /// - on Windows, a file with a `~` in its name, such as `app.db~`, on a
+    ///   volume that does not tell the names of its files. It could be the
+    ///   short name of another;
     /// - a name with a `-wal` file beside it, or a `-journal` file that is
     ///   not empty, which SQLite could apply to the new file. If nothing has
     ///   the old database open, read it once with SQLite, which applies them
@@ -1726,7 +1732,8 @@ impl Snapshot {
     /// On Unix the new file has the mode of the old one, and its owner and
     /// group where the process may give them. Where it may not give the
     /// group, the group gets no access, and the others get no more than the
-    /// group had.
+    /// group had. Where it may give the owner and not set the mode after
+    /// that, as with `CAP_CHOWN` and without `CAP_FOWNER`, the call fails.
     ///
     /// On Linux, macOS and Windows the new file has the access list of the
     /// old one too, entry for entry, before anything is written to it. If the

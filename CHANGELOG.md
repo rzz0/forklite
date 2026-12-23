@@ -102,6 +102,8 @@ moving to a new major version of `rusqlite` counts as a breaking change.
     directory for backups can be, worked for a plain write and no longer
     does. On Windows the export fails there before anything is written and
     leaves nothing. On Unix it fails at the rename and leaves an empty file.
+    So it does on macOS over a file whose access list denies deleting it, as
+    an entry `everyone deny delete` does to all but root.
   - A file named `fork<four digits>.tmp` can stay in the directory: that one,
     one of a process that was killed, and on Windows one of an export that
     failed while another program, such as a scanner, had it open.
@@ -110,6 +112,9 @@ moving to a new major version of `rusqlite` counts as a breaking change.
   - A symbolic link is refused, and on Windows a junction. The export used
     to write to what the link names.
   - A path that ends in a separator is refused, as a plain write refuses it.
+  - On Windows a file with a `~` in its name, such as `app.db~`, is refused on
+    a volume that does not tell the names of its files, because it could be
+    the short name of another.
   - A device or a pipe is refused. To write to `/dev/stdout`, write what
     `Snapshot::export_bytes` returns.
   - A single file mounted into a container (`docker -v file:file`) cannot be
@@ -125,7 +130,10 @@ moving to a new major version of `rusqlite` counts as a breaking change.
     used to show the new ones.
   - On Unix the new file has the mode of the old one, and its owner and
     group where the process may give them. Where it may not give the group,
-    the group gets no access, and the others no more than the group had.
+    the group gets no access, and the others no more than the group had. A
+    process that may give the owner and not set the mode after that, as with
+    `CAP_CHOWN` and without `CAP_FOWNER`, can no longer export over a file of
+    another user, unless its mode is `0600`.
   - On Linux, macOS and Windows the new file has the access list of the old
     one, or the export fails. It fails on Linux for a file on a server, over
     NFS or SMB, whose list the server does not give the new file by itself,

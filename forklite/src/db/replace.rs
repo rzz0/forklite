@@ -145,9 +145,11 @@ fn discard(temporary: &Path, file: Option<File>) -> io::Result<()> {
 }
 
 /// Removes a temporary file that is not put in place, or empties it, since a
-/// directory can let files be made and not removed. If the name is gone, the
-/// file is left alone: a file server can answer that a rename failed which it
-/// did, and the file is then the one at the destination.
+/// directory can let files be made and not removed. So can the access list of
+/// the old file on macOS, which this one has by now: an entry that denies
+/// deleting a file goes before what the directory allows. If the name is
+/// gone, the file is left alone: a file server can answer that a rename
+/// failed which it did, and the file is then the one at the destination.
 #[cfg(not(windows))]
 fn discard(temporary: &Path, file: Option<File>) -> io::Result<()> {
     let removed = remove(temporary);
@@ -458,9 +460,12 @@ fn create(path: &Path, _old: Option<&Access>) -> io::Result<File> {
 /// who could not open that one. An error means that they are not the same
 /// and that nothing was written.
 ///
-/// Only root gives a file away, and only to a group of its own does a
-/// process give one. Without the owner the file is this process's. Without
-/// the group see [`without_the_group`].
+/// As a rule only root gives a file away, and only to a group of its own does
+/// a process give one. Without the owner the file is this process's. Without
+/// the group see [`without_the_group`]. A process of Linux can have the right
+/// to give a file away, `CAP_CHOWN`, and not the one to change the mode of a
+/// file of another user, `CAP_FOWNER`. It fails here, unless that mode is the
+/// `0600` the file was made with.
 ///
 /// The list comes before the mode. A file is made with the entries its
 /// directory has for new files, and on Linux the mode is what they are
