@@ -387,10 +387,12 @@ pub struct Options {
     /// `SQLITE_MISUSE`.
     ///
     /// What the policy keeps from a schema is replaced on the connection:
-    /// the module `dbstat` before `on_connect`, which cannot read such a
-    /// table either, and eight functions of SQLite's after it. A function
-    /// the hook registered under one of those names, with as many
-    /// arguments, is replaced too; any other stays.
+    /// the module `dbstat` before `on_connect`, which cannot open such a
+    /// table either, and eight functions of SQLite's after it. A
+    /// `PRAGMA integrity_check` in the hook opens every virtual table, so it
+    /// fails on a database that has one of `dbstat`. A function the hook
+    /// registered under one of those names, with as many arguments, is
+    /// replaced too; any other stays.
     ///
     /// Not part of the stable API.
     #[doc(hidden)]

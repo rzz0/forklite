@@ -41,11 +41,11 @@ use crate::ffi::conn as raw;
 ///
 /// - A table declared with the module `dbstat`, under any name. It reads the
 ///   pages of the file.
-/// - A `CHECK`, a generated column or an index that calls a function the
-///   policy refuses to a statement, `total_changes()` for one, when a
-///   statement evaluates it. A table with one is read as any other, but for
-///   a column that calls the function, and takes no row for which the call
-///   is made.
+/// - A `CHECK`, a generated column or an index that calls one of eight
+///   functions of SQLite's that the policy refuses to a statement,
+///   `total_changes()` for one, when a statement evaluates it. A table with
+///   one is read as any other, but for a column that calls the function, and
+///   takes no row for which the call is made.
 ///
 /// Both work on a fork.
 ///

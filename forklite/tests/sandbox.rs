@@ -1578,12 +1578,48 @@ fn a_hook_reads_no_pages_under_a_policy() {
                         assert!(said.as_ref().is_err_and(is_refusal), "{what}: {said:?}");
                     }
                 }
-                // A fork has no policy, and neither has its hook.
-                assert!(!rows_of(base.fork().unwrap().conn(), PAGES).unwrap().is_empty(), "{what}");
+                // A fork has no policy, and its hook is not refused. Nor is
+                // that of the connection a diff opens.
+                let fork = base.fork().unwrap();
+                assert!(!rows_of(fork.conn(), PAGES).unwrap().is_empty(), "{what}");
+                fork.conn().execute_batch("DELETE FROM t WHERE a = 1").unwrap();
+                assert!(base.diff(&fork.into_snapshot().unwrap()).is_ok(), "{what}");
                 let (_db, trusted) = imported(&image, opts);
                 assert_eq!(trusted.read(count).unwrap(), 2, "{what}");
             }
         }
+    }
+}
+
+/// What a hook does that opens such a table without reading it, and makes one
+/// of its own, is refused with the same words: SQLite opens every virtual
+/// table of the schema for an integrity check.
+#[test]
+fn a_hook_is_told_what_is_refused_whatever_it_does_with_pages() {
+    let image = made_elsewhere(
+        "CREATE TABLE t(a); INSERT INTO t VALUES (1), (2);
+         CREATE VIRTUAL TABLE pages USING dbstat;",
+    );
+    for sql in [
+        "PRAGMA integrity_check",
+        "PRAGMA quick_check",
+        "SELECT count(*) FROM sqlite_schema AS s, pragma_table_info(s.name)",
+        "CREATE VIRTUAL TABLE temp.mine USING dbstat",
+        "CREATE VIRTUAL TABLE mine USING dbstat(main)",
+    ] {
+        let on_connect: forklite::ConnectHook = Arc::new(move |conn| {
+            conn.execute_batch(sql)?;
+            conn.execute_batch("DROP TABLE IF EXISTS mine")
+        });
+        let opts = Options { on_connect: Some(on_connect), ..Options::default() };
+        for policy in PRESETS {
+            let (_db, base) = imported(&image, Options { policy, ..opts.clone() });
+            let why = base.read(count).expect_err(&format!("{policy:?}: `{sql}` ran"));
+            assert!(is_refusal(&why), "{policy:?}: `{sql}`: {why}");
+            assert!(why.to_string().contains("dbstat"), "{policy:?}: `{sql}`: {why}");
+        }
+        let (_db, trusted) = imported(&image, opts);
+        assert_eq!(trusted.read(count).unwrap(), 2, "`{sql}`");
     }
 }
 
