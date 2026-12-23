@@ -13,6 +13,14 @@ name: guard
 # requires two checks, `gate` and `guard` (.github/rulesets/main.json), and
 # the name of the job below is the name of the second.
 #
+# The job checks out the branch the pull request targets and runs the guard
+# of that branch on the commits of the pull request. While it ran from the
+# pull request's own checkout, a pull request that rewrote
+# xtask/src/guard_pr.rs passed the guard it had written. This file is still
+# read from the pull request, as every workflow that starts on `pull_request`
+# is: a pull request that rewrites it is shown by the guard as touching
+# .github/, and is held by nothing but the owner's reading of it.
+#
 # It starts on every event that changes what it reads: the commits of the
 # pull request and its labels. A required check that started on a label alone
 # would be missing for a commit pushed after the label was set. A test in
@@ -37,10 +45,17 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          # The commits of the pull request and the branch it targets, not
-          # the merge of the two that a pull request checks out by default.
-          ref: ${{ github.event.pull_request.head.sha }}
+          # The branch the pull request targets, and not the pull request:
+          # the guard that judges a change is the one `main` has. A pull
+          # request that rewrites xtask/ is read by the rules it would
+          # replace, and nothing it brings is built or run here.
+          ref: ${{ github.base_ref }}
           fetch-depth: 0
+      # The commits of the pull request, as data for git. A branch of this
+      # repository is there already; one of a fork is not.
+      - env:
+          NUMBER: ${{ github.event.pull_request.number }}
+        run: git fetch --no-tags origin "+refs/pull/${NUMBER}/head:refs/remotes/origin/pull-request"
       - run: rustup toolchain install
       - env:
           GUARD_BASE: origin/${{ github.base_ref }}

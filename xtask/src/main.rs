@@ -627,6 +627,32 @@ mod tests {
         );
     }
 
+    /// While the guard ran from the pull request's own checkout, a pull
+    /// request that rewrote `guard_pr.rs` was judged by what it had written.
+    /// The job checks out the branch the pull request targets, and is told
+    /// the commits of the pull request as a commit to read.
+    #[test]
+    fn the_guard_runs_from_the_branch_a_pull_request_targets() {
+        let guard = github_file("workflows/guard.yml");
+        let (job, _) = jobs_of(&guard);
+        let checked_out: Vec<&str> =
+            job.lines().filter_map(|line| line.trim().strip_prefix("ref: ")).collect();
+        assert_eq!(
+            checked_out,
+            ["${{ github.base_ref }}"],
+            "the guard must check out the branch the pull request targets, and nothing else"
+        );
+        assert!(
+            job.contains("GUARD_BASE: origin/${{ github.base_ref }}")
+                && job.contains("GUARD_HEAD: ${{ github.event.pull_request.head.sha }}"),
+            "the guard must be told the two commits to compare"
+        );
+        assert!(
+            job.contains("git fetch --no-tags origin \"+refs/pull/${NUMBER}/head:"),
+            "the commits of a pull request from a fork are not in a checkout of the base"
+        );
+    }
+
     /// A hosted macOS runner is not always assigned, and a job that waited
     /// for one ended as cancelled: a red mark on a pull request that no merge
     /// waited for. The macOS wheel is built every week and by hand.
