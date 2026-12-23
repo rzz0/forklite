@@ -1,0 +1,737 @@
+"""An episode sees what it would see alone, on a copy of its own.
+
+Each episode has a twin: a `sqlite3` connection of the standard library that
+holds a whole copy of the base, made with the backup API. What the episode
+runs the twin runs, a checkpoint is a copy of the twin, and after every step
+the rows and the schema of the two are the same. The histories are drawn by
+hypothesis, so one that fails is made small.
+
+The twin runs the SQLite that Python ships, which is not the version this
+package bundles. So outcomes and contents are compared, never error text.
+"""
+
+import gc
+import inspect
+import sqlite3
+
+import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
+
+import forklite
+from forklite.env import Environment, Episode
+
+TABLE = "CREATE TABLE {}(id INTEGER PRIMARY KEY, k INTEGER, u INTEGER UNIQUE, v INTEGER, pad TEXT)"
+ROWS = 30
+
+
+def image():
+    conn = sqlite3.connect(":memory:", isolation_level=None)
+    for name in ("t0", "t1"):
+        conn.execute(TABLE.format(name))
+        conn.executemany(
+            f"INSERT INTO {name}(k, u, v, pad) VALUES (?, ?, ?, ?)",
+            [(n % 7, n, n * 3, "p" * (n % 5)) for n in range(1, ROWS + 1)],
+        )
+    data = conn.serialize()
+    conn.close()
+    return data
+
+
+IMAGE = image()
+PRESETS = ["read_only", "dml", "dml_ddl"]
+# What a statement of each kind needs from the policy. A statement that is
+# "refused" is refused by every preset, as a stock database would run it,
+# and one that is "broken" is not SQL that runs anywhere.
+ALLOWED = {
+    "read_only": {"read"},
+    "dml": {"read", "write"},
+    "dml_ddl": {"read", "write", "schema"},
+}
+# Seconds of work, and an end: under no deadline it fails a test, where a
+# statement with no end would hang it.
+TOO_LONG = (
+    "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 60000000) "
+    "SELECT count(*) FROM c"
+)
+
+
+# ---------------------------------------------------------------------------
+# The oracle: a stock database, and a diff applied to one.
+
+
+def quoted(name):
+    return '"' + name.replace('"', '""') + '"'
+
+
+def stock(data=IMAGE):
+    conn = sqlite3.connect(":memory:", isolation_level=None, check_same_thread=False)
+    conn.deserialize(data)
+    return conn
+
+
+def deep_copy(twin):
+    copy = sqlite3.connect(":memory:", isolation_level=None, check_same_thread=False)
+    twin.backup(copy)
+    return copy
+
+
+SCHEMA = "SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY type, name"
+
+
+def dump(query):
+    """The schema, and every row of every table with its rowid. `query`
+    returns the rows of a statement."""
+    schema = [tuple(row) for row in query(SCHEMA)]
+    out = {"sqlite_schema": schema}
+    for kind, name, _, _ in schema:
+        if kind == "table":
+            rows = query(f"SELECT rowid, * FROM {quoted(name)} ORDER BY 1")
+            out[name] = [tuple(row) for row in rows]
+    return out
+
+
+def twin_dump(twin):
+    return dump(lambda sql: twin.execute(sql).fetchall())
+
+
+def at(episode):
+    """What the snapshot an episode is at holds. It does not move it."""
+    return dump(episode.checkpoint().query)
+
+
+def apply(conn, diff):
+    """Makes `conn`, a stock database that holds what the first snapshot of
+    `diff` held, hold what the second held. As in test_diff.py, without the
+    triggers and the views these databases do not have."""
+    gone = {(row.kind, row.name) for row in diff.schema_removed}
+    had = conn.execute(
+        "SELECT type, name, sql FROM sqlite_schema WHERE type = 'index' AND sql IS NOT NULL"
+    ).fetchall()
+    for row in diff.schema_removed:
+        if row.kind == "table":
+            conn.execute(f"DROP TABLE {quoted(row.name)}")
+        elif row.kind == "index" and row.sql is not None:
+            conn.execute(f"DROP INDEX IF EXISTS {quoted(row.name)}")
+    for row in diff.schema_added:
+        if row.kind == "table":
+            conn.execute(row.sql)
+    for table in diff.tables:
+        name = quoted(table.name)
+        found = " AND ".join(f"{quoted(k)} = ?" for k in table.key)
+        for key in [*table.deleted, *(row.key for row in table.updated)]:
+            taken = conn.execute(f"DELETE FROM {name} WHERE {found}", key).rowcount
+            assert taken == 1, f"{table.name}: {taken} rows have the key {key}"
+        own = [k for k in table.key if k not in table.columns]
+        into = ", ".join(quoted(column) for column in [*own, *table.columns])
+        marks = ", ".join("?" * (len(own) + len(table.columns)))
+        for row in [*table.inserted, *table.updated]:
+            key = row.key if own else ()
+            conn.execute(f"INSERT INTO {name}({into}) VALUES ({marks})", key + row.values)
+    wanted = [sql for kind, name, sql in had if (kind, name) not in gone]
+    wanted += [row.sql for row in diff.schema_added if row.kind == "index" and row.sql]
+    later = []
+    for sql in wanted:
+        # An index of a table that was not made again is there already.
+        try:
+            conn.execute(sql)
+        except sqlite3.Error:
+            later.append(sql)
+    there = {sql for (sql,) in conn.execute("SELECT sql FROM sqlite_schema")}
+    for sql in later:
+        assert sql in there, f"could not make `{sql}`"
+
+
+# ---------------------------------------------------------------------------
+# Random histories.
+
+TABLES = st.sampled_from(["t0", "t1"])
+SMALL = st.integers(min_value=0, max_value=60)
+# The rows a statement touches: those whose id leaves this rest.
+SOME = st.tuples(st.integers(min_value=2, max_value=5), st.integers(min_value=0, max_value=4))
+PADS = st.sampled_from(["", "x", "y" * 40, "z" * 5_000])
+
+
+def of(kind, quiet=False):
+    """Wraps what a strategy draws, SQL and its parameters, with its kind.
+    A quiet statement does nothing, and asks nothing of the policy, when
+    what it names is there already or is not there."""
+    return lambda drawn: (drawn[0], drawn[1], kind, quiet)
+
+
+# One statement with its parameters. It may fail; the twin must fail too.
+STATEMENTS = st.one_of(
+    st.builds(
+        # `u` is unique and drawn from few values: many of these fail.
+        lambda t, row: (f"INSERT INTO {t}(k, u, v, pad) VALUES (?, ?, ?, ?)", row),
+        TABLES,
+        st.tuples(SMALL, SMALL, SMALL, PADS),
+    ).map(of("write")),
+    st.builds(
+        lambda t, row: (f"INSERT INTO {t}(k, u, v) VALUES (?, ?, ?) RETURNING id, u", row),
+        TABLES,
+        st.tuples(SMALL, st.integers(min_value=100, max_value=10**9), SMALL),
+    ).map(of("write")),
+    st.builds(
+        lambda t, by, some: (f"UPDATE {t} SET v = v + ? WHERE id % ? = ?", (by, *some)),
+        TABLES,
+        SMALL,
+        SOME,
+    ).map(of("write")),
+    # Changes some rows and then hits the unique index.
+    st.builds(
+        lambda t, u, some: (f"UPDATE {t} SET u = ? WHERE id % ? = ?", (u, *some)),
+        TABLES,
+        SMALL,
+        SOME,
+    ).map(of("write")),
+    st.builds(
+        lambda t, pad, some: (f"UPDATE {t} SET pad = ? WHERE id % ? = ?", (pad, *some)),
+        TABLES,
+        PADS,
+        SOME,
+    ).map(of("write")),
+    st.builds(lambda t, some: (f"DELETE FROM {t} WHERE id % ? = ?", some), TABLES, SOME).map(
+        of("write")
+    ),
+    st.builds(
+        lambda t, some: (f"SELECT id, k, u, v FROM {t} WHERE id % ? = ? ORDER BY id", some),
+        TABLES,
+        SOME,
+    ).map(of("read")),
+    st.builds(
+        lambda t: (f"SELECT count(*), sum(v), max(u), sum(length(pad)) FROM {t}", ()), TABLES
+    ).map(of("read")),
+    st.just(
+        ("SELECT a.id, b.id FROM t0 a JOIN t1 b ON a.k = b.k ORDER BY 1, 2 LIMIT 20", ())
+    ).map(of("read")),
+    st.sampled_from(
+        [
+            "ALTER TABLE t0 ADD COLUMN extra INTEGER DEFAULT 7",
+            "ALTER TABLE t1 ADD COLUMN more TEXT",
+            "CREATE INDEX i0_v ON t0(v, k)",
+            "DROP INDEX i0_v",
+            "DROP TABLE t1",
+            TABLE.format("t1"),
+            TABLE.format("t2"),
+            "DROP TABLE t2",
+        ]
+    ).map(lambda sql: (sql, (), "schema", False)),
+    st.sampled_from(
+        [
+            "CREATE TABLE IF NOT EXISTS t2(id INTEGER PRIMARY KEY, v)",
+            "DROP TABLE IF EXISTS t2",
+            "CREATE INDEX IF NOT EXISTS i1_k ON t1(k)",
+            "DROP INDEX IF EXISTS i1_k",
+        ]
+    ).map(lambda sql: (sql, (), "schema", True)),
+    st.sampled_from(
+        [
+            "BEGIN",
+            "COMMIT",
+            "ROLLBACK",
+            "SAVEPOINT s",
+            "PRAGMA journal_mode = WAL",
+            "CREATE TEMP TABLE scratch(a)",
+            "ATTACH DATABASE ':memory:' AS other",
+        ]
+    ).map(lambda sql: (sql, (), "refused", False)),
+    st.sampled_from(["SELEC", "SELECT * FROM missing", "SELECT 1; SELECT 2", "", "-- nothing"]).map(
+        lambda sql: (sql, (), "broken", False)
+    ),
+)
+
+NODES = st.integers(min_value=0, max_value=2**16)
+SQL = st.tuples(st.just("sql"), STATEMENTS)
+# What an episode does. A node is the number of a checkpoint, reduced to the
+# checkpoints there are.
+OPS = st.one_of(
+    SQL,
+    SQL,
+    SQL,
+    st.tuples(st.just("checkpoint"), st.none()),
+    st.tuples(st.just("rewind"), NODES),
+    st.tuples(st.just("reset"), st.none()),
+    st.tuples(st.just("diff"), st.none()),
+)
+
+
+class Player:
+    """One episode and its twin. `kept` is the checkpoints taken so far, each
+    with a copy of the twin as it was; the first is the base."""
+
+    def __init__(self, episode, kept):
+        self.episode = episode
+        self.policy = episode.environment.database.policy
+        self.kept = kept
+        self.base_twin = kept[0][1]
+        self.twin = deep_copy(self.base_twin)
+
+    def step(self, op, arg):
+        episode = self.episode
+        if op == "sql":
+            self.statement(*arg)
+        elif op == "checkpoint":
+            self.kept.append((episode.checkpoint(), deep_copy(self.twin)))
+        elif op == "rewind":
+            snapshot, twin = self.kept[arg % len(self.kept)]
+            assert episode.rewind(snapshot) is None
+            assert episode.checkpoint().same_as(snapshot)
+            self.twin = deep_copy(twin)
+        elif op == "reset":
+            assert episode.reset() is None
+            assert episode.checkpoint().same_as(episode.environment.base)
+            self.twin = deep_copy(self.base_twin)
+        else:
+            self.diff()
+        assert at(episode) == twin_dump(self.twin), (op, arg)
+
+    def statement(self, sql, params, kind, quiet):
+        episode = self.episode
+        before = episode.checkpoint()
+        if kind not in ALLOWED[self.policy]:
+            try:
+                rows = episode.sql(sql, params)
+            except forklite.SqliteError as error:
+                if kind != "broken" and error.code != sqlite3.SQLITE_AUTH:
+                    # Not refused, then: SQLite found it wrong before it asked
+                    # the policy, as it does of an index that is not there.
+                    # So it is wrong for the twin as well.
+                    assert kind != "refused", (sql, str(error))
+                    with pytest.raises(sqlite3.Error):
+                        deep_copy(self.twin).execute(sql, params)
+            else:
+                assert quiet and rows == [], f"`{sql}` ran under {self.policy}"
+            assert episode.checkpoint().same_as(before), sql
+            return
+        try:
+            expected = self.twin.execute(sql, params).fetchall()
+        except sqlite3.Error:
+            with pytest.raises(forklite.SqliteError):
+                episode.sql(sql, params)
+            assert episode.checkpoint().same_as(before), sql
+            return
+        assert episode.sql(sql, params) == expected, sql
+        if kind == "read":
+            assert episode.checkpoint().same_as(before), sql
+
+    def diff(self):
+        """The diff of the episode, applied to a copy of the base, gives what
+        the episode is at."""
+        diff = self.episode.diff()
+        copy = deep_copy(self.base_twin)
+        apply(copy, diff)
+        wanted = twin_dump(self.twin)
+        assert twin_dump(copy) == wanted
+        assert diff.is_empty == (wanted == twin_dump(self.base_twin))
+        copy.close()
+
+
+def opened(policy, **options):
+    env = Environment.loads(IMAGE, policy=policy, **options)
+    return env, [(env.base, stock())]
+
+
+@pytest.mark.parametrize("policy", PRESETS)
+@settings(max_examples=120, deadline=None)
+@given(history=st.lists(OPS, min_size=1, max_size=20))
+def test_an_episode_sees_what_its_twin_sees_after_every_step(policy, history):
+    env, kept = opened(policy)
+    player = Player(env.episode(), kept)
+    for op, arg in history:
+        player.step(op, arg)
+    player.diff()
+    player.episode.reset()
+    assert at(player.episode) == twin_dump(player.base_twin)
+    assert player.episode.diff().is_empty
+    # No checkpoint changed after it was taken, and neither did the base.
+    for snapshot, twin in kept:
+        assert dump(snapshot.query) == twin_dump(twin)
+    assert env.base.same_as(kept[0][0])
+
+
+# ---------------------------------------------------------------------------
+# What an environment is made of.
+
+
+def said(db):
+    return db.pool_size, db.policy, db.deadline, db.quota_pages
+
+
+def ways_to_open(tmp_path):
+    path = tmp_path / "base.db"
+    path.write_bytes(IMAGE)
+    return [
+        ("load", lambda **options: Environment.load(path, **options)),
+        ("load, by a str", lambda **options: Environment.load(str(path), **options)),
+        ("loads", lambda **options: Environment.loads(IMAGE, **options)),
+    ]
+
+
+def test_an_environment_of_a_database_takes_it_as_it_is():
+    # No default of the environment is applied to a database it is handed.
+    plain = forklite.loads(IMAGE)
+    env = Environment(plain)
+    assert env.database is plain
+    assert said(env.database) == (16, "dml_ddl", None, None)
+    episode = env.episode()
+    # No quota and the policy that changes the schema: both of these run.
+    episode.sql("CREATE TABLE made(a)")
+    episode.sql("SAVEPOINT s")
+    told = forklite.loads(IMAGE, pool_size=3, policy="read_only", deadline=2.5, quota_pages=99)
+    assert said(Environment(told).database) == (3, "read_only", 2.5, 99)
+
+
+def test_an_environment_that_opens_its_database_gives_it_a_deadline_a_policy_and_a_quota(
+    tmp_path,
+):
+    for name, open_ in ways_to_open(tmp_path):
+        env = open_()
+        assert type(env) is Environment, name
+        assert said(env.database) == (16, "dml", 30.0, 16_384), name
+        assert at(env.episode()) == twin_dump(stock()), name
+        # Each of them unless told, `None` among what it is told.
+        told = open_(pool_size=3, policy="dml_ddl", deadline=1.5, quota_pages=100)
+        assert said(told.database) == (3, "dml_ddl", 1.5, 100), name
+        none = open_(policy="read_only", deadline=None, quota_pages=None)
+        assert said(none.database) == (16, "read_only", None, None), name
+        # The limits on what a statement returns reach the database too.
+        few = open_(max_rows=2).episode()
+        assert few.sql("SELECT id FROM t0 LIMIT 2") == [(1,), (2,)], name
+        with pytest.raises(forklite.LimitError):
+            few.sql("SELECT id FROM t0 LIMIT 3")
+        short = open_(max_bytes=20).episode()
+        with pytest.raises(forklite.LimitError):
+            short.sql("SELECT pad FROM t0")
+        for option in ("cache_pages", "lookaside"):
+            with pytest.raises(TypeError):
+                open_(**{option: "no"})
+        with pytest.raises(TypeError):
+            open_(unknown=1)
+
+
+def keywords(callable_):
+    return {
+        parameter.name: parameter.default
+        for parameter in inspect.signature(callable_).parameters.values()
+        if parameter.kind is inspect.Parameter.KEYWORD_ONLY
+    }
+
+
+def test_an_environment_opens_a_database_with_the_options_the_package_opens_one_with():
+    # The same options in the same order. Only three of them have another
+    # value when nothing is said.
+    for ours, theirs in ((Environment.load, forklite.load), (Environment.loads, forklite.loads)):
+        mine, packages = keywords(ours), keywords(theirs)
+        assert list(mine) == list(packages)
+        # The extension does not say what two of its options are when
+        # nothing is said. They are held below, by what they do.
+        unsaid = {name for name, value in packages.items() if value is ...}
+        assert unsaid == {"max_rows", "max_bytes"}
+        other = {
+            name: value
+            for name, value in mine.items()
+            if name not in unsaid and value != packages[name]
+        }
+        assert other == {"policy": "dml", "deadline": 30.0, "quota_pages": 16_384}
+
+
+COUNT_TO = (
+    "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < ?) SELECT n FROM c"
+)
+
+
+def limits(run):
+    """What a database says when a statement returns a row too many, and a
+    byte too many. The limits are in the words."""
+    said = []
+    for sql, params in (
+        (COUNT_TO, (1_000_001,)),
+        ("SELECT zeroblob(?), zeroblob(?)", (2**25 - 8, 2**25 - 7)),
+    ):
+        with pytest.raises(forklite.LimitError) as over:
+            run(sql, params)
+        said.append(str(over.value))
+    return said
+
+
+def test_an_environment_hands_over_as_much_as_the_package_does_when_nothing_is_said(tmp_path):
+    packages = limits(forklite.loads(IMAGE).head.query)
+    assert "1000000 rows" in packages[0] and "67108864 bytes" in packages[1]
+    for name, open_ in ways_to_open(tmp_path)[1:]:
+        assert limits(open_().episode().sql) == packages, name
+        assert len(open_().episode().sql(COUNT_TO, (1_000_000,))) == 1_000_000, name
+
+
+def test_a_database_under_trusted_is_refused(tmp_path):
+    with pytest.raises(ValueError, match="trusted"):
+        Environment(forklite.loads(IMAGE, policy="trusted"))
+    with pytest.raises(ValueError, match="trusted"):
+        Environment(forklite.Database(policy="trusted"))
+    for name, open_ in ways_to_open(tmp_path):
+        with pytest.raises(ValueError, match="trusted"):
+            open_(policy="trusted")
+        # A name that is no policy is refused as the package refuses it.
+        with pytest.raises(ValueError):
+            open_(policy="anything")
+    for policy in PRESETS:
+        assert Environment(forklite.loads(IMAGE, policy=policy)).database.policy == policy
+
+
+def test_the_base_is_the_head_as_it_was_unless_another_is_given():
+    db = forklite.loads(IMAGE, policy="dml")
+    head = db.head
+    env = Environment(db)
+    assert env.base.same_as(head)
+    # The base does not follow the head.
+    moved = head.execute("DELETE FROM t0")
+    db.promote(moved)
+    assert env.base.same_as(head) and not env.base.same_as(db.head)
+    assert env.episode().sql("SELECT count(*) FROM t0") == [(ROWS,)]
+    # A base that is given: any snapshot of the database, the head or not.
+    other = head.execute("DELETE FROM t1 WHERE id > 5")
+    given_one = Environment(db, other)
+    assert given_one.base.same_as(other)
+    episode = given_one.episode()
+    assert episode.sql("SELECT count(*) FROM t1") == [(5,)]
+    assert episode.diff().is_empty
+    assert Environment(db, base=db.head).base.same_as(moved)
+    assert Environment(db, None).base.same_as(moved)
+
+
+def derived(db):
+    """A snapshot from every way there is to come by one."""
+    head = db.head
+    tx = head.begin()
+    tx.execute("DELETE FROM t0 WHERE id = 1")
+    committed = tx.commit()
+    with head.begin() as block:
+        block.execute("DELETE FROM t0 WHERE id = 2")
+    with head.fork() as fork:
+        fork.execute("DELETE FROM t0 WHERE id = 3")
+        forked = fork.snapshot()
+    with db.fork() as fork:
+        of_the_database = fork.snapshot()
+    env = Environment(db)
+    episode = env.episode()
+    episode.sql("DELETE FROM t0 WHERE id = 4")
+    return {
+        "the head": head,
+        "a statement": head.execute("DELETE FROM t0 WHERE id = 5"),
+        "many statements": head.executemany("DELETE FROM t0 WHERE id = ?", [(6,), (7,)]),
+        "a script": head.executescript("DELETE FROM t0 WHERE id = 8;"),
+        "a commit": committed,
+        "a transaction": tx.snapshot,
+        "a block": block.snapshot,
+        "a fork": forked,
+        "a fork of the database": of_the_database,
+        "a checkpoint": episode.checkpoint(),
+        "a base": env.base,
+    }
+
+
+def test_an_episode_is_rewound_to_any_snapshot_of_its_database_and_to_no_other():
+    ours = forklite.loads(IMAGE, policy="dml")
+    theirs = forklite.loads(IMAGE, policy="dml")
+    env = Environment(ours)
+    episode = env.episode()
+    episode.sql("DELETE FROM t1")
+    here = episode.checkpoint()
+    own, foreign = derived(ours), derived(theirs)
+    assert len(own) == len(foreign) == 11
+    for name, snapshot in foreign.items():
+        with pytest.raises(ValueError, match="another database"):
+            episode.rewind(snapshot)
+        assert episode.checkpoint().same_as(here), name
+        with pytest.raises(ValueError, match="another database"):
+            Environment(ours, snapshot)
+        with pytest.raises(ValueError, match="another database"):
+            Environment(ours, base=snapshot)
+    for name, snapshot in own.items():
+        # It is the database that is asked, not where the snapshot came
+        # from: none of these descends from where the episode is.
+        episode.rewind(snapshot)
+        assert episode.checkpoint().same_as(snapshot), name
+        assert at(episode) == dump(snapshot.query), name
+        assert Environment(ours, snapshot).base.same_as(snapshot), name
+    # What another database promoted is of that database, and is refused
+    # here like any other of its snapshots.
+    promoted = theirs.promote(own["a statement"])
+    episode.rewind(here)
+    with pytest.raises(ValueError, match="another database"):
+        episode.rewind(promoted)
+    assert episode.checkpoint().same_as(here)
+
+
+def test_two_episodes_start_at_the_base_and_share_nothing_after():
+    env = Environment.loads(IMAGE)
+    one, other = env.episode(), env.episode()
+    assert type(one) is Episode and one is not other
+    assert one.environment is env and other.environment is env
+    assert one.checkpoint().same_as(env.base) and other.checkpoint().same_as(env.base)
+    assert one.sql("DELETE FROM t0 WHERE id <= 10 RETURNING id") == [(n,) for n in range(1, 11)]
+    assert one.sql("SELECT count(*) FROM t0") == [(ROWS - 10,)]
+    assert other.sql("SELECT count(*) FROM t0") == [(ROWS,)]
+    assert other.checkpoint().same_as(env.base)
+    assert env.episode().sql("SELECT count(*) FROM t0") == [(ROWS,)]
+    assert Episode(env).sql("SELECT count(*) FROM t0") == [(ROWS,)]
+    # The head of the database is not what an episode moves.
+    assert env.database.head.same_as(env.base)
+
+
+def test_a_statement_that_reads_leaves_the_episode_at_the_same_snapshot():
+    env = Environment.loads(IMAGE, policy="read_only")
+    episode = env.episode()
+    # The first statement opens the connection that serves the others.
+    assert episode.sql("SELECT 1") == [(1,)]
+    gc.collect()
+    before = env.database.stats()
+    for _ in range(50):
+        assert episode.sql("SELECT count(*) FROM t0 WHERE id > ?", (10,)) == [(ROWS - 10,)]
+        assert episode.sql("SELECT v FROM t1 WHERE id = :id", {"id": 2}) == [(6,)]
+        assert episode.checkpoint().same_as(env.base)
+    gc.collect()
+    after = env.database.stats()
+    # A hundred statements made no version: not a page and not a node more.
+    assert (after["live_pages"], after["live_nodes"]) == (
+        before["live_pages"],
+        before["live_nodes"],
+    )
+    # And a write that changes no row is no version either.
+    writer = Environment.loads(IMAGE).episode()
+    assert writer.sql("UPDATE t0 SET v = 0 WHERE id < 0") == []
+    assert writer.checkpoint().same_as(writer.environment.base)
+
+
+SQLITE_CODES = {
+    "error": sqlite3.SQLITE_ERROR,
+    "constraint": sqlite3.SQLITE_CONSTRAINT,
+    "refused": sqlite3.SQLITE_AUTH,
+    "out of time": sqlite3.SQLITE_INTERRUPT,
+    "over the quota": sqlite3.SQLITE_FULL,
+}
+# Two hundred rows of a page each, where the quota of the test is 64 pages.
+TOO_MUCH = (
+    "INSERT INTO t0(pad) SELECT hex(zeroblob(2000)) FROM "
+    "(WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 200) "
+    "SELECT n FROM c)"
+)
+# A statement that fails, its parameters, and how: the result code of
+# SQLite, or `None` for an error SQLite did not report, or the class of an
+# error that is not SQLite's.
+FAILING = [
+    ("SELEC", None, "error"),
+    ("SELECT * FROM missing", None, "error"),
+    ("INSERT INTO t0(u) VALUES (?)", (5,), "constraint"),
+    # It changes rows before it reaches one that is in the way.
+    ("UPDATE t0 SET u = 5 WHERE id > 20", None, "constraint"),
+    ("CREATE TABLE made(a)", None, "refused"),
+    ("DROP TABLE t0", None, "refused"),
+    ("COMMIT", None, "refused"),
+    ("ROLLBACK", None, "refused"),
+    ("SAVEPOINT s", None, "refused"),
+    ("PRAGMA journal_mode = WAL", None, "refused"),
+    (TOO_LONG, None, "out of time"),
+    (TOO_MUCH, None, "over the quota"),
+    ("SELECT 1; SELECT 2", None, None),
+    ("DELETE FROM t0; DELETE FROM t1", None, None),
+    ("", None, None),
+    # More rows than the database hands over, from a read and from a write
+    # that had written them all.
+    ("SELECT id FROM t0", None, forklite.LimitError),
+    ("UPDATE t0 SET v = v + 1 RETURNING id", None, forklite.LimitError),
+    ("DELETE FROM t0 RETURNING id", None, forklite.LimitError),
+    ("SELECT 1\0", None, ValueError),
+    ("DELETE FROM t0 WHERE id = :id", {"other": 1}, ValueError),
+    ("DELETE FROM t0 WHERE id = ?", (object(),), TypeError),
+    ("DELETE FROM t0 WHERE id = ?", 7, TypeError),
+    (b"DELETE FROM t0", None, TypeError),
+    (None, None, TypeError),
+]
+
+
+def test_a_statement_that_fails_leaves_the_episode_where_it_was():
+    env = Environment.loads(IMAGE, deadline=0.3, quota_pages=64, max_rows=5)
+    episode = env.episode()
+    twin = stock()
+    write = "UPDATE t0 SET v = v + ? WHERE id = ?"
+    for number, (sql, params, how) in enumerate(FAILING):
+        # Somewhere that is not the base, and not where the last one failed.
+        assert episode.sql(write, (number, 1 + number)) == []
+        twin.execute(write, (number, 1 + number))
+        here = episode.checkpoint()
+        if how is None or isinstance(how, str):
+            with pytest.raises(forklite.SqliteError) as failed:
+                episode.sql(sql, params)
+            assert failed.value.code == (how and SQLITE_CODES[how]), sql
+        else:
+            with pytest.raises(how):
+                episode.sql(sql, params)
+        assert episode.checkpoint().same_as(here), sql
+        # Read from its image: the database hands over five rows at a time.
+        assert twin_dump(stock(here.to_bytes())) == twin_dump(twin), sql
+    # Each of them was refused to this statement alone: the next one runs,
+    # and the statement that was over the quota fits a quota that is larger.
+    assert episode.sql("SELECT count(*) FROM t0") == [(ROWS,)]
+    assert env.database.stats()["quota_refused"] >= 1
+    roomy = Environment.loads(IMAGE, quota_pages=4_096).episode()
+    assert roomy.sql(TOO_MUCH) == []
+    assert roomy.sql("SELECT count(*) FROM t0") == [(ROWS + 200,)]
+
+
+def test_the_diff_of_an_episode_is_from_the_base_to_where_it_is():
+    db = forklite.loads(IMAGE, policy="dml")
+    # A base that is not the head, so the two cannot be taken for each other.
+    base = db.head.execute("DELETE FROM t1 WHERE id > 3")
+    episode = Environment(db, base).episode()
+    assert episode.diff().is_empty
+    episode.sql("UPDATE t1 SET v = -1 WHERE id = 2")
+    episode.sql("INSERT INTO t1(id, v) VALUES (50, 5)")
+    diff = episode.diff()
+    assert (diff.schema_removed, diff.schema_added) == ((), ())
+    (table,) = diff.tables
+    assert table.name == "t1" and table.deleted == ()
+    assert [row.key for row in table.inserted] == [(50,)]
+    assert [(row.key, row.values[3]) for row in table.updated] == [((2,), -1)]
+    # A checkpoint in between is not what the diff starts at.
+    middle = episode.checkpoint()
+    episode.sql("DELETE FROM t1 WHERE id = 1")
+    (table,) = episode.diff().tables
+    assert table.deleted == ((1,),) and len(table.inserted) == len(table.updated) == 1
+    episode.rewind(middle)
+    (table,) = episode.diff().tables
+    assert table.deleted == ()
+    episode.reset()
+    assert episode.diff().is_empty and episode.checkpoint().same_as(base)
+
+
+def test_only_a_database_a_snapshot_and_an_environment_are_taken():
+    db = forklite.loads(IMAGE)
+    env = Environment(db)
+    episode = env.episode()
+    for wrong in (None, 42, "base.db", IMAGE, db.head, env):
+        with pytest.raises(TypeError):
+            Environment(wrong)
+    for wrong in (42, "head", db, env, episode):
+        with pytest.raises(TypeError):
+            Environment(db, wrong)
+        with pytest.raises(TypeError):
+            episode.rewind(wrong)
+    with pytest.raises(TypeError):
+        episode.rewind(None)
+    for wrong in (None, 42, db, db.head, episode):
+        with pytest.raises(TypeError):
+            Episode(wrong)
+    assert episode.checkpoint().same_as(env.base)
+
+
+def test_what_an_environment_and_an_episode_say_cannot_be_set():
+    env = Environment.loads(IMAGE)
+    episode = env.episode()
+    for thing, name in ((env, "database"), (env, "base"), (episode, "environment")):
+        with pytest.raises(AttributeError):
+            setattr(thing, name, None)
+    # Nor is there a place for a name that is misspelt.
+    for thing in (env, episode):
+        with pytest.raises(AttributeError):
+            thing.current = env.base

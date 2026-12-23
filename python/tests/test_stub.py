@@ -1,19 +1,38 @@
-"""The type stub says what the package has, name by name."""
+"""The type stubs say what the package has, name by name."""
 
 import ast
 import inspect
 from importlib import resources
 
+import pytest
+
 import forklite
+import forklite.env
 
 # Dunder methods the stub has to describe. The rest are Python's own.
 DESCRIBED = {"__enter__", "__exit__"}
-# What a stub may define that the module does not: names for annotations.
-ONLY_IN_THE_STUB = {"Value", "Bindable", "Params", "Policy", "Stats"}
+# How a class is made: the extension's by `__new__`, one written in Python
+# by `__init__`.
+MAKERS = {"__new__", "__init__"}
+# Each module with a stub: the file, what the stub may define that the
+# module does not (names for annotations), and how many members of classes
+# and how many functions it has at the least, so that a test that looks at
+# none of them fails.
+MODULES = {
+    "forklite": (
+        forklite,
+        "__init__.pyi",
+        {"Value", "Bindable", "Params", "Policy", "Stats"},
+        30,
+        3,
+    ),
+    "forklite.env": (forklite.env, "env.pyi", {"Policy"}, 10, 0),
+}
+EACH = pytest.mark.parametrize("name", MODULES)
 
 
-def stub():
-    text = (resources.files("forklite") / "__init__.pyi").read_text(encoding="utf-8")
+def stub(file="__init__.pyi"):
+    text = (resources.files("forklite") / file).read_text(encoding="utf-8")
     return ast.parse(text)
 
 
@@ -72,20 +91,32 @@ def test_the_package_says_it_is_typed():
     assert (resources.files("forklite") / "py.typed").is_file()
 
 
-def test_every_public_name_is_in_the_stub_and_no_other():
-    names = defined(stub().body)
-    assert set(forklite.__all__) == set(names) - ONLY_IN_THE_STUB
-    assert ONLY_IN_THE_STUB <= set(names)
-    assert sorted(forklite.__all__) == forklite.__all__
-    for name in forklite.__all__:
-        assert hasattr(forklite, name), name
+def test_every_module_of_the_package_has_a_stub():
+    files = {entry.name for entry in resources.files("forklite").iterdir()}
+    modules = {name for name in files if name.endswith(".py")}
+    assert modules == {"__init__.py", "env.py"}
+    assert {name + "i" for name in modules} <= files
+    assert {file for _, file, _, _, _ in MODULES.values()} == {name + "i" for name in modules}
 
 
-def test_every_class_has_the_members_the_stub_gives_it():
-    names = defined(stub().body)
+@EACH
+def test_every_public_name_is_in_the_stub_and_no_other(name):
+    module, file, only_in_the_stub, _, _ = MODULES[name]
+    names = defined(stub(file).body)
+    assert set(module.__all__) == set(names) - only_in_the_stub
+    assert only_in_the_stub <= set(names)
+    assert sorted(module.__all__) == module.__all__
+    for name in module.__all__:
+        assert hasattr(module, name), name
+
+
+@EACH
+def test_every_class_has_the_members_the_stub_gives_it(name):
+    module, file, _, at_least, _ = MODULES[name]
+    names = defined(stub(file).body)
     seen = 0
-    for name in forklite.__all__:
-        thing = getattr(forklite, name)
+    for name in module.__all__:
+        thing = getattr(module, name)
         if not inspect.isclass(thing):
             continue
         node = names[name]
@@ -97,34 +128,43 @@ def test_every_class_has_the_members_the_stub_gives_it():
             assert public(thing) == set(defined(node.body)), name
             continue
         members = defined(node.body)
-        assert public(thing) == set(members) - {"__new__"}, name
+        assert public(thing) == set(members) - MAKERS, name
+        # One way to make it at the most, and the one its class has.
+        makers = MAKERS & set(members)
+        assert len(makers) <= 1 and makers <= set(vars(thing)), name
         for member, member_node in members.items():
-            is_property = any(
-                isinstance(d, ast.Name) and d.id == "property" for d in member_node.decorator_list
-            )
-            if member == "__new__":
+            marks = {d.id for d in member_node.decorator_list if isinstance(d, ast.Name)}
+            is_property = "property" in marks
+            if member in MAKERS:
                 assert parameters_of_the_stub(member_node) == parameters_of_the_module(thing), name
                 continue
             attribute = inspect.getattr_static(thing, member)
-            assert is_property == (not callable(attribute)), f"{name}.{member}"
+            # A method of the class itself is not something to call until it
+            # is looked up, so it is asked what it is.
+            of_the_class = isinstance(attribute, classmethod)
+            assert of_the_class == ("classmethod" in marks), f"{name}.{member}"
+            assert not isinstance(attribute, staticmethod), f"{name}.{member}"
+            assert is_property == (not callable(attribute) and not of_the_class), f"{name}.{member}"
             if not is_property:
                 ours = parameters_of_the_stub(member_node)
                 theirs = parameters_of_the_module(getattr(thing, member))
                 assert ours == theirs, f"{name}.{member}"
             seen += 1
-    assert seen > 30
+    assert seen > at_least
 
 
-def test_every_function_takes_what_the_stub_says():
-    names = defined(stub().body)
+@EACH
+def test_every_function_takes_what_the_stub_says(name):
+    module, file, _, _, functions = MODULES[name]
+    names = defined(stub(file).body)
     seen = 0
-    for name in forklite.__all__:
-        thing = getattr(forklite, name)
+    for name in module.__all__:
+        thing = getattr(module, name)
         if inspect.isclass(thing) or not callable(thing):
             continue
         assert parameters_of_the_stub(names[name]) == parameters_of_the_module(thing), name
         seen += 1
-    assert seen == 3
+    assert seen == functions
 
 
 def test_stats_have_the_keys_the_stub_gives_them():
