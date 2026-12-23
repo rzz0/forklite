@@ -1675,8 +1675,9 @@ impl Snapshot {
     ///   of the path is looked at. This is a rule about what is replaced, and
     ///   no defence against a program that puts a link there meanwhile;
     /// - a directory, a device, a pipe or a socket;
-    /// - a file this process may not write, one marked read-only included, or
-    ///   in a sticky directory such as `/tmp` a file of another user;
+    /// - a file this process may not write, one marked read-only included,
+    ///   nor on Windows delete, or in a sticky directory such as `/tmp` a
+    ///   file of another user;
     /// - a name with a `-wal` file beside it, or a `-journal` file that is
     ///   not empty, which SQLite could apply to the new file. If nothing has
     ///   the old database open, read it once with SQLite, which applies them
@@ -1697,14 +1698,18 @@ impl Snapshot {
     ///
     /// On Unix the new file has the mode of the old one, and its owner and
     /// group where the process may give them. Where it may not give the
-    /// group, the group gets no access. On Windows the new file has the
-    /// access its directory gives any new file, whatever was set on the old
-    /// one.
+    /// group, the group gets no access. **An access list set on the old file
+    /// is lost**, and the call cannot tell that there was one: the group of
+    /// the file may then read what the list kept from it. To keep a database
+    /// private with a list, set it on a directory and keep the database
+    /// there.
     ///
-    /// **An access list set on the old file is lost** on both, and the call
-    /// cannot tell that there was one. On Unix the group of the file may then
-    /// read what the list kept from it. To keep a database private with a
-    /// list, set it on a directory and keep the database there.
+    /// On Windows the new file has the access list of the old one, entry for
+    /// entry, before anything is written to it. If the list cannot be read or
+    /// set, the call fails. The rest is that of any file the process makes in
+    /// the directory: the owner, who may change the list, what is recorded of
+    /// its use, the integrity label, and attributes such as hidden or
+    /// encrypted.
     ///
     /// # When something else has the file open
     ///

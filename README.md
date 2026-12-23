@@ -164,8 +164,8 @@ gets there is not, and three things are told apart:
   a loss of power the export may not have happened.
 
 The documentation of the function says what becomes of the permissions of the
-old file, of which an access list is not kept, and what happens when something
-else has it open.
+old file, of which an access list is kept on Windows and not on Unix, and what
+happens when something else has it open.
 
 ## Examples
 

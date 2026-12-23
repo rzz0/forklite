@@ -7,10 +7,13 @@
 //! to it; `Snapshot::export_file` says it to its caller.
 
 use std::ffi::OsStr;
-use std::fs::{self, File, Metadata, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+#[cfg(windows)]
+use crate::ffi::access_list::{self, AccessList};
 
 /// The number in the name of the next temporary file of this process. With
 /// the number of the process it is a name no other export of this machine
@@ -34,13 +37,11 @@ pub(super) fn replace(
     // directory in between.
     let path = &std::path::absolute(path)?;
     for _ in 0..TRIES {
-        let old = file_at(path)?;
+        let is_there = file_at(path)?;
         refuse_beside_a_journal(path)?;
-        if old.is_some() {
-            ask_to_write(path)?;
-        }
+        let old = if is_there { Some(ask_to_write(path)?) } else { None };
         let directory = path.parent().ok_or_else(|| refusal(path, "does not name a file"))?;
-        if let Some(temporary) = create_beside(path, directory, old.is_some())? {
+        if let Some(temporary) = create_beside(path, directory, old.as_ref())? {
             return put(path, directory, temporary, old.as_ref(), write);
         }
         // Another export has put its file there since.
@@ -53,7 +54,7 @@ fn put(
     path: &Path,
     directory: &Path,
     (temporary, file): (PathBuf, File),
-    old: Option<&Metadata>,
+    old: Option<&Access>,
     write: impl FnOnce(&mut File) -> io::Result<()>,
 ) -> io::Result<()> {
     let placed = fill(file, old, write)
@@ -82,7 +83,7 @@ fn refusal(path: &Path, why: &str) -> io::Error {
     io::Error::new(ErrorKind::InvalidInput, format!("{} {why}", path.display()))
 }
 
-/// What there is at `path`, which is nothing, a file or a directory.
+/// Whether there is something at `path`, which is a file or a directory.
 ///
 /// A rename puts a file in the place of whatever has the name, so what a
 /// plain write would not write over is looked for here. A link is refused,
@@ -96,9 +97,9 @@ fn refusal(path: &Path, why: &str) -> io::Error {
 /// The rename comes later, and another program can change what is there in
 /// between. This is a rule about what an export is asked to replace, and no
 /// defence against such a program.
-fn file_at(path: &Path) -> io::Result<Option<Metadata>> {
+fn file_at(path: &Path) -> io::Result<bool> {
     let there = match fs::symlink_metadata(path) {
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
         there => there?,
     };
     if there.file_type().is_symlink() {
@@ -107,11 +108,24 @@ fn file_at(path: &Path) -> io::Result<Option<Metadata>> {
     if !there.is_file() && !there.is_dir() {
         return Err(refusal(path, "is not a regular file"));
     }
-    Ok(Some(there))
+    Ok(true)
 }
 
+/// Who may do what with the file that is replaced, which the new one takes.
+#[cfg(unix)]
+type Access = fs::Metadata;
+
+/// The access list of the file that is replaced, if its volume keeps lists.
+#[cfg(windows)]
+type Access = Option<AccessList>;
+
+#[cfg(not(any(unix, windows)))]
+type Access = ();
+
 /// Refuses a file this process may not write, one that is read-only
-/// included, and a directory, each with the error of opening it.
+/// included, and a directory, each with the error of opening it. On Windows
+/// so is one it may not delete, whose name the rename could not take. Gives
+/// the access to the file.
 ///
 /// On Unix this has a price: when a process closes a file, the system drops
 /// every lock that process has on it, those of its SQLite connections too.
@@ -119,12 +133,37 @@ fn file_at(path: &Path) -> io::Result<Option<Metadata>> {
 /// mode has such a lock for as long as it is open, so this comes after
 /// [`refuse_beside_a_journal`], which sees its log. Of the files SQLite has,
 /// it locks the database and the `-shm` file, and no journal.
-fn ask_to_write(path: &Path) -> io::Result<()> {
+fn ask_to_write(path: &Path) -> io::Result<Access> {
+    let mut options = OpenOptions::new();
+    options.write(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const GENERIC_WRITE: u32 = 0x4000_0000;
+        const DELETE: u32 = 0x0001_0000;
+        options.access_mode(GENERIC_WRITE | DELETE);
+    }
     #[expect(
         clippy::disallowed_methods,
         reason = "asks whether the file to replace may be written, and writes nothing"
     )]
-    OpenOptions::new().write(true).open(path).map(drop)
+    let file = options.open(path)?;
+    access_to(&file)
+}
+
+#[cfg(unix)]
+fn access_to(file: &File) -> io::Result<Access> {
+    file.metadata()
+}
+
+#[cfg(windows)]
+fn access_to(file: &File) -> io::Result<Access> {
+    AccessList::of(file)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn access_to(_file: &File) -> io::Result<Access> {
+    Ok(())
 }
 
 /// Refuses a destination with a write-ahead log beside it, or with a rollback
@@ -175,15 +214,15 @@ fn refuse_beside_a_journal(path: &Path) -> io::Result<()> {
 fn create_beside(
     path: &Path,
     directory: &Path,
-    replaces: bool,
+    old: Option<&Access>,
 ) -> io::Result<Option<(PathBuf, File)>> {
     let is_free =
         || matches!(fs::symlink_metadata(path), Err(e) if e.kind() == ErrorKind::NotFound);
-    let first = create_temporary(path, directory, replaces)?;
-    if replaces || is_free() {
+    let first = create_temporary(path, directory, old)?;
+    if old.is_some() || is_free() {
         return Ok(Some(first));
     }
-    let second = create_temporary(path, directory, replaces);
+    let second = create_temporary(path, directory, old);
     drop(first.1);
     let removed = remove(&first.0);
     let second = second?;
@@ -196,20 +235,21 @@ fn create_beside(
 }
 
 /// Makes a file in `directory` that was not there, under a name that says
-/// what it is to whoever finds it after a crash. One that `replaces` a file
-/// is private until it is given the access that file has.
+/// what it is to whoever finds it after a crash. One that replaces an `old`
+/// file is private until it is given the access to that.
 ///
 /// The name has other digits than that of `path`. A file system may take
 /// two names for one that differ in case or in how an accent is written, but
 /// not two that differ in a digit.
-fn create_temporary(path: &Path, directory: &Path, replaces: bool) -> io::Result<(PathBuf, File)> {
+fn create_temporary(
+    path: &Path,
+    directory: &Path,
+    old: Option<&Access>,
+) -> io::Result<(PathBuf, File)> {
     let digits = |name: &OsStr| -> Vec<u8> {
         name.as_encoded_bytes().iter().copied().filter(u8::is_ascii_digit).collect()
     };
     let taken = path.file_name().map(digits);
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    limit(&mut options, replaces);
     for _ in 0..TRIES {
         let number = NEXT.fetch_add(1, Ordering::Relaxed);
         let name = format!("forklite-export-{}-{number}.tmp", std::process::id());
@@ -217,8 +257,7 @@ fn create_temporary(path: &Path, directory: &Path, replaces: bool) -> io::Result
             continue;
         }
         let temporary = directory.join(name);
-        #[expect(clippy::disallowed_methods, reason = "the file an export is written to")]
-        match options.open(&temporary) {
+        match create(&temporary, old) {
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
             made => return Ok((temporary, made?)),
         }
@@ -229,13 +268,13 @@ fn create_temporary(path: &Path, directory: &Path, replaces: bool) -> io::Result
     ))
 }
 
-/// Gives `file` its contents and the access the old file had, and syncs it,
-/// which on macOS is `F_FULLFSYNC` and an error on a volume without it.
+/// Gives `file` the access the old file had, then its contents, and syncs
+/// it, which on macOS is `F_FULLFSYNC` and an error on a volume without it.
 /// It is closed when this returns, so the rename is of a file that nobody
 /// writes to.
 fn fill(
     mut file: File,
-    old: Option<&Metadata>,
+    old: Option<&Access>,
     write: impl FnOnce(&mut File) -> io::Result<()>,
 ) -> io::Result<()> {
     if let Some(old) = old {
@@ -245,26 +284,47 @@ fn fill(
     file.sync_all()
 }
 
-/// Has a file that `replaces` another made so that nobody but its owner can
-/// open it. Whoever could open it before it has the right group and mode
-/// could read what is written later.
+/// Makes a file at `path`, where nothing may be. If it is to replace an
+/// `old` one, nobody but its owner can open it: whoever could before it has
+/// the right group and mode could read what is written later.
 #[cfg(unix)]
-fn limit(options: &mut OpenOptions, replaces: bool) {
+fn create(path: &Path, old: Option<&Access>) -> io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
-    if replaces {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    if old.is_some() {
         options.mode(0o600);
     }
+    #[expect(clippy::disallowed_methods, reason = "the file an export is written to")]
+    options.open(path)
 }
 
-/// Has a file made that nobody else can read or write until it is closed.
+/// Makes a file at `path`, where nothing may be, that nobody else can open
+/// until it is closed. If it is to replace an `old` one with an access list,
+/// its own lets nobody in until it is given that, and then whom that lets
+/// read.
+///
+/// On a network share a process may be allowed to write files and not to set
+/// their lists. The file then has the list its directory gives, and
+/// [`take_access`] sees whether that will do.
 #[cfg(windows)]
-fn limit(options: &mut OpenOptions, _replaces: bool) {
+fn create(path: &Path, old: Option<&Access>) -> io::Result<File> {
     use std::os::windows::fs::OpenOptionsExt;
-    options.share_mode(0);
+    if let Some(Some(_)) = old {
+        match access_list::create_closed(path) {
+            Err(e) if e.kind() == ErrorKind::PermissionDenied => {}
+            made => return made,
+        }
+    }
+    #[expect(clippy::disallowed_methods, reason = "the file an export is written to")]
+    OpenOptions::new().write(true).create_new(true).share_mode(0).open(path)
 }
 
 #[cfg(not(any(unix, windows)))]
-fn limit(_options: &mut OpenOptions, _replaces: bool) {}
+fn create(path: &Path, _old: Option<&Access>) -> io::Result<File> {
+    #[expect(clippy::disallowed_methods, reason = "the file an export is written to")]
+    OpenOptions::new().write(true).create_new(true).open(path)
+}
 
 /// Gives `file` the owner, the group and the mode of the file it replaces.
 ///
@@ -278,7 +338,7 @@ fn limit(_options: &mut OpenOptions, _replaces: bool) {}
 /// one. It is lost, and the group bits of the mode, which are the most the
 /// list lets anybody but the owner do, become what the group may do.
 #[cfg(unix)]
-fn take_access(file: &File, old: &Metadata) -> io::Result<()> {
+fn take_access(file: &File, old: &Access) -> io::Result<()> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt, fchown};
     let new = file.metadata()?;
     let mut mode = old.mode() & 0o777;
@@ -295,10 +355,23 @@ fn take_access(file: &File, old: &Metadata) -> io::Result<()> {
     Ok(())
 }
 
-/// Elsewhere access to a file is a list the standard library neither reads
-/// nor sets, and a new file takes that of its directory.
-#[cfg(not(unix))]
-fn take_access(_file: &File, _old: &Metadata) -> io::Result<()> {
+/// Gives `file` the access list of the file it replaces, entry for entry.
+/// An error means that the two lists differ and that nothing was written.
+///
+/// The owner is this process's, as that of any file it makes: to give a file
+/// to another takes a right few processes have. The entries that have access
+/// recorded and the integrity label are not kept either. The first take a
+/// right to be read, and the second one to be set.
+#[cfg(windows)]
+fn take_access(file: &File, old: &Access) -> io::Result<()> {
+    match old {
+        Some(list) if AccessList::of(file)?.as_ref() != Some(list) => list.set_on(file),
+        _ => Ok(()),
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn take_access(_file: &File, _old: &Access) -> io::Result<()> {
     Ok(())
 }
 
@@ -322,6 +395,9 @@ mod tests {
     use super::*;
     use std::io::Write;
     use std::sync::{Mutex, MutexGuard, PoisonError};
+
+    #[cfg(windows)]
+    use crate::ffi::access_list::text::{list_at, set_at};
 
     /// An empty directory for one test, removed with what is in it.
     struct Scratch(PathBuf);
@@ -494,7 +570,7 @@ mod tests {
             for name in [next_name(), next_name().to_uppercase()] {
                 let scratch = Scratch::new("own-digits");
                 let path = scratch.0.join(name);
-                let (temporary, _file) = create_temporary(&path, &scratch.0, false).unwrap();
+                let (temporary, _file) = create_temporary(&path, &scratch.0, None).unwrap();
                 assert!(!path.exists(), "{} is {}", path.display(), temporary.display());
             }
         }
@@ -508,26 +584,105 @@ mod tests {
         let scratch = Scratch::new("come-to-be");
         let path = scratch.0.join("out.db");
         fs::write(&path, "another's").unwrap();
-        assert!(create_beside(&path, &scratch.0, false).unwrap().is_none());
+        assert!(create_beside(&path, &scratch.0, None).unwrap().is_none());
         assert_eq!(fs::read(&path).unwrap(), b"another's");
         assert_eq!(scratch.others(), [] as [PathBuf; 0]);
     }
 
-    /// Not even whoever may read every file in the directory.
+    /// Not to write, and to read only if it replaces a file they may read.
     #[cfg(windows)]
     #[test]
-    fn nobody_else_opens_the_file_that_is_written() {
+    fn nobody_else_writes_to_the_file_that_is_written() {
+        const ERROR_SHARING_VIOLATION: Option<i32> = Some(32);
         let scratch = Scratch::new("shared");
-        for _ in 0..2 {
+        for replaces in [false, true] {
             replace(&scratch.0.join("out.db"), |file| {
                 let [temporary] = &scratch.others()[..] else { panic!("no temporary file") };
                 file.write_all(b"new")?;
-                // ERROR_SHARING_VIOLATION
-                assert_eq!(File::open(temporary).unwrap_err().raw_os_error(), Some(32));
+                let written = OpenOptions::new().write(true).open(temporary);
+                assert_eq!(written.unwrap_err().raw_os_error(), ERROR_SHARING_VIOLATION);
+                if !replaces {
+                    let read = File::open(temporary);
+                    assert_eq!(read.unwrap_err().raw_os_error(), ERROR_SHARING_VIOLATION);
+                }
                 Ok(())
             })
             .unwrap();
         }
+    }
+
+    /// The directory lets everybody read the files made in it, and the file
+    /// that is there lets in one user.
+    #[cfg(windows)]
+    fn private_in_an_open_directory(scratch: &Scratch) -> PathBuf {
+        set_at(&scratch.0, "D:PAI(A;OICI;FR;;;WD)(A;OICI;FA;;;ME)");
+        let path = scratch.0.join("out.db");
+        fs::write(&path, "old").unwrap();
+        set_at(&path, "D:P(A;;FA;;;ME)");
+        path
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_file_that_replaces_another_has_its_access_list_before_it_is_written() {
+        let scratch = Scratch::new("list");
+        let path = private_in_an_open_directory(&scratch);
+        let old = ask_to_write(&path).unwrap();
+        let (_, made) = create_temporary(&path, &scratch.0, Some(&old)).unwrap();
+        assert_eq!(AccessList::of(&made).unwrap().unwrap().text(), "D:P", "as it is made");
+        let list = list_at(&path);
+        replace(&path, |file| {
+            assert_eq!(AccessList::of(file)?.unwrap().text(), list, "as it is written");
+            file.write_all(b"new")
+        })
+        .unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        assert_eq!(list_at(&path), list);
+    }
+
+    /// As on a network share that lets a process write files and not set
+    /// their lists: the handle has no right to.
+    #[cfg(windows)]
+    #[test]
+    fn a_list_that_cannot_be_set_has_to_be_that_of_the_directory() {
+        let scratch = Scratch::new("no-right");
+        let path = private_in_an_open_directory(&scratch);
+        let without = |name: &str| {
+            let temporary = scratch.0.join(name);
+            let file = OpenOptions::new().write(true).create_new(true).open(&temporary).unwrap();
+            (temporary, file)
+        };
+        let old = ask_to_write(&path).unwrap();
+        let error =
+            put(&path, &scratch.0, without("a"), Some(&old), |_| panic!("it is written to"));
+        assert_eq!(error.unwrap_err().kind(), ErrorKind::PermissionDenied);
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+        assert_eq!(scratch.others(), [] as [PathBuf; 0]);
+
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, "old").unwrap();
+        let old = ask_to_write(&path).unwrap();
+        put(&path, &scratch.0, without("b"), Some(&old), |file| file.write_all(b"new")).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+    }
+
+    /// The rename could not take its name from it, nor could the temporary
+    /// file be removed once it has the same list.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_that_may_be_written_and_not_deleted_is_refused_at_once() {
+        let scratch = Scratch::new("no-delete");
+        let path = scratch.0.join("out.db");
+        fs::write(&path, "old").unwrap();
+        // Read and write and change the list, in a directory that lets files
+        // be made and not deleted.
+        set_at(&scratch.0, "D:P(A;;0x1301bf;;;ME)");
+        set_at(&path, "D:P(A;;0x1601bf;;;ME)(D;;SD;;;ME)");
+        let error = replace(&path, |_| panic!("it is written to")).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+        assert_eq!(scratch.others(), [] as [PathBuf; 0]);
+        set_at(&path, "D:P(A;;FA;;;ME)");
     }
 
     /// Files with the names the next exports of this process would use, of
@@ -572,7 +727,8 @@ mod tests {
         let path = scratch.0.join("out.db");
         fs::write(&path, "old").unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
-        let (_, made) = create_temporary(&path, &scratch.0, true).unwrap();
+        let old = ask_to_write(&path).unwrap();
+        let (_, made) = create_temporary(&path, &scratch.0, Some(&old)).unwrap();
         assert_eq!(made.metadata().unwrap().mode() & 0o777, 0o600, "as it is made");
         replace(&path, |file| {
             assert_eq!(file.metadata()?.mode() & 0o777, 0o640, "as it is written");

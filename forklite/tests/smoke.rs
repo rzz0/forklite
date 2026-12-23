@@ -784,6 +784,61 @@ fn an_exported_file_has_the_mode_of_the_one_it_replaces() -> Result<(), Error> {
     Ok(())
 }
 
+/// In a directory that lets everybody do everything with its files. The list
+/// is compared as `icacls` saves it, with what is inherited and whether
+/// anything is.
+#[cfg(windows)]
+#[test]
+fn an_exported_file_has_the_access_list_of_the_one_it_replaces() -> Result<(), Error> {
+    let scratch = ScratchDirectory::new("access-list");
+    let (open, elsewhere) = (scratch.0.join("open"), scratch.0.join("elsewhere"));
+    let path = &open.join("out.db");
+    let icacls = |path: &Path, arguments: &[&str]| {
+        let mut command = Command::new("icacls");
+        let done = command.arg(path).args(arguments).current_dir(&scratch.0).output().unwrap();
+        assert!(done.status.success(), "{arguments:?}: {}", String::from_utf8_lossy(&done.stdout));
+    };
+    let list = |path: &Path| {
+        icacls(path, &["/save", "saved"]);
+        let saved = fs::read(scratch.0.join("saved")).unwrap();
+        let units = saved.as_chunks().0.iter().map(|unit| u16::from_le_bytes(*unit));
+        String::from_utf16(&units.collect::<Vec<_>>()).unwrap()
+    };
+    fs::create_dir(&open)?;
+    fs::create_dir(&elsewhere)?;
+    // S-1-1-0 is everybody, S-1-5-32-545 the users of the machine.
+    icacls(&open, &["/grant", "*S-1-1-0:(OI)(CI)F"]);
+    icacls(&elsewhere, &["/grant", "*S-1-5-32-545:(OI)(CI)R"]);
+    let me = &format!("{}:F", std::env::var("USERNAME").unwrap());
+
+    let (_db, base) = seeded(50)?;
+    let shapes: [(&str, &[&str]); 4] = [
+        ("inherited", &[]),
+        ("inherited, and an entry of its own", &["/deny", "*S-1-5-32-546:W"]),
+        ("a copy of what was inherited", &["/inheritance:d"]),
+        ("for one user", &["/inheritance:r", "/grant:r", me]),
+    ];
+    for (shape, arguments) in shapes {
+        // A file that is moved keeps the list it had, so what is inherited
+        // is not from the directory it is in.
+        let made = elsewhere.join("out.db");
+        fs::write(&made, "what was there")?;
+        if !arguments.is_empty() {
+            icacls(&made, arguments);
+        }
+        fs::rename(made, path)?;
+        let old = list(path);
+        exported_whole(&base, path)?;
+        assert_eq!(list(path), old, "{shape}");
+        assert!(!old.contains(";;;WD)"), "{old}");
+        fs::remove_file(path)?;
+    }
+    // Where nothing is, the directory says it.
+    exported_whole(&base, path)?;
+    assert!(list(path).contains(";;;WD)"));
+    Ok(())
+}
+
 /// What another program left beside the file, SQLite applies to whatever
 /// file has the name.
 #[test]

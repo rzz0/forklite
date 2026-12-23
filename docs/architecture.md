@@ -114,8 +114,8 @@ The file at the destination is replaced whole or not at all, by
    same. If nothing was at the destination, it is looked at again, because a
    file can have further names, as the short one of Windows. What is there now
    is the temporary file, and another is used, or that of another export, and
-   the call begins again. On Windows nobody else can open the file until it is
-   closed.
+   the call begins again. On Windows nobody else can write to the file until it
+   is closed.
 3. The pages are written to it, and it is synced and closed. On macOS
    `sync_all` is `F_FULLFSYNC` with nothing to fall back on, so on a volume
    without that every export fails.
@@ -135,13 +135,31 @@ systems do differently:
 
 | | Unix | Windows |
 |---|---|---|
-| Access to the new file | The mode of the old one, and until it has that, before anything is written, none but its owner can open it. Its owner and group where the process may give them; where it may not give the group, the group gets no access. An access list is lost, and the standard library cannot tell that there was one. The group bits of a file that has one are the most the list gives, so the group may be able to read what the list kept from it | What the directory gives any new file. An access list set on the old one is lost: the standard library cannot read it |
+| Access to the new file | The mode of the old one, and until it has that, before anything is written, none but its owner can open it. Its owner and group where the process may give them; where it may not give the group, the group gets no access. An access list is lost, and the standard library cannot tell that there was one. The group bits of a file that has one are the most the list gives, so the group may be able to read what the list kept from it | The access list of the old one, by `forklite/src/ffi/access_list.rs`; more on it below. If nothing was there, or the volume keeps no lists, what the directory gives |
 | The destination is open elsewhere | It is replaced, and who has the old file open keeps it; what that means for SQLite is below | An error, and the old file stays, unless it was opened to be shared for writing and for deletion. SQLite does not open it so; the Rust standard library does. A lock on it does not stop the rename |
 | Another opens the destination during the rename | It gets the old file or the new one | The same, or for a moment "not found" or "access denied". Another export at that moment can get "access denied" |
 | Links | A symbolic link is refused | A symbolic link, a junction and any other reparse point that stands for another name are refused. One that stands for the file itself, as of a deduplicated file, is a file |
 | Devices | Refused, with pipes and sockets | `NUL` has no metadata, and that error ends the call |
 | What a rename cannot replace | A file that is a mount point, as one mounted by itself into a container is: `EBUSY` | An alternate stream, `out.db:stream` |
-| A read-only file | Refused, except to root, as a plain write is. In a sticky directory a file of another user is refused too, even one the process may write | Refused |
+| A read-only file | Refused, except to root, as a plain write is. In a sticky directory a file of another user is refused too, even one the process may write | Refused, and so is one the process may write and not delete |
+
+On Windows the temporary file is made with an empty access list, which lets
+nobody in and takes nothing from the directory, and is given the list of the
+old file before a byte is written. To set the list after making the file with
+that of the directory would leave a moment in which others could open it for
+the right to change the list, and an open file keeps the rights it was opened
+with. The list is copied with `GetKernelObjectSecurity` and
+`SetKernelObjectSecurity`, which take it as it is, with what was inherited
+marked so. `SetSecurityInfo` and `icacls` work out again what is inherited, from
+the directory the file is in, and a file that was moved there can lose what kept
+others out. If the list cannot be read or set, the export fails with nothing
+written. There are two exceptions, where nothing is lost: a volume that says
+it keeps no lists, as FAT does, and a network share that does not let the
+process set one, if the directory gives the new file the same list. Not kept
+are the owner, which takes a right to give away that few processes have, so
+the new file is the process's own; the audit entries, which take a right to
+be read; the integrity label; and the attributes. `ReplaceFileW` would keep more
+of them, but it can fail with the old file gone.
 
 SQLite looks for `-journal` and `-wal` by the name of the database, and
 applies what they hold to whatever file has it. Beside an image put there by
@@ -469,7 +487,8 @@ Measured on a table of 4,000 rows in 269 pages (`tests/quota.rs`):
 | `tests/escape.rs` | a recorder in the place of every VFS of the platform, the default first, that opens, deletes and loads nothing and writes down what it was asked for. On a database with no policy an `ATTACH` or a `VACUUM INTO` through a VFS of the platform and the load of an extension are recorded; under every preset nothing is, for those and for every other way SQL has to a file or to code, on a connection whose `on_connect` turned extension loading on; and with no policy the library's own work, temporary files and `VACUUM` included, leaves the record empty. With the authorizer taken away the record stays empty under every preset as well, which it does not if extension loading is left as `on_connect` set it |
 | `tests/schema_reuse.rs` | trees of branches whose schemas diverge, compared node by node with independent copies: statement results, schema rows, table contents, `PRAGMA integrity_check`; pools of 0, 1 and 16 |
 | `tests/pool.rs`, `promotion.rs`, `stress.rs`, `leak.rs`, `smoke.rs` | pool rules, head promotion, 12-thread stress, live-object counters back to zero, API basics. In `smoke.rs` an exported file is held to `export_bytes`, byte for byte: at lengths around each power of two from 64 KiB to 2 MiB, whole pages and not; for a database with nothing in it and for one with pages that were never written; over a longer file, whose second name keeps what it held. A path that cannot be written gives the error a plain write gives. An export that fails partway, and a process killed during one, leave the old file whole; readers meanwhile find one whole image or the other; threads that export to one file leave one whole image and nothing beside it. Links, pipes, sockets, devices and read-only files are refused, and so is a path beside a log or a journal, where stock SQLite is shown not to read the image. What becomes of what a stock connection writes that has the file open is held in four journal modes, and in a transaction that is under way, and so is that it keeps its locks when its log stops the export. An export opens no connection and moves no counter of the pool |
-| unit tests in `db/replace.rs` | what no caller can bring about: a file that cannot be synced is not put in place; the first error is returned when removing the temporary file fails too; a name that is taken is left alone, and the tries end; the temporary file is never at the destination, whose name is that of the next one, or that in capitals, or its short name on Windows; a rename that fails leaves the old file; a journal or a log that appears while the file is written stops the export; on Unix, the file that replaces another is private until it has the mode of that one |
+| unit tests in `db/replace.rs` | what no caller can bring about: a file that cannot be synced is not put in place; the first error is returned when removing the temporary file fails too; a name that is taken is left alone, and the tries end; the temporary file is never at the destination, whose name is that of the next one, or that in capitals, or its short name on Windows; a rename that fails leaves the old file; a journal or a log that appears while the file is written stops the export; the file that replaces another is private until it has the mode of that one, or on Windows its access list; a list that cannot be set ends the export before anything is written |
+| unit tests in `ffi/access_list.rs` | on Windows: a list is copied as it is, compared as text and byte for byte, in a directory that lets everybody in: entries that are inherited, from there and from elsewhere, or not; a list that inherits nothing, one with no entries, none at all, and one of 500 entries. A file made closed is opened by nobody, for any right. In `smoke.rs` an export is held to the list `icacls` saves of the old file |
 | unit tests in `db.rs` | the copy of a database to a writer that refuses one write and takes those after it, which has to end there with that error, whichever write it is; and to one that takes fewer bytes than it is given, which has to get them all. Also run under Miri |
 | `bench/tests/export_memory.rs` | what an export to a file allocates, counted by the allocator of the benchmarks: 512 KiB at one time at most, for a database of 1.6 MB and for one of 32 MB. With the image built first and then written, it fails |
 | unit tests in `page_table.rs` | the tree against a plain vector model, with every page whose bytes differ between two files among the pages `changed_pages` lists; whether two tables share every page, and how many they do not, against that list; how many nodes each of the three looks into, counted; also run under Miri, the random cases fewer and shorter there |
@@ -485,6 +504,8 @@ the library's unit tests under Miri: the page table and the callbacks of the
 VFS. Miri cannot run SQLite, so what it sees of the `unsafe` code is those
 callbacks called directly; the two wrappers in `ffi/conn.rs` and the
 registration of the VFS call into SQLite and are left to AddressSanitizer.
+`ffi/access_list.rs` calls Windows, where neither runs: its unit tests and a
+reading of its four blocks are all there is.
 The sanitizers cover the Rust side only: SQLite is C and is not instrumented. The variant matrix of
 [correctness.md](correctness.md) is compared with its record by the test suite, in CI as
 anywhere else. The benchmarks are not part of CI; they were run on Windows and on Linux.

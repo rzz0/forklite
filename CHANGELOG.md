@@ -107,10 +107,12 @@ moving to a new major version of `rusqlite` counts as a breaking change.
     used to show the new ones.
   - On Unix the new file has the mode of the old one, and its owner and
     group where the process may give them. Where it may not give the group,
-    the group gets no access. On Windows the new file has the access its
-    directory gives.
-  - An access list set on the old file is lost, and nothing says so. On Unix
-    the group of the file may then read what the list kept from it.
+    the group gets no access. An access list set on the old file is lost,
+    and nothing says so: the group may then read what the list kept from it.
+  - On Windows the new file has the access list of the old one, or the
+    export fails. It does not have its owner, its audit entries, its
+    integrity label or its attributes, such as hidden or encrypted. A file
+    the process may write but not delete is refused.
   - Over a file that another program has open, the export used to write. On
     Windows it now fails unless the file is shared for writing and deletion,
     which SQLite does not do; if it is, the export replaces it, and a lock on
