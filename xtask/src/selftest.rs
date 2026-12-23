@@ -89,6 +89,7 @@ const LABEL_EVENTS: &[&str] =
     &["cargo", "test", "-p", "xtask", "--locked", "a_label_starts_the_guard_and_nothing_else"];
 const MACOS_WHEEL: &[&str] =
     &["cargo", "test", "-p", "xtask", "--locked", "no_macos_wheel_is_built_for_a_pull_request"];
+const PACKING_AGAIN: &[&str] = &["cargo", "test", "-p", "xtask", "--locked", "packing_is_"];
 const RULESET_RECORD: &[&str] = &[
     "cargo",
     "test",
@@ -369,6 +370,24 @@ pub const CASES: &[Case] = &[
         Plant::Replace("&& 'macos-arm64' || 'none'", "&& 'none' || 'none'"),
         MACOS_WHEEL,
         &["no_macos_wheel_is_built_for_a_pull_request ... FAILED"],
+    ),
+    // The one step that is run again, and the one reason it is.
+    case(
+        "a packed crate that is packed again whatever made it fail",
+        "xtask/src/run.rs",
+        Plant::Replace(
+            "if exit.passed() || !index_did_not_resolve(output) {",
+            "if exit.passed() {",
+        ),
+        PACKING_AGAIN,
+        &["packing_is_not_run_again_for_another_reason ... FAILED"],
+    ),
+    case(
+        "a packed crate that is not packed again when the index did not resolve",
+        "xtask/src/run.rs",
+        Plant::Replace("INDEX_PAUSES.get(again).copied()", "None"),
+        PACKING_AGAIN,
+        &["packing_is_run_again_when_the_index_did_not_resolve ... FAILED"],
     ),
     // The guard of pull requests: what waits for the owner.
     case(

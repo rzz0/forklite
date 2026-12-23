@@ -7,7 +7,7 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 /// How a step ended. Only `Code(0)` is a pass.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -31,10 +31,11 @@ const NO_TEST_PASSED: &str = "exited with 0 and no test passed: its filter selec
 
 /// Runs one step with its output, both streams, appended to `log`.
 pub fn step(root: &Path, step: &Step, log: &Path) -> Exit {
+    let log_path = log;
     let exit = match File::create(log) {
         Ok(mut log) => match &step.action {
             Action::Command { argv, env } => command(root, argv, env, None, &mut log),
-            Action::PackagedCrate => packaged_crate(root, &mut log),
+            Action::PackagedCrate => packaged_crate(root, &mut log, log_path),
             Action::CopyTree => sqlite::copy_tree(root, &mut log),
             Action::InCopy { argv, env } => sqlite::in_copy(root, argv, env, &mut log),
             Action::TrunkBuild => sqlite::trunk_build(root, &mut log),
@@ -118,10 +119,82 @@ pub fn command(
     }
 }
 
+/// The pauses before `cargo package` is run again when the index of
+/// crates.io did not resolve: two more runs, after 15 and 45 seconds.
+const INDEX_PAUSES: [Duration; 2] = [Duration::from_secs(15), Duration::from_secs(45)];
+
+/// Whether what `cargo package` printed says that the name of the index of
+/// crates.io did not resolve.
+///
+/// `cargo package` asks the index before it writes the lock file of the
+/// archive. On the machine this is developed on, `index.crates.io` stopped
+/// resolving for moments at a time, at least four times on 2026-12-21 and
+/// 22. Each time a full verification ended in this step, and the step
+/// passed when it was run again. cargo tries again by itself, seconds
+/// apart, and all of its tries fell inside the failure.
+///
+/// Nothing else is run again. A lock file that does not match, a manifest
+/// that does not pack and a network error of another kind are not known to
+/// pass the second time, and a step that is run until it passes says less.
+fn index_did_not_resolve(output: &str) -> bool {
+    output
+        .lines()
+        .any(|line| line.contains("Could not resolve host") && line.contains("index.crates.io"))
+}
+
+/// How long to wait before `cargo package` is run again, after it ended in
+/// `exit` having printed `output` and having been run again `again` times
+/// already. `None` when it is not run again: it passed, it failed for
+/// another reason than the index, or the pauses are used up.
+fn pause_before_another_run(exit: &Exit, output: &str, again: usize) -> Option<Duration> {
+    if exit.passed() || !index_did_not_resolve(output) {
+        return None;
+    }
+    INDEX_PAUSES.get(again).copied()
+}
+
+/// Runs `cargo package` through `run`, which gives how it ended and what it
+/// printed, and runs it again after each pause `pause_before_another_run`
+/// asks for. Each run that is made again is written to `log`, so that a step
+/// that took a minute longer says why. `wait` is given the pause to sit out.
+fn until_the_index_resolves(
+    log: &mut File,
+    run: &mut dyn FnMut(&mut File) -> (Exit, String),
+    wait: &mut dyn FnMut(Duration),
+) -> Exit {
+    let mut again = 0;
+    loop {
+        let (exit, printed) = run(log);
+        let Some(pause) = pause_before_another_run(&exit, &printed, again) else {
+            return exit;
+        };
+        again += 1;
+        let _ = writeln!(
+            log,
+            "index.crates.io did not resolve: `cargo package` is run again in {} s ({again} of {})",
+            pause.as_secs(),
+            INDEX_PAUSES.len()
+        );
+        wait(pause);
+    }
+}
+
+/// What the file at `path` holds from byte `from` on: what a command wrote
+/// to a log that was `from` bytes long when it started. Empty when the file
+/// cannot be read, and what cannot be read is not run again.
+fn written_since(path: &Path, from: u64) -> String {
+    let Ok(bytes) = fs::read(path) else {
+        return String::new();
+    };
+    let from = usize::try_from(from).map_or(bytes.len(), |from| from.min(bytes.len()));
+    String::from_utf8_lossy(&bytes[from..]).into_owned()
+}
+
 /// Packs the library, unpacks it in the temporary directory and runs its
 /// tests there. Inside the repository cargo would treat the unpacked crate
 /// as a stray member of this workspace. `unpacked_dir` says which directory.
-fn packaged_crate(root: &Path, log: &mut File) -> Exit {
+/// `log_path` is where `log` is, to read back what `cargo package` printed.
+fn packaged_crate(root: &Path, log: &mut File, log_path: &Path) -> Exit {
     let packages = root.join("target").join("package");
     // Archives of earlier versions would make "the archive" ambiguous.
     for path in archives(&packages) {
@@ -133,12 +206,23 @@ fn packaged_crate(root: &Path, log: &mut File) -> Exit {
     // does below, so it is not done twice. What is packed is the working
     // tree, changed files included, because that is what the other steps
     // checked; the evidence says when the tree is not the commit.
-    let packed = command(
-        root,
-        &["cargo", "package", "-p", "forklite", "--locked", "--no-verify", "--allow-dirty"],
-        &[],
-        None,
+    //
+    // It is the one command here that needs the network, and it is run again
+    // when the index did not resolve: see `index_did_not_resolve`.
+    let packed = until_the_index_resolves(
         log,
+        &mut |log| {
+            let from = log.metadata().map_or(u64::MAX, |log| log.len());
+            let exit = command(
+                root,
+                &["cargo", "package", "-p", "forklite", "--locked", "--no-verify", "--allow-dirty"],
+                &[],
+                None,
+                log,
+            );
+            (exit, written_since(log_path, from))
+        },
+        &mut std::thread::sleep,
     );
     if !packed.passed() {
         return packed;
@@ -364,6 +448,106 @@ mod tests {
         let text = fs::read_to_string(dir.join("log")).unwrap();
         assert!(text.contains("$ cargo --version\ncargo "), "{text}");
         assert!(text.contains("$ cargo --no-such-flag"), "{text}");
+    }
+
+    /// What `cargo package` printed on 2026-12-22 when the step failed with
+    /// every other step of the full verification passed, with the path of
+    /// the checkout made short. It exited with 101.
+    const INDEX_NOT_RESOLVED: &str = "$ cargo package -p forklite --locked --no-verify --allow-dirty
+   Packaging forklite v0.1.1 (C:\\checkout\\forklite)
+    Updating crates.io index
+warning: spurious network error (3 tries remaining): [6] Could not resolve hostname (Could not resolve host: index.crates.io)
+warning: spurious network error (2 tries remaining): [6] Could not resolve hostname (Could not resolve host: index.crates.io)
+warning: spurious network error (1 try remaining): [6] Could not resolve hostname (Could not resolve host: index.crates.io)
+error: failed to prepare local package for uploading
+
+Caused by:
+  download of config.json failed
+
+Caused by:
+  [6] Could not resolve hostname (Could not resolve host: index.crates.io)
+";
+
+    /// What it prints when the lock file does not follow the manifest, as
+    /// cargo 1.100.1 printed it for a crate made for the purpose. It exits
+    /// with 101 then too, and a second run ends the same way.
+    const LOCK_FILE_BEHIND: &str = "$ cargo package -p forklite --locked --no-verify --allow-dirty
+error: cannot update the lock file C:\\checkout\\Cargo.lock because --locked was passed to prevent this
+help: to generate the lock file without accessing the network, remove the --locked flag and use --offline instead.
+";
+
+    /// `until_the_index_resolves` over runs that end as `answers` say, one
+    /// after the other: how it ended, how many runs were made, the seconds
+    /// it was told to wait between them, and its log. A run past the last
+    /// answer is a failure of the test.
+    fn packed(name: &str, answers: &[(Exit, &str)]) -> (Exit, usize, Vec<u64>, String) {
+        let path = scratch(name).join("log");
+        let mut log = File::create(&path).unwrap();
+        let mut runs = 0;
+        let mut waited = Vec::new();
+        let exit = until_the_index_resolves(
+            &mut log,
+            &mut |_| {
+                let (exit, printed) = &answers[runs];
+                runs += 1;
+                (exit.clone(), (*printed).to_string())
+            },
+            &mut |pause| waited.push(pause.as_secs()),
+        );
+        (exit, runs, waited, fs::read_to_string(&path).unwrap())
+    }
+
+    #[test]
+    fn packing_is_run_again_when_the_index_did_not_resolve() {
+        let failed = Exit::Code(101);
+        // It resolves the second time: one pause, and the step goes on.
+        let (exit, runs, waited, log) =
+            packed("index-once", &[(failed.clone(), INDEX_NOT_RESOLVED), (Exit::Code(0), "")]);
+        assert_eq!((exit, runs, waited), (Exit::Code(0), 2, vec![15]));
+        assert!(log.contains("`cargo package` is run again in 15 s (1 of 2)"), "{log}");
+        // It never resolves: two more runs, and the failure is the step's.
+        let never = [0; 3].map(|_| (failed.clone(), INDEX_NOT_RESOLVED));
+        let (exit, runs, waited, log) = packed("index-never", &never);
+        assert_eq!((exit, runs, waited), (failed, 3, vec![15, 45]));
+        assert!(log.contains("`cargo package` is run again in 45 s (2 of 2)"), "{log}");
+    }
+
+    #[test]
+    fn packing_is_not_run_again_for_another_reason() {
+        let failed = Exit::Code(101);
+        let once = |name: &str, exit: &Exit, printed: &str| {
+            let (ended, runs, waited, log) = packed(name, &[(exit.clone(), printed)]);
+            assert_eq!((&ended, runs, waited), (exit, 1, vec![]), "{name}");
+            assert!(!log.contains("run again"), "{name}: {log}");
+        };
+        once("lock-behind", &failed, LOCK_FILE_BEHIND);
+        once("no-output", &failed, "");
+        once("killed", &Exit::Killed, INDEX_NOT_RESOLVED.replace("index.crates.io", "x").as_str());
+        once("not-started", &Exit::NotRun("cannot start `cargo`".to_string()), "");
+        // Another host that does not resolve is another failure.
+        let other_host = INDEX_NOT_RESOLVED.replace("index.crates.io", "static.crates.io");
+        once("other-host", &failed, &other_host);
+        // A try of cargo's own that failed, in a run that then passed.
+        once("passed", &Exit::Code(0), INDEX_NOT_RESOLVED);
+    }
+
+    #[test]
+    fn what_a_command_printed_is_read_from_where_it_started() {
+        let dir = scratch("written-since");
+        let path = dir.join("log");
+        let mut log = File::create(&path).unwrap();
+        assert_eq!(command(&dir, &["cargo", "--version"], &[], None, &mut log), Exit::Code(0));
+        let from = log.metadata().unwrap().len();
+        assert!(from > 0, "the first command wrote nothing");
+        let bad = command(&dir, &["cargo", "--no-such-flag"], &[], None, &mut log);
+        assert!(!bad.passed());
+        let printed = written_since(&path, from);
+        assert!(printed.starts_with("$ cargo --no-such-flag\n"), "{printed}");
+        assert!(!printed.contains("--version"), "{printed}");
+        // Past the end, and a file that is not there: nothing, and so no
+        // reason to run anything again.
+        assert_eq!(written_since(&path, u64::MAX), "");
+        assert_eq!(written_since(&dir.join("no-such-log"), 0), "");
     }
 
     /// What `cargo test -p forklite --test differential zz_no_such_test --
