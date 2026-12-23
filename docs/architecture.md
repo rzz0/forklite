@@ -232,7 +232,7 @@ and the eight functions are replaced on it by ones that fail with
 |---|---|---|
 | A table declared with `dbstat`, whatever its name | is not read | is read |
 | A `CHECK` or an index that calls one of the eight | the table is read; a write that makes the call fails, and one the expression decides without it does not | is written |
-| A generated column that calls one, which SQLite allows for `fts5_source_id` alone | a statement that reads it fails, and so does a write that computes it to store or to index it; a read of the other columns does not. Where the expression is virtual and another column goes into it, an index that has the value answers for it | is read and written |
+| A generated column that calls one, which SQLite allows for `fts5_source_id` alone | a statement for which the call is made fails: a read of the column, and an `INSERT` into the table or an `UPDATE` of any of its columns, for which SQLite computes it whether it is stored or not. One that the expression decides without the call does not fail, except a read of a stored column, which always does. The other columns are read. A virtual column that has another column in its expression can also be read from an index that holds it, which makes no call | is read and written |
 
 A function that `on_connect` registered under one of the eight names, with as
 many arguments, is replaced as well: the policy refuses the name to a

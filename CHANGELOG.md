@@ -36,8 +36,8 @@ moving to a new major version of `rusqlite` counts as a breaking change.
   generated column or an index that calls one of eight functions the policy
   refuses to a statement, `total_changes` and `changes` among them, when a
   statement evaluates it: such a table takes no row under a preset for which
-  the call is made. The error is `SQLITE_AUTH`, or `SQLITE_ERROR` where a
-  stored generated column is read, and names what was refused. A query for
+  the call is made. The error is `SQLITE_AUTH`, or `SQLITE_ERROR` where
+  such a column is stored and read, and names what was refused. A query for
   the columns of every table fails on a database with a table of `dbstat`.
   `Options::on_connect` cannot open a table of `dbstat` either on a connection
   that will carry a policy, and a `PRAGMA integrity_check` opens every virtual

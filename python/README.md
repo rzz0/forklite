@@ -119,9 +119,9 @@ that calls one of eight functions of SQLite's the policy refuses, such as
 `total_changes()`. A table with such a `CHECK` is read as any other and takes
 no row for which the call is made. The message names the function or the
 module; a `Fork` writes to the one and reads the other. To read a generated
-column that is `STORED` raises the plainer `not authorized to use function`,
-with `sqlite3.SQLITE_ERROR`: SQLite asks about that function as it compiles
-the statement.
+column that calls such a function and is `STORED` raises the plainer `not
+authorized to use function`, with `sqlite3.SQLITE_ERROR`: SQLite asks about
+the function as it compiles the statement.
 
 What one statement returns to Python is bounded as well:
 
