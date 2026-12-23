@@ -1,9 +1,13 @@
 //! End-to-end checks that SQLite works on top of the copy-on-write VFS.
 
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use forklite::rusqlite::{self, Connection};
 use forklite::{ConnectHook, Db, Error, Options, Snapshot};
@@ -287,13 +291,76 @@ fn an_exported_file_is_the_image_whatever_its_length() -> Result<(), Error> {
     Ok(())
 }
 
+/// An empty directory for one test, removed with what the test leaves in it.
+struct ScratchDirectory(PathBuf);
+
+impl ScratchDirectory {
+    fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("forklite-{name}-{}", std::process::id()));
+        fs::remove_dir_all(&path).ok();
+        fs::create_dir(&path).unwrap();
+        ScratchDirectory(path)
+    }
+
+    /// The names of what is there, in order.
+    fn names(&self) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(&self.0)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+}
+
+impl Drop for ScratchDirectory {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).ok();
+    }
+}
+
+/// Holds an export to `path` to being refused by a rule of the library, and
+/// gives what it said.
+fn refused(snapshot: &Snapshot, path: &Path) -> String {
+    match snapshot.export_file(path) {
+        Err(Error::Io(e)) if e.kind() == ErrorKind::InvalidInput => e.to_string(),
+        other => panic!("the export to {} gave {other:?}", path.display()),
+    }
+}
+
+/// Set for a test that a test starts again in a process of its own.
+const AGAIN: &str = "FORKLITE_TEST_AGAIN";
+
+/// What starts this program again with nothing but the test `name`, in
+/// `directory`, where the test finds [`AGAIN`] set.
+fn again(name: &str, directory: &Path) -> Command {
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command.args([name, "--exact", "--nocapture"]).current_dir(directory).env(AGAIN, "1");
+    command
+}
+
+fn is_again() -> bool {
+    std::env::var_os(AGAIN).is_some()
+}
+
+/// A process that does not outlive the test that started it, however the
+/// test ends.
+struct Ended(Child);
+
+impl Drop for Ended {
+    fn drop(&mut self) {
+        self.0.kill().ok();
+        self.0.wait().ok();
+    }
+}
+
 #[test]
-fn an_export_replaces_what_the_file_held_and_keeps_the_file() -> Result<(), Error> {
-    let (scratch, other_name) = (Scratch::new("replaced"), Scratch::new("replaced-link"));
-    let path = &scratch.0;
+fn an_export_replaces_what_the_file_held_and_not_the_file() -> Result<(), Error> {
+    let scratch = ScratchDirectory::new("replaced");
+    let (path, other_name) = (&scratch.0.join("out.db"), &scratch.0.join("other-name.db"));
     let longer = vec![0xA5; 3 << 20];
 
-    // Longer than the image, which is written over it and is all there is.
+    // Longer than the image, which is all there is afterwards.
     let head = Db::import_bytes(&image_of(700_001)?, Options::default())?.head();
     fs::write(path, &longer)?;
     exported_whole(&head, path)?;
@@ -303,27 +370,651 @@ fn an_export_replaces_what_the_file_held_and_keeps_the_file() -> Result<(), Erro
     assert_eq!(empty.export_bytes().len(), 0);
     exported_whole(&empty, path)?;
 
-    // The file that was there is written, and no other put in its place:
-    // its second name shows the same bytes.
+    // Another file is put in the place of the one that was there, which its
+    // second name still shows.
     fs::write(path, &longer)?;
-    fs::hard_link(path, &other_name.0)?;
+    fs::hard_link(path, other_name)?;
     exported_whole(&head, path)?;
-    assert!(fs::read(&other_name.0)? == head.export_bytes(), "the second name kept other bytes");
+    assert!(fs::read(other_name)? == longer, "the file that was replaced was written to");
+    assert_eq!(scratch.names(), ["other-name.db", "out.db"]);
     Ok(())
 }
 
-/// Not run on Windows, where making a symbolic link takes a right that an
-/// account does not have by default.
+/// A file name alone is a path in the working directory, and which one that
+/// is the export asks once. Only a process of its own can choose it and
+/// change it.
+#[test]
+fn an_export_to_a_name_alone_goes_to_the_working_directory() -> Result<(), Error> {
+    if is_again() {
+        let (_db, base) = seeded(50)?;
+        exported_whole(&base, Path::new("out.db"))?;
+        exported_whole(&base, Path::new("out.db"))?;
+        let here = std::env::current_dir()?;
+        let exporting = AtomicBool::new(true);
+        return thread::scope(|threads| {
+            threads.spawn(|| {
+                while exporting.load(Ordering::Relaxed) {
+                    std::env::set_current_dir(here.join("elsewhere")).unwrap();
+                    std::env::set_current_dir(&here).unwrap();
+                }
+            });
+            let exported = (0..100).try_for_each(|_| base.export_file("out.db"));
+            exporting.store(false, Ordering::Relaxed);
+            exported
+        });
+    }
+    let scratch = ScratchDirectory::new("name-alone");
+    let elsewhere = scratch.0.join("elsewhere");
+    fs::create_dir(&elsewhere)?;
+    let name = "an_export_to_a_name_alone_goes_to_the_working_directory";
+    let done = again(name, &scratch.0).output()?;
+    assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
+    fs::remove_file(elsewhere.join("out.db")).ok();
+    fs::remove_dir(&elsewhere)?;
+    assert_eq!(scratch.names(), ["out.db"]);
+    Ok(())
+}
+
+/// Writes a file, exports to it and has the export end with an error after
+/// some of its bytes are written, in a way the system has.
+///
+/// On Unix that is a limit on the length of a file, which a process has for
+/// itself: the test runs again in one that has it.
+#[cfg(unix)]
+fn cut_short(name: &str, directory: &Path, old: &[u8], head: &Snapshot) -> Result<(), Error> {
+    let path = directory.join("out.db");
+    if is_again() {
+        let Err(Error::Io(error)) = head.export_file(&path) else {
+            panic!("a file longer than the limit was exported");
+        };
+        assert_eq!(error.kind(), ErrorKind::FileTooLarge, "{error}");
+        return Ok(());
+    }
+    fs::write(&path, old)?;
+    // Without the trap the system ends the process that writes too much. A
+    // block is 512 bytes, or 1024 in some shells: 1 MiB or 2, of 3 MB.
+    let again = again(name, directory);
+    let done = Command::new("sh")
+        .args(["-c", "trap '' XFSZ && ulimit -f 2048 && exec \"$@\"", "sh"])
+        .arg(again.get_program())
+        .args(again.get_args())
+        .current_dir(directory)
+        .env(AGAIN, "1")
+        .output()?;
+    assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
+    Ok(())
+}
+
+/// On Windows a lock on a file keeps every other handle from writing to it.
+/// The file is locked as soon as it is seen that some of it is written,
+/// whichever file of the directory the export writes to. An export that was
+/// faster is tried again.
+#[cfg(windows)]
+fn cut_short(_name: &str, directory: &Path, old: &[u8], head: &Snapshot) -> Result<(), Error> {
+    let path = &directory.join("out.db");
+    let whole = head.page_count() * 4096;
+    for _ in 0..200 {
+        fs::write(path, old)?;
+        let (exporting, held) = (AtomicBool::new(true), AtomicBool::new(false));
+        let exported = thread::scope(|threads| {
+            threads.spawn(|| {
+                while exporting.load(Ordering::Relaxed) {
+                    for entry in fs::read_dir(directory).unwrap() {
+                        let written = entry.unwrap().path();
+                        // The length the directory gives is one of before.
+                        let Ok(file) = fs::File::options().write(true).open(&written) else {
+                            continue;
+                        };
+                        let length = file.metadata().unwrap().len();
+                        let begun = length > 0 && length < whole && length != old.len() as u64;
+                        if begun && file.try_lock().is_ok() {
+                            held.store(true, Ordering::Relaxed);
+                            while exporting.load(Ordering::Relaxed) {
+                                thread::yield_now();
+                            }
+                            return;
+                        }
+                    }
+                }
+            });
+            let exported = head.export_file(path);
+            exporting.store(false, Ordering::Relaxed);
+            exported
+        });
+        match exported {
+            Ok(()) => continue,
+            Err(Error::Io(error)) => {
+                assert!(held.load(Ordering::Relaxed), "{error}");
+                // ERROR_LOCK_VIOLATION
+                assert_eq!(error.raw_os_error(), Some(33), "{error}");
+                return Ok(());
+            }
+            Err(other) => return Err(other),
+        }
+    }
+    panic!("no export was caught while it was writing");
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn an_export_that_fails_partway_leaves_the_file_that_was_there() -> Result<(), Error> {
+    let scratch = ScratchDirectory::new("partway");
+    let directory = if is_again() { &std::env::current_dir()? } else { &scratch.0 };
+    let name = "an_export_that_fails_partway_leaves_the_file_that_was_there";
+    let old = seeded(50)?.1.export_bytes();
+    let head = Db::import_bytes(&image_of(3 << 20)?, Options::default())?.head();
+    cut_short(name, directory, &old, &head)?;
+    if is_again() {
+        return Ok(());
+    }
+    let left = fs::read(scratch.0.join("out.db"))?;
+    assert!(left == old, "{} bytes are left of a file of {}", left.len(), old.len());
+    assert_eq!(scratch.names(), ["out.db"], "the temporary file is still there");
+    Ok(())
+}
+
+/// The process has no say in this, so it holds for a crash as well.
+#[test]
+fn a_process_that_is_killed_while_it_exports_leaves_a_whole_file() -> Result<(), Error> {
+    if is_again() {
+        let head = Db::import_file("image", Options::default())?.head();
+        // Until this process is killed, and not for ever if it is not.
+        let begun = Instant::now();
+        while begun.elapsed() < Duration::from_secs(60) {
+            head.export_file("out.db")?;
+        }
+        return Ok(());
+    }
+    let scratch = ScratchDirectory::new("killed");
+    let (path, image) = (scratch.0.join("out.db"), image_of(16 << 20)?);
+    let old = seeded(50)?.1.export_bytes();
+    fs::write(scratch.0.join("image"), &image)?;
+    // A process can end its export before it is killed. Such a round is done
+    // again.
+    let mut inside = 0;
+    for round in 0..50 {
+        fs::write(&path, &old)?;
+        let name = "a_process_that_is_killed_while_it_exports_leaves_a_whole_file";
+        let started =
+            again(name, &scratch.0).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
+        let mut exporting = Ended(started);
+        // Killed as soon as a file is seen with some of the bytes in it.
+        let is_part = |name: &String| {
+            let length = fs::metadata(scratch.0.join(name)).map_or(0, |file| file.len());
+            name != "image" && ![0, old.len(), image.len()].contains(&(length as usize))
+        };
+        let begun = Instant::now();
+        while !scratch.names().iter().any(is_part) {
+            assert!(begun.elapsed() < Duration::from_secs(60), "no export was seen");
+            assert!(exporting.0.try_wait()?.is_none(), "the exports ended");
+        }
+        drop(exporting);
+        let left = fs::read(&path)?;
+        assert!(left == old || left == image, "round {round} left {} bytes", left.len());
+        // What it leaves says what it is.
+        for name in scratch.names() {
+            if name.starts_with("forklite-export-") && name.ends_with(".tmp") {
+                fs::remove_file(scratch.0.join(name))?;
+                inside += 1;
+            }
+        }
+        assert_eq!(scratch.names(), ["image", "out.db"]);
+        if inside == 5 {
+            break;
+        }
+    }
+    assert_eq!(inside, 5, "exports that were killed before they ended");
+    exported_whole(&seeded(50)?.1, &path)
+}
+
+/// Two images, told apart by their length and by every row.
+fn two_images() -> Result<[Snapshot; 2], Error> {
+    let (_db, small) = seeded(1_000)?;
+    let (_, large) = small.apply(|tx| {
+        tx.execute_batch(
+            "UPDATE t SET pad = pad || 'y';
+             INSERT INTO t SELECT id + 1000, v, pad FROM t;",
+        )
+    })?;
+    Ok([small, large])
+}
+
+/// Whether Windows gives `error` for a file that is being replaced: for a
+/// moment the name is that of a file on its way out, or of none. Opening it
+/// fails then, and so does replacing it a second time. No other system does
+/// this. A reader here cannot tell it from an export that takes the old file
+/// away first: a test in `db/replace.rs` does.
+fn is_of_the_moment(error: &std::io::Error) -> bool {
+    cfg!(windows) && matches!(error.kind(), ErrorKind::PermissionDenied | ErrorKind::NotFound)
+}
+
+/// What is read is always whole. That there is always something to read holds
+/// on Unix.
+#[test]
+fn a_reader_finds_one_whole_file_or_the_other_while_exports_replace_it() -> Result<(), Error> {
+    let scratch = ScratchDirectory::new("readers");
+    let path = &scratch.0.join("out.db");
+    let snapshots = two_images()?;
+    let images = snapshots.each_ref().map(Snapshot::export_bytes);
+    snapshots[0].export_file(path)?;
+    let (exporting, reads) = (AtomicBool::new(true), AtomicUsize::new(0));
+    thread::scope(|threads| {
+        for _ in 0..2 {
+            threads.spawn(|| {
+                while exporting.load(Ordering::Relaxed) {
+                    let file = fs::read(path);
+                    if file.as_ref().is_err_and(is_of_the_moment) {
+                        continue;
+                    }
+                    if !file.as_ref().is_ok_and(|file| images.contains(file)) {
+                        // Ends the exports too, so that the test ends.
+                        exporting.store(false, Ordering::Relaxed);
+                        panic!("a reader found {:?} bytes, and no image", file.map(|f| f.len()));
+                    }
+                    reads.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+        }
+        // As many as it takes for the readers to have been there.
+        let mut exports = 0;
+        while exporting.load(Ordering::Relaxed)
+            && (exports < 100 || reads.load(Ordering::Relaxed) < 100)
+        {
+            let exported = snapshots[exports % 2].export_file(path);
+            if exported.is_err() {
+                exporting.store(false, Ordering::Relaxed);
+            }
+            exported?;
+            exports += 1;
+        }
+        exporting.store(false, Ordering::Relaxed);
+        Ok(())
+    })
+}
+
+#[test]
+fn threads_that_export_to_one_file_leave_one_whole_image() -> Result<(), Error> {
+    let scratch = ScratchDirectory::new("threads");
+    let path = &scratch.0.join("out.db");
+    let snapshots = two_images()?;
+    let images = snapshots.each_ref().map(Snapshot::export_bytes);
+    for _ in 0..10 {
+        thread::scope(|threads| {
+            let exporting: Vec<_> = (0..4)
+                .map(|thread| {
+                    let snapshot = &snapshots[thread % 2];
+                    threads.spawn(move || {
+                        (0..5).try_for_each(|_| match snapshot.export_file(path) {
+                            Err(Error::Io(e)) if is_of_the_moment(&e) => Ok(()),
+                            exported => exported,
+                        })
+                    })
+                })
+                .collect();
+            exporting.into_iter().try_for_each(|thread| thread.join().unwrap())
+        })?;
+        let left = fs::read(path)?;
+        assert!(images.contains(&left), "{} bytes, which are neither image", left.len());
+        assert_eq!(scratch.names(), ["out.db"]);
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 #[test]
-fn an_export_writes_through_a_symbolic_link() -> Result<(), Error> {
-    let (target, link) = (Scratch::new("link-target"), Scratch::new("link"));
+fn an_export_refuses_a_symbolic_link() -> Result<(), Error> {
+    let scratch = ScratchDirectory::new("link");
+    let (target, link) = (scratch.0.join("target"), scratch.0.join("link"));
+    let (_db, base) = seeded(50)?;
+    std::os::unix::fs::symlink(&target, &link)?;
+    // To nothing, then to a file, then to a directory.
+    assert!(refused(&base, &link).contains("is a link"));
+    fs::write(&target, "what was there")?;
+    assert!(refused(&base, &link).contains("is a link"));
+    assert_eq!(fs::read(&target)?, b"what was there");
+    fs::remove_file(&target)?;
+    fs::create_dir(&target)?;
+    assert!(refused(&base, &link).contains("is a link"));
+    assert!(fs::symlink_metadata(&link)?.file_type().is_symlink());
+    assert_eq!(scratch.names(), ["link", "target"]);
+    // Only the last component is looked at.
+    exported_whole(&base, &link.join("out.db"))
+}
+
+/// A rename puts the file in the place of a junction, which would leave the
+/// directory it names without a name. A symbolic link takes a right to make
+/// that an account does not have by default; where it can be made it is held
+/// to the same.
+#[cfg(windows)]
+#[test]
+fn an_export_refuses_a_junction_and_a_symbolic_link() -> Result<(), Error> {
+    let scratch = ScratchDirectory::new("link");
+    let (_db, base) = seeded(50)?;
+    let (directory, junction) = (scratch.0.join("directory"), scratch.0.join("junction"));
+    fs::create_dir(&directory)?;
+    let made = Command::new("cmd")
+        .args(["/c", "mklink", "/J", "junction", "directory"])
+        .current_dir(&scratch.0)
+        .output()?;
+    assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+    assert!(refused(&base, &junction).contains("is a link"));
+    assert!(fs::symlink_metadata(&junction)?.file_type().is_symlink());
+    assert_eq!(scratch.names(), ["directory", "junction"]);
+
+    let (target, link) = (scratch.0.join("target"), scratch.0.join("link"));
+    fs::write(&target, "what was there")?;
+    match std::os::windows::fs::symlink_file(&target, &link) {
+        // ERROR_PRIVILEGE_NOT_HELD
+        Err(e) if e.raw_os_error() == Some(1314) => {}
+        made => {
+            made?;
+            assert!(refused(&base, &link).contains("is a link"));
+            assert!(fs::symlink_metadata(&link)?.file_type().is_symlink());
+        }
+    }
+    assert_eq!(fs::read(&target)?, b"what was there");
+    // Only the last component is looked at.
+    exported_whole(&base, &junction.join("out.db"))
+}
+
+/// A rename would put an ordinary file in the place of each.
+#[cfg(unix)]
+#[test]
+fn an_export_refuses_a_pipe_a_socket_and_a_device() -> Result<(), Error> {
+    use std::os::unix::fs::FileTypeExt;
+    let scratch = ScratchDirectory::new("devices");
+    let (_db, base) = seeded(50)?;
+    let (pipe, socket) = (scratch.0.join("pipe"), scratch.0.join("socket"));
+    assert!(Command::new("mkfifo").arg(&pipe).status()?.success());
+    // Open at both ends, so that a library that opens it does not wait.
+    let _ends = fs::File::options().read(true).write(true).open(&pipe)?;
+    assert!(refused(&base, &pipe).contains("is not a regular file"));
+    assert!(fs::symlink_metadata(&pipe)?.file_type().is_fifo());
+    let _listener = std::os::unix::net::UnixListener::bind(&socket)?;
+    assert!(refused(&base, &socket).contains("is not a regular file"));
+    assert_eq!(scratch.names(), ["pipe", "socket"]);
+    // Last, because a library that failed above and is run by root would
+    // take these from the whole system.
+    let mut devices = vec!["/dev/null"];
+    if cfg!(target_os = "linux") {
+        devices.push("/dev/full");
+    }
+    for device in devices {
+        assert!(refused(&base, Path::new(device)).contains("is not a regular file"));
+        assert!(fs::symlink_metadata(device)?.file_type().is_char_device());
+    }
+    Ok(())
+}
+
+/// Windows says of a device that it has no metadata, and the export ends
+/// with that error.
+#[cfg(windows)]
+#[test]
+fn an_export_refuses_a_device() -> Result<(), Error> {
+    let (_db, base) = seeded(50)?;
+    for device in ["NUL", r"\\.\NUL"] {
+        fs::write(device, "x")?;
+        assert!(matches!(base.export_file(device), Err(Error::Io(_))), "{device}");
+    }
+    Ok(())
+}
+
+#[test]
+fn an_export_does_not_replace_a_file_that_is_read_only() -> Result<(), Error> {
+    let scratch = ScratchDirectory::new("read-only");
+    let path = &scratch.0.join("out.db");
+    let (_db, base) = seeded(50)?;
+    fs::write(path, "what was there")?;
+    let writable = fs::metadata(path)?.permissions();
+    let mut read_only = writable.clone();
+    read_only.set_readonly(true);
+    fs::set_permissions(path, read_only)?;
+    match fs::write(path, "x") {
+        // The root user of a Unix system writes to it all the same.
+        Ok(()) => exported_whole(&base, path)?,
+        Err(plain) => {
+            let Err(Error::Io(refused)) = base.export_file(path) else {
+                panic!("a file that is read-only was replaced");
+            };
+            assert_eq!(refused.raw_os_error(), plain.raw_os_error(), "{refused}, {plain}");
+            assert_eq!(fs::read(path)?, b"what was there");
+        }
+    }
+    assert!(fs::metadata(path)?.permissions().readonly());
+    assert_eq!(scratch.names(), ["out.db"]);
+    // Windows removes no file that is read-only.
+    fs::set_permissions(path, writable)?;
+    Ok(())
+}
+
+/// Who may read a new file is up to the process. A file that was there says
+/// it for the one that takes its place.
+#[cfg(unix)]
+#[test]
+fn an_exported_file_has_the_mode_of_the_one_it_replaces() -> Result<(), Error> {
+    use std::os::unix::fs::PermissionsExt;
+    let scratch = ScratchDirectory::new("mode");
+    let (path, plain) = (&scratch.0.join("out.db"), &scratch.0.join("plain"));
+    let mode = |path: &Path| fs::metadata(path).map(|file| file.permissions().mode() & 0o7777);
+    let (_db, base) = seeded(50)?;
+    fs::write(plain, "x")?;
+    exported_whole(&base, path)?;
+    assert_eq!(mode(path)?, mode(plain)?, "a new file is not as any other new file");
+    // Less than a new file has, and more.
+    for wanted in [0o600, 0o666, 0o640, 0o604] {
+        fs::set_permissions(path, fs::Permissions::from_mode(wanted))?;
+        exported_whole(&base, path)?;
+        assert_eq!(mode(path)?, wanted, "{:o} became {:o}", wanted, mode(path)?);
+    }
+    Ok(())
+}
+
+/// What another program left beside the file, SQLite applies to whatever
+/// file has the name.
+#[test]
+fn an_export_is_refused_beside_a_log_or_a_journal() -> Result<(), Error> {
+    let scratch = ScratchDirectory::new("beside");
+    let (path, other) = (&scratch.0.join("out.db"), &scratch.0.join("other.db"));
+    let beside = |suffix: &str| scratch.0.join(format!("out.db{suffix}"));
     let (_db, base) = seeded(1_500)?;
-    fs::write(&target.0, "what was there")?;
-    std::os::unix::fs::symlink(&target.0, &link.0)?;
-    exported_whole(&base, &link.0)?;
-    assert!(fs::symlink_metadata(&link.0)?.file_type().is_symlink());
-    assert!(fs::read(&target.0)? == base.export_bytes(), "the target holds other bytes");
+    let stock_count = |path: &Path| Connection::open(path).and_then(|stock| count(&stock));
+
+    // The log and the journal of a database of 9 rows, as a crash leaves
+    // them: copied while the connection that writes them is at work.
+    let small = seeded(9)?.1;
+    small.export_file(other)?;
+    let writer = Connection::open(other)?;
+    writer.execute_batch("PRAGMA journal_mode=WAL; UPDATE t SET v = 1;")?;
+    let log = fs::read(scratch.0.join("other.db-wal"))?;
+    writer.execute_batch(
+        "PRAGMA journal_mode=DELETE; PRAGMA cache_size=1; PRAGMA cache_spill=1;
+         BEGIN; UPDATE t SET v = 2; INSERT INTO t SELECT id + 9, v, hex(zeroblob(9000)) FROM t;",
+    )?;
+    let journal = fs::read(scratch.0.join("other.db-journal"))?;
+    drop(writer);
+
+    for (suffix, left) in [("-wal", &log), ("-journal", &journal)] {
+        assert_ne!(left[0], 0);
+        // With no file there, and with one.
+        fs::remove_file(path).ok();
+        fs::write(beside(suffix), left)?;
+        assert!(refused(&base, path).contains(suffix));
+        assert!(!path.exists());
+        fs::write(path, "what was there")?;
+        assert!(refused(&base, path).contains(suffix));
+        assert_eq!(fs::read(path)?, b"what was there");
+        assert!(&fs::read(beside(suffix))? == left, "the {suffix} file was written to");
+
+        // Why: the image put there all the same is not what SQLite reads.
+        fs::write(path, base.export_bytes())?;
+        assert!(!matches!(stock_count(path), Ok(1_500)), "SQLite ignores the {suffix} file");
+        fs::remove_file(beside(suffix)).ok();
+
+        // One that starts with zeros holds nothing yet, and is refused too.
+        // So is a log with nothing in it, but not a journal.
+        let mut zeros = left.clone();
+        zeros[..28].fill(0);
+        for nothing in [&zeros[..], b""] {
+            fs::write(beside(suffix), nothing)?;
+            // What SQLite did above with what the file held is in the image.
+            fs::write(path, base.export_bytes())?;
+            if suffix == "-journal" && nothing.is_empty() {
+                exported_whole(&base, path)?;
+            } else {
+                assert!(refused(&base, path).contains(suffix));
+            }
+            assert!(fs::read(beside(suffix))? == nothing);
+            fs::remove_file(beside(suffix))?;
+        }
+    }
+    Ok(())
+}
+
+/// The journals that connections leave when they close, and what the
+/// documentation says to do about the one that is in the way.
+#[test]
+fn an_export_beside_a_journal_that_is_kept() -> Result<(), Error> {
+    let scratch = ScratchDirectory::new("kept");
+    let (path, journal) = (&scratch.0.join("out.db"), scratch.0.join("out.db-journal"));
+    let (_db, base) = seeded(50)?;
+    for (mode, stays) in [("TRUNCATE", false), ("PERSIST", true)] {
+        base.export_file(path)?;
+        Connection::open(path)?
+            .execute_batch(&format!("PRAGMA journal_mode={mode}; UPDATE t SET v = 1;"))?;
+        assert_eq!(fs::metadata(&journal)?.len() > 0, stays, "{mode}");
+        if stays {
+            assert!(refused(&base, path).contains("-journal"));
+            assert_eq!(sum_v(&Connection::open(path)?)?, 50);
+            fs::remove_file(&journal)?;
+        }
+        exported_whole(&base, path)?;
+    }
+    Ok(())
+}
+
+/// The name of a journal, or of a log too, is then longer than the system
+/// takes, and SQLite has none there.
+#[test]
+fn an_export_to_a_name_too_long_for_a_journal_beside_it() -> Result<(), Error> {
+    let (_db, base) = seeded(50)?;
+    for length in [251, 255] {
+        let scratch = ScratchDirectory::new("long-name");
+        let name = "n".repeat(length);
+        assert!(fs::write(scratch.0.join(format!("{name}-journal")), "").is_err());
+        exported_whole(&base, &scratch.0.join(&name))?;
+        exported_whole(&base, &scratch.0.join(&name))?;
+        assert_eq!(scratch.names(), [name]);
+    }
+    Ok(())
+}
+
+/// Windows does not rename over a file that is open and not shared for that,
+/// and SQLite does not share it. Unix does, and whoever has the old file open
+/// reads it. SQLite sees that it has no name when it is to make a journal on
+/// disk for it, and with none it does not look.
+#[test]
+fn an_export_over_a_database_that_is_open_elsewhere() -> Result<(), Error> {
+    let (_db, base) = seeded(50)?;
+    for (mode, told) in [("DELETE", true), ("MEMORY", false), ("OFF", false)] {
+        let scratch = ScratchDirectory::new("open");
+        let path = &scratch.0.join("out.db");
+        seeded(9)?.1.export_file(path)?;
+        let stock = Connection::open(path)?;
+        stock.execute_batch(&format!("PRAGMA journal_mode={mode}"))?;
+        assert_eq!(count(&stock)?, 9);
+        let exported = base.export_file(path);
+        let written = stock.execute_batch("INSERT INTO t VALUES (100, 0, '')");
+        if cfg!(windows) {
+            assert!(matches!(exported, Err(Error::Io(_))), "{exported:?}");
+            written?;
+            assert_eq!(count(&Connection::open(path)?)?, 10);
+        } else {
+            exported?;
+            let code = written.err().and_then(|error| error.sqlite_extended_error_code());
+            assert_eq!(code, told.then_some(rusqlite::ffi::SQLITE_READONLY_DBMOVED), "{mode}");
+            assert_eq!(count(&stock)?, if told { 9 } else { 10 });
+            assert_eq!(count(&Connection::open(path)?)?, 50);
+        }
+        assert_eq!(scratch.names(), ["out.db"]);
+    }
+    Ok(())
+}
+
+/// SQLite does not look for the name of the file again once it has made the
+/// journal, so on Unix the commit would go to a file without one.
+#[test]
+fn an_export_over_a_database_in_a_transaction_is_refused() -> Result<(), Error> {
+    let scratch = ScratchDirectory::new("open-transaction");
+    let path = &scratch.0.join("out.db");
+    seeded(9)?.1.export_file(path)?;
+    let (_db, base) = seeded(50)?;
+    let stock = Connection::open(path)?;
+    stock.execute_batch("BEGIN; INSERT INTO t VALUES (100, 0, '')")?;
+    assert_eq!(fs::read(scratch.0.join("out.db-journal"))?[0], 0);
+    assert!(refused(&base, path).contains("-journal"));
+    stock.execute_batch("COMMIT")?;
+    assert_eq!(count(&Connection::open(path)?)?, 10);
+    assert_eq!(scratch.names(), ["out.db"]);
+    Ok(())
+}
+
+/// A connection in WAL mode has a log, if an empty one, and the export sees
+/// that before it opens the database. On Unix a process that closes a file
+/// loses its locks on it: another process would then take its connection for
+/// the last one and delete the log of this one.
+#[test]
+fn an_export_over_a_database_in_wal_mode_takes_no_lock_from_it() -> Result<(), Error> {
+    if is_again() {
+        assert_eq!(count(&Connection::open("out.db")?)?, 9);
+        return Ok(());
+    }
+    let scratch = ScratchDirectory::new("open-wal");
+    let (path, log) = (&scratch.0.join("out.db"), scratch.0.join("out.db-wal"));
+    seeded(9)?.1.export_file(path)?;
+    let (_db, base) = seeded(50)?;
+    let stock = Connection::open(path)?;
+    stock.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_checkpoint(TRUNCATE);")?;
+    assert_eq!(fs::metadata(&log)?.len(), 0);
+    assert!(refused(&base, path).contains("-wal"));
+
+    let name = "an_export_over_a_database_in_wal_mode_takes_no_lock_from_it";
+    let done = again(name, &scratch.0).output()?;
+    assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
+    assert!(log.exists(), "another process deleted the log of a connection that is open");
+
+    stock.execute_batch("INSERT INTO t VALUES (100, 0, '')")?;
+    assert_ne!(fs::metadata(&log)?.len(), 0);
+    assert!(refused(&base, path).contains("-wal"));
+    // The last connection takes the log with it.
+    drop(stock);
+    assert_eq!(count(&Connection::open(path)?)?, 10);
+    exported_whole(&base, path)
+}
+
+/// A connection makes its log when it first reads. One that has not, or that
+/// opens the database while the export runs, is not seen. On Unix its log is
+/// then beside the new file, as the documentation says.
+#[test]
+fn an_export_does_not_see_a_connection_in_wal_mode_that_has_not_read() -> Result<(), Error> {
+    let scratch = ScratchDirectory::new("open-unread");
+    let path = &scratch.0.join("out.db");
+    seeded(9)?.1.export_file(path)?;
+    let (_db, base) = seeded(50)?;
+    Connection::open(path)?.execute_batch("PRAGMA journal_mode=WAL")?;
+    let stock = Connection::open(path)?;
+    assert_eq!(scratch.names(), ["out.db"]);
+    let exported = base.export_file(path);
+    stock.execute_batch("INSERT INTO t VALUES (100, 0, '')")?;
+    drop(stock);
+    if cfg!(windows) {
+        assert!(matches!(exported, Err(Error::Io(_))), "{exported:?}");
+        assert_eq!(count(&Connection::open(path)?)?, 10);
+        return Ok(());
+    }
+    exported?;
+    assert!(refused(&base, path).contains("-wal"));
+    let read = Connection::open(path).and_then(|stock| count(&stock));
+    assert!(!matches!(read, Ok(50)), "SQLite ignores the log");
     Ok(())
 }
 
@@ -386,34 +1077,6 @@ fn an_export_to_where_no_file_can_be_fails_as_a_plain_write_does() -> Result<(),
         };
         assert_eq!(refused.raw_os_error(), plain.raw_os_error(), "{refused}, {plain}");
         assert_eq!(refused.kind(), plain.kind());
-    }
-    Ok(())
-}
-
-/// A file that opens and takes no byte: the device that is always full on
-/// Linux, a file another handle has locked on Windows. No other system has
-/// one that needs neither a right nor a call the standard library lacks.
-#[cfg(any(target_os = "linux", windows))]
-#[test]
-fn an_export_fails_when_a_write_does() -> Result<(), Error> {
-    let scratch = Scratch::new("refused");
-    #[cfg(windows)]
-    let (path, _held) = {
-        let held = fs::File::create(&scratch.0)?;
-        held.lock()?;
-        (&scratch.0, held)
-    };
-    #[cfg(target_os = "linux")]
-    let (path, _unused) = (Path::new("/dev/full"), &scratch);
-
-    // One write is all the first needs, and the second needs several.
-    for len in [50_000, 3_000_000] {
-        let plain = fs::write(path, "x").unwrap_err();
-        let head = Db::import_bytes(&image_of(len)?, Options::default())?.head();
-        let Err(Error::Io(refused)) = head.export_file(path) else {
-            panic!("no byte of {len} was written and the export did not say so");
-        };
-        assert_eq!(refused.raw_os_error(), plain.raw_os_error(), "{refused}, {plain}");
     }
     Ok(())
 }

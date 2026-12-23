@@ -45,6 +45,14 @@ database file and from its bytes; `Snapshot.save` and `Snapshot.to_bytes` go
 the other way. `forklite.sqlite_version()` is the version of the SQLite that
 is compiled in.
 
+`save` replaces the file at its path whole or not at all: when it raises, the
+old file is as it was. It raises `OSError` for a symbolic link, for what is
+not a regular file, for a file the process may not write or that is mounted by
+itself into a container, and when beside the path is a `-wal` file, or a
+`-journal` file that is not empty, which SQLite could apply to the new file.
+A file is written when `save` is called and at no other time, and that it
+outlives a loss of power is not promised.
+
 `page_count` counts units of 4 KiB, whatever pages SQLite uses. `size_bytes`
 is the exact length of the database, that of `to_bytes()`, and
 `sqlite_page_size` the size in bytes SQLite gave its pages. It is `None` for

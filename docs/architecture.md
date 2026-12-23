@@ -100,6 +100,74 @@ one does, and holds no lock and no connection, so a slow disk stops no other
 call. The two are methods of a snapshot alone: a database is written from
 `db.head()` and a fork from `fork.snapshot()`.
 
+The file at the destination is replaced whole or not at all, by
+`forklite/src/db/replace.rs`:
+
+1. The path is made absolute, once, and what is there is looked at. A link,
+   what is not a regular file, a path with a log beside it or a journal that
+   is not empty, and a file this process cannot open to write end the call,
+   in this order.
+2. A file that was not there is made in the same directory, under the name
+   `forklite-export-<process>-<number>.tmp`. A name that is taken is left
+   alone and the next number tried, a hundred times at most.
+3. The pages are written to it, and it is synced and closed. On macOS
+   `sync_all` is `F_FULLFSYNC` with nothing to fall back on, so on a volume
+   without that every export fails.
+4. The journal and the log are looked for again, and the file is renamed over
+   the destination. On Unix the directory is then synced; an error of that is
+   not reported, because an error of the call says that the old file is still
+   there.
+
+An error in steps 2 to 4 removes the temporary file and is the one returned,
+whether or not the removal succeeds. On Windows it does not succeed while
+another program, such as a scanner, has the file open without sharing it for
+deletion. This makes an export atomic and not durable: what a loss of power
+leaves is up to the file system, and nothing is claimed about it. Steps 1 and
+4 are apart, so the first is a rule about what a caller may ask for, and no
+defence against a program that changes what is at the path in between. What
+systems do differently:
+
+| | Unix | Windows |
+|---|---|---|
+| Access to the new file | The mode of the old one, and until it has that, before anything is written, none but its owner can open it. Its owner and group where the process may give them; where it may not give the group, the group gets no access. An access list is lost, and the standard library cannot tell that there was one. The group bits of a file that has one are the most the list gives, so the group may be able to read what the list kept from it | What the directory gives any new file. An access list set on the old one is lost: the standard library cannot read it |
+| The destination is open elsewhere | It is replaced, and who has the old file open keeps it; what that means for SQLite is below | An error, and the old file stays, unless it was opened to be shared for writing and for deletion. SQLite does not open it so; the Rust standard library does. A lock on it does not stop the rename |
+| Another opens the destination during the rename | It gets the old file or the new one | The same, or for a moment "not found" or "access denied". Another export at that moment can get "access denied" |
+| Links | A symbolic link is refused | A symbolic link, a junction and any other reparse point that stands for another name are refused. One that stands for the file itself, as of a deduplicated file, is a file |
+| Devices | Refused, with pipes and sockets | `NUL` has no metadata, and that error ends the call |
+| What a rename cannot replace | A file that is a mount point, as one mounted by itself into a container is: `EBUSY` | An alternate stream, `out.db:stream` |
+| A read-only file | Refused, except to root, as a plain write is. In a sticky directory a file of another user is refused too, even one the process may write | Refused |
+
+SQLite looks for `-journal` and `-wal` by the name of the database, and
+applies what they hold to whatever file has it. Beside an image put there by
+a plain write, the log of the database that was there before gave the reader
+that whole database back, sound by its own integrity check, and a hot journal
+gave a malformed one. So any log ends the call, and any journal that is not
+empty. What they hold says too little: a connection in WAL mode has an empty
+log before it writes, and the journal of a transaction can start with zeros,
+as if it were over, until the commit. The journal `journal_mode=PERSIST` keeps
+starts with zeros as well and is refused with them; `TRUNCATE` keeps an empty
+one. A name too long to have `-journal` or `-wal` after it has neither. None
+is ever removed, since it is another program's.
+
+That leaves, on Unix, ways to harm a database that is open while it is
+exported over, which is why the documentation says not to:
+
+- SQLite looks whether the file still has its name when it opens a journal on
+  disk, and then the write fails with `SQLITE_READONLY_DBMOVED`. It does not
+  look again while it has that open, and with `journal_mode=MEMORY` or `OFF`
+  not at all: the commit succeeds in the file without a name and is lost, and
+  nobody is told. A transaction that begins to write between the second look
+  of step 4 and the rename is such a one, and its journal lies beside the new
+  image until it ends.
+- It does not look before it writes to a log either, which then lies beside
+  the new image. A connection that has not read yet has no log to be seen.
+- When a process closes a file, it loses every lock it has on it. SQLite locks
+  the database and the `-shm` file, not the journal or the log. Step 1 opens
+  the database last, but a connection of the same process that has neither
+  beside it loses its locks, and another process can then write to what it is
+  reading. The standard library has no way to ask whether a file may be
+  written without opening it.
+
 In a search, a tree node is a `Snapshot`. Expanding a node is
 `snapshot.apply(..)`, pruning is dropping it, and choosing the winner is
 `db.promote(..)`. Connections in use equal the number of worker threads, not
@@ -394,7 +462,8 @@ Measured on a table of 4,000 rows in 269 pages (`tests/quota.rs`):
 | `tests/quota.rs` | the page quota beside a stock SQLite database that is given the statements that succeeded and no other: the pages alive in the process, read from another thread while a call runs, never pass what was alive before plus the quota; a call that is refused keeps nothing, the snapshot it began on reads as before and passes the integrity check, and its connection is idle in the pool or was closed and counted; the calls after it read what the stock database holds. A transaction has one quota and the next call its own; four threads each have theirs; a sort on SQLite's worker threads stays within its quota; a sort and a temporary table are counted, and are in files only under a quota; what `on_connect` allocates is within the quota of the call, a hook that moves what is temporary to memory is refused, and a call that does loses its connection; savepoints are refused only under one. Sixteen seeded runs of random calls, quotas and cache sizes, a third of them under `Policy::DmlDdl`. The budget and the VFS of a connection have unit tests that call the callbacks without SQLite, eight threads writing to files of one budget among them, under Miri too |
 | `tests/escape.rs` | a recorder in the place of every VFS of the platform, the default first, that opens, deletes and loads nothing and writes down what it was asked for. On a database with no policy an `ATTACH` or a `VACUUM INTO` through a VFS of the platform and the load of an extension are recorded; under every preset nothing is, for those and for every other way SQL has to a file or to code, on a connection whose `on_connect` turned extension loading on; and with no policy the library's own work, temporary files and `VACUUM` included, leaves the record empty. With the authorizer taken away the record stays empty under every preset as well, which it does not if extension loading is left as `on_connect` set it |
 | `tests/schema_reuse.rs` | trees of branches whose schemas diverge, compared node by node with independent copies: statement results, schema rows, table contents, `PRAGMA integrity_check`; pools of 0, 1 and 16 |
-| `tests/pool.rs`, `promotion.rs`, `stress.rs`, `leak.rs`, `smoke.rs` | pool rules, head promotion, 12-thread stress, live-object counters back to zero, API basics. In `smoke.rs` an exported file is held to `export_bytes`, byte for byte: at lengths around each power of two from 64 KiB to 2 MiB, whole pages and not; for a database with nothing in it and for one with pages that were never written; over a longer file, through a second name of the file and through a symbolic link. A path that cannot be written, and a write the system refuses, give the error a plain write gives. An export opens no connection and moves no counter of the pool |
+| `tests/pool.rs`, `promotion.rs`, `stress.rs`, `leak.rs`, `smoke.rs` | pool rules, head promotion, 12-thread stress, live-object counters back to zero, API basics. In `smoke.rs` an exported file is held to `export_bytes`, byte for byte: at lengths around each power of two from 64 KiB to 2 MiB, whole pages and not; for a database with nothing in it and for one with pages that were never written; over a longer file, whose second name keeps what it held. A path that cannot be written gives the error a plain write gives. An export that fails partway, and a process killed during one, leave the old file whole; readers meanwhile find one whole image or the other; threads that export to one file leave one whole image and nothing beside it. Links, pipes, sockets, devices and read-only files are refused, and so is a path beside a log or a journal, where stock SQLite is shown not to read the image. What becomes of what a stock connection writes that has the file open is held in four journal modes, and in a transaction that is under way, and so is that it keeps its locks when its log stops the export. An export opens no connection and moves no counter of the pool |
+| unit tests in `db/replace.rs` | what no caller can bring about: a file that cannot be synced is not put in place; the first error is returned when removing the temporary file fails too; a name that is taken is left alone, and the tries end; a rename that fails leaves the old file; a journal or a log that appears while the file is written stops the export; on Unix, the file that replaces another is private until it has the mode of that one |
 | unit tests in `db.rs` | the copy of a database to a writer that refuses one write and takes those after it, which has to end there with that error, whichever write it is; and to one that takes fewer bytes than it is given, which has to get them all. Also run under Miri |
 | `bench/tests/export_memory.rs` | what an export to a file allocates, counted by the allocator of the benchmarks: 512 KiB at one time at most, for a database of 1.6 MB and for one of 32 MB. With the image built first and then written, it fails |
 | unit tests in `page_table.rs` | the tree against a plain vector model, with every page whose bytes differ between two files among the pages `changed_pages` lists; whether two tables share every page, and how many they do not, against that list; how many nodes each of the three looks into, counted; also run under Miri, the random cases fewer and shorter there |
