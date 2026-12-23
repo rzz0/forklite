@@ -37,8 +37,10 @@ moving to a new major version of `rusqlite` counts as a breaking change.
   refuses to a statement, `total_changes` and `changes` among them, when a
   statement evaluates it: such a table takes no row under a preset for which
   the call is made. The error is `SQLITE_AUTH` and names what was refused.
-  `Options::on_connect` cannot read a table of `dbstat` either on a connection
-  that will carry a policy. A fork, and a database with no policy, read and
+  `Options::on_connect` cannot open a table of `dbstat` either on a connection
+  that will carry a policy, and a `PRAGMA integrity_check` opens every virtual
+  table of the database: a hook that passes that error on fails every call. A
+  fork, and a database with no policy, read and
   write both as before.
 - With `Options::quota_pages` set, a write of a pooled call that needs a
   page more than the quota fails with SQLite's `SQLITE_FULL` and the call

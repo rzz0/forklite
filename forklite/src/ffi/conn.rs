@@ -127,7 +127,8 @@ unsafe extern "C" fn refused_call(
 }
 
 /// Puts in the place of the virtual table module `name` one whose tables
-/// cannot be opened: SQLite fails with `SQLITE_AUTH` and the words `why`.
+/// can be neither made nor opened: SQLite fails with `SQLITE_AUTH` and the
+/// words `why`.
 /// Returns SQLite's result code.
 ///
 /// A table that was opened before keeps the module it was opened with until
@@ -161,9 +162,18 @@ static REFUSED_MODULE: ffi::sqlite3_module = ffi::sqlite3_module {
     // module for a table that is there without being created, as `dbstat`
     // is, and what it says of it is this refusal.
     xConnect: Some(refused_table),
+    // SQLite asks for it before it calls `xCreate`, and without it says that
+    // there is no such module.
+    xDestroy: Some(no_table),
     // SAFETY: an all-zero sqlite3_module is valid (version 0, no callbacks).
     ..unsafe { std::mem::zeroed() }
 };
+
+/// `xDestroy` of [`REFUSED_MODULE`]. SQLite calls it to drop a table it has
+/// open, and it has none.
+unsafe extern "C" fn no_table(_table: *mut ffi::sqlite3_vtab) -> c_int {
+    ffi::SQLITE_MISUSE
+}
 
 /// `xCreate` and `xConnect` of [`REFUSED_MODULE`]: opens nothing.
 ///
@@ -484,7 +494,9 @@ mod tests {
     }
 
     /// An authorizer of the caller's that answers `ANSWER` when a schema is
-    /// read, the temporary one too, and allows the rest.
+    /// read, the temporary one too, and allows the rest. SQLite passes the
+    /// name of the table as the statement has it when the statement reads no
+    /// column of it, and its own name for it otherwise.
     unsafe extern "C" fn hides_the_schema<const ANSWER: c_int>(
         _data: *mut c_void,
         action: c_int,
@@ -498,7 +510,10 @@ mod tests {
             // valid until the authorizer returns.
             !name.is_null() && unsafe { CStr::from_ptr(name) } == known
         };
-        let schema = is(table, c"sqlite_master") || is(table, c"sqlite_temp_master");
+        let schema =
+            [c"sqlite_master", c"sqlite_schema", c"sqlite_temp_master", c"sqlite_temp_schema"]
+                .into_iter()
+                .any(|known| is(table, known));
         if action == ffi::SQLITE_READ && schema { ANSWER } else { ffi::SQLITE_OK }
     }
 
@@ -521,8 +536,8 @@ mod tests {
     }
 
     /// An authorizer the hook set is not asked about what the library runs to
-    /// put a policy on the connection. One that denies a schema would refuse
-    /// every pooled call.
+    /// put a policy on the connection, which is a look at the temporary schema.
+    /// One that denies that would refuse every pooled call.
     #[test]
     #[cfg_attr(miri, ignore = "runs SQLite")]
     fn an_authorizer_of_the_hook_has_no_say_in_how_a_policy_is_put_on() {
@@ -573,10 +588,10 @@ mod tests {
         1
     }
 
-    /// A policy is put on a connection without running anything that goes by
-    /// what the hook set: its functions, also those under a name of SQLite's,
-    /// or a handler that stops what runs long. And without having SQLite read
-    /// the schema again, which would then hold it to them.
+    /// A policy is put on a connection without calling a function the hook
+    /// registered, also under a name of SQLite's, without a statement that
+    /// runs long enough for a handler to stop it, and without having SQLite
+    /// read the schema again, which would hold it to what the hook set.
     #[test]
     #[cfg_attr(miri, ignore = "runs SQLite")]
     fn a_policy_is_put_on_without_what_the_hook_set() {
@@ -656,6 +671,27 @@ mod tests {
                     assert_eq!(code, ffi::SQLITE_AUTH, "{policy:?}, {what}: {words}");
                 }
             }
+        }
+    }
+
+    /// A hook can register a module under the name of the one the policy keeps
+    /// from the connection. The policy's is what a call finds there.
+    #[test]
+    #[cfg_attr(miri, ignore = "runs SQLite")]
+    fn a_module_of_the_hook_does_not_take_the_place_of_the_refusal() {
+        let made = Db::new(Options::default()).unwrap().fork().unwrap();
+        made.conn().execute_batch("CREATE VIRTUAL TABLE pages USING dbstat").unwrap();
+        let image = made.into_snapshot().unwrap().export_bytes();
+        let hook: ConnectHook = Arc::new(|conn| {
+            assert_eq!(refuse_module(conn, c"dbstat", c"of the host"), ffi::SQLITE_OK);
+            Ok(())
+        });
+        for policy in [Policy::Trusted].into_iter().chain(PRESETS) {
+            let opts = Options { policy, on_connect: Some(hook.clone()), ..Options::default() };
+            let base = Db::import_bytes(&image, opts).unwrap().head();
+            let (_, words) = said(base.read(|conn| number(conn, "SELECT count(*) FROM pages")));
+            let of_the_host = words.contains("of the host");
+            assert_eq!(of_the_host, policy == Policy::Trusted, "{policy:?}: {words}");
         }
     }
 
