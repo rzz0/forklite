@@ -232,7 +232,7 @@ and the eight functions are replaced on it by ones that fail with
 |---|---|---|
 | A table declared with `dbstat`, whatever its name | is not read | is read |
 | A `CHECK` or an index that calls one of the eight | the table is read; a write that makes the call fails, and one the expression decides without it does not | is written |
-| A generated column that calls one, which SQLite allows for `fts5_source_id` alone | a statement that computes it fails, and one that reads it from the row, where it is stored; a statement that an index of the column answers has the value, and the other columns are read | is read and written |
+| A generated column that calls one, which SQLite allows for `fts5_source_id` alone | a statement that reads it fails, and so does a write that computes it to store or to index it; a read of the other columns does not. Where the expression is virtual and another column goes into it, an index that has the value answers for it | is read and written |
 
 A function that `on_connect` registered under one of the eight names, with as
 many arguments, is replaced as well: the policy refuses the name to a
@@ -250,11 +250,11 @@ is therefore refused on a connection that will carry a policy, and if it
 passes the error on, the call fails with it. `PRAGMA integrity_check` and
 `quick_check` open every virtual table of the schema, and so does a query for
 the columns of every table, so in a hook they fail too on a database that has
-one of `dbstat`. A fork checks such a database. To look for
-such tables after the hook, and have SQLite read the schema again to close
-them, was tried and is worse: the look and the reading go by what the hook
-left, a limit, a function, a progress handler or an authorizer, and fail on
-databases that are otherwise served.
+one of `dbstat`, as that query does in a call. A fork checks such a database.
+To look for such tables after the hook, and have SQLite read the schema again
+to close them, was tried and is worse: the look and the reading go by what the
+hook left, a limit, a function, a progress handler or an authorizer, and fail
+on databases that are otherwise served.
 
 A policy answers for `main` alone. The SQL of a call can attach nothing and
 make nothing temporary, and the rule for reads counts on there being neither,

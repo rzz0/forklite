@@ -112,8 +112,8 @@ impl Policy {
     }
 
     /// Keeps the module `dbstat` from a connection that will carry this
-    /// policy. It is for a connection on which nothing of the caller's has
-    /// run: SQLite opens a virtual table when a statement first uses it, and
+    /// policy. It is for a connection the caller's `on_connect` has not seen
+    /// yet: SQLite opens a virtual table when a statement first uses it, and
     /// an open one keeps the module it was opened with. So the caller's
     /// `on_connect` reads no such table either.
     ///
@@ -510,9 +510,10 @@ fn refuse_what_a_schema_uses(conn: &Connection) -> Result<()> {
     replaced(raw::refuse_module(conn, c"dbstat", WHY_NOT_PAGES))
 }
 
-/// The result of a replacement. SQLite makes none while a statement of the
-/// connection is running, and the statements of `on_connect` end with it: it
-/// borrows the connection for the call alone. One that was leaked still runs.
+/// The result of a replacement. SQLite replaces no function while a statement
+/// of the connection is running, though it does a module, and the statements of
+/// `on_connect` end with it: it borrows the connection for the call alone. One
+/// that was leaked still runs.
 fn replaced(rc: c_int) -> Result<()> {
     if rc == ffi::SQLITE_OK {
         return Ok(());
