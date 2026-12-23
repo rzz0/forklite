@@ -146,7 +146,10 @@ Nothing ties a `Db` to a file afterwards.
   database: what is written after the export is not in it.
 
 In the repository, import also refuses an image shorter than its header
-says, one that was cut short or is still being written.
+says, one that was cut short or is still being written. And `export_file`
+copies the database to the file 256 KiB at a time, where the release builds
+the whole image in memory and then writes it. The file is the same, and
+writing it is no more atomic.
 
 ## Examples
 

@@ -1,7 +1,12 @@
 //! End-to-end checks that SQLite works on top of the copy-on-write VFS.
 
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use forklite::rusqlite::{self, Connection};
-use forklite::{Db, Error, Options, Snapshot};
+use forklite::{ConnectHook, Db, Error, Options, Snapshot};
 
 fn integrity_ok(conn: &Connection) -> rusqlite::Result<()> {
     let verdict: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
@@ -202,19 +207,214 @@ fn export_opens_in_stock_sqlite_and_import_round_trips() -> Result<(), Error> {
     let image = base.export_bytes();
 
     // Stock SQLite reads the exported image.
-    let path = std::env::temp_dir().join(format!("forklite-smoke-{}.db", std::process::id()));
-    base.export_file(&path)?;
-    let stock = Connection::open(&path)?;
+    let scratch = Scratch::new("smoke");
+    let path = &scratch.0;
+    base.export_file(path)?;
+    let stock = Connection::open(path)?;
     assert_eq!(count(&stock)?, 1_500);
     assert_eq!(sum_v(&stock)?, base.read(sum_v)?);
     integrity_ok(&stock)?;
     drop(stock);
 
     // A file written by stock SQLite loads back.
-    let reloaded = Db::import_file(&path, Options::default())?;
+    let reloaded = Db::import_file(path, Options::default())?;
     assert_eq!(reloaded.head().read(count)?, 1_500);
     assert_eq!(reloaded.head().export_bytes(), image);
-    std::fs::remove_file(&path).ok();
+    Ok(())
+}
+
+/// A path in the temporary directory for one test, with nothing there. What
+/// the test leaves there is removed.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("forklite-{name}-{}.db", std::process::id()));
+        fs::remove_file(&path).ok();
+        Scratch(path)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        fs::remove_file(&self.0).ok();
+    }
+}
+
+/// Exports `snapshot` to `path` and holds the file to `export_bytes`: the
+/// same length and every byte. A failure says where they part, and does not
+/// print either.
+fn exported_whole(snapshot: &Snapshot, path: &Path) -> Result<(), Error> {
+    snapshot.export_file(path)?;
+    let (file, image) = (fs::read(path)?, snapshot.export_bytes());
+    let parts_at = file.iter().zip(&image).position(|(a, b)| a != b);
+    assert!(
+        file.len() == image.len() && parts_at.is_none(),
+        "an image of {} bytes gave a file of {}, and the first byte that differs is {parts_at:?}",
+        image.len(),
+        file.len()
+    );
+    Ok(())
+}
+
+/// The bytes of a sound database, and after its last page bytes that differ
+/// from place to place, up to `len`. An import keeps what is after the last
+/// page, so an image of any length can be had, and a part of it that is left
+/// out or written twice does not look like the part that belongs there.
+fn image_of(len: usize) -> Result<Vec<u8>, Error> {
+    let (_db, base) = seeded(10)?;
+    let mut image = base.export_bytes();
+    assert!(image.len() < len);
+    image.extend((image.len()..len).map(|at| (at / 4).to_le_bytes()[at % 4]));
+    Ok(image)
+}
+
+#[test]
+fn an_exported_file_is_the_image_whatever_its_length() -> Result<(), Error> {
+    let scratch = Scratch::new("lengths");
+    // Around every power of two from 64 KiB to 2 MiB, one of which is the
+    // size of the pieces the file is written in, or divides it.
+    let sizes = (16..=21).map(|bits| 1usize << bits);
+    let lengths: Vec<usize> =
+        sizes.flat_map(|n| [n - 1, n, n + 1, n + 4096, 2 * n + 4097]).collect();
+    let image = image_of(*lengths.iter().max().unwrap())?;
+    for len in lengths {
+        let db = Db::import_bytes(&image[..len], Options::default())?;
+        let head = db.head();
+        assert_eq!(head.export_bytes().len(), len);
+        exported_whole(&head, &scratch.0)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn an_export_replaces_what_the_file_held_and_keeps_the_file() -> Result<(), Error> {
+    let (scratch, other_name) = (Scratch::new("replaced"), Scratch::new("replaced-link"));
+    let path = &scratch.0;
+    let longer = vec![0xA5; 3 << 20];
+
+    // Longer than the image, which is written over it and is all there is.
+    let head = Db::import_bytes(&image_of(700_001)?, Options::default())?.head();
+    fs::write(path, &longer)?;
+    exported_whole(&head, path)?;
+
+    // A database nothing was written to is an image of no bytes.
+    let empty = Db::new(Options::default())?.head();
+    assert_eq!(empty.export_bytes().len(), 0);
+    exported_whole(&empty, path)?;
+
+    // The file that was there is written, and no other put in its place:
+    // its second name shows the same bytes.
+    fs::write(path, &longer)?;
+    fs::hard_link(path, &other_name.0)?;
+    exported_whole(&head, path)?;
+    assert!(fs::read(&other_name.0)? == head.export_bytes(), "the second name kept other bytes");
+    Ok(())
+}
+
+/// Not run on Windows, where making a symbolic link takes a right that an
+/// account does not have by default.
+#[cfg(unix)]
+#[test]
+fn an_export_writes_through_a_symbolic_link() -> Result<(), Error> {
+    let (target, link) = (Scratch::new("link-target"), Scratch::new("link"));
+    let (_db, base) = seeded(1_500)?;
+    fs::write(&target.0, "what was there")?;
+    std::os::unix::fs::symlink(&target.0, &link.0)?;
+    exported_whole(&base, &link.0)?;
+    assert!(fs::symlink_metadata(&link.0)?.file_type().is_symlink());
+    assert!(fs::read(&target.0)? == base.export_bytes(), "the target holds other bytes");
+    Ok(())
+}
+
+/// SQLite does not write the pages of rows that are gone before the commit,
+/// so the database has none there. They read as zeros.
+#[test]
+fn the_pages_a_database_does_not_have_are_zeros_in_the_file() -> Result<(), Error> {
+    let scratch = Scratch::new("holes");
+    let fork = Db::new(Options { cache_pages: 4096, ..Options::default() })?.fork()?;
+    fork.conn().execute_batch(
+        "BEGIN;
+         CREATE TABLE before(x); INSERT INTO before VALUES (hex(randomblob(500000)));
+         CREATE TABLE gone(x); INSERT INTO gone VALUES (hex(randomblob(500000)));
+         CREATE TABLE after(x); INSERT INTO after VALUES (hex(randomblob(500000)));
+         DELETE FROM gone;
+         COMMIT;",
+    )?;
+    let stats = fork.stats();
+    let missing = stats.total_pages - stats.unique_pages as u64;
+    assert!(missing > 200, "{missing} of {} pages are not there", stats.total_pages);
+    exported_whole(&fork.snapshot()?, &scratch.0)
+}
+
+/// Neither one of the pool, which its counters would show, nor one of its
+/// own, which would run the hook.
+#[test]
+fn an_export_uses_no_connection() -> Result<(), Error> {
+    let scratch = Scratch::new("no-connection");
+    let opened = Arc::new(AtomicUsize::new(0));
+    let hook = opened.clone();
+    let on_connect: ConnectHook = Arc::new(move |_| {
+        hook.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    });
+    let options = Options { on_connect: Some(on_connect), ..Options::default() };
+    let db = Db::import_bytes(&seeded(50)?.1.export_bytes(), options)?;
+    let head = db.head();
+    let used = || {
+        let pool = db.stats();
+        let counters = (pool.pool_opened, pool.pool_reused, pool.pool_discarded);
+        (opened.load(Ordering::Relaxed), counters, pool.pooled_connections)
+    };
+    // One connection is idle, so an export that took one would find it.
+    head.read(count)?;
+    assert_eq!(used(), (1, (1, 0, 0), 1));
+    exported_whole(&head, &scratch.0)?;
+    assert_eq!(used(), (1, (1, 0, 0), 1));
+    Ok(())
+}
+
+/// The error of the system, as `std::fs::write` gives it for the same path.
+#[test]
+fn an_export_to_where_no_file_can_be_fails_as_a_plain_write_does() -> Result<(), Error> {
+    let (_db, base) = seeded(10)?;
+    let directory = std::env::temp_dir();
+    for path in [directory.join("forklite-no-such-directory").join("out.db"), directory] {
+        let plain = fs::write(&path, "x").unwrap_err();
+        let Err(Error::Io(refused)) = base.export_file(&path) else {
+            panic!("the export to {} did not fail with `Error::Io`", path.display());
+        };
+        assert_eq!(refused.raw_os_error(), plain.raw_os_error(), "{refused}, {plain}");
+        assert_eq!(refused.kind(), plain.kind());
+    }
+    Ok(())
+}
+
+/// A file that opens and takes no byte: the device that is always full on
+/// Linux, a file another handle has locked on Windows. No other system has
+/// one that needs neither a right nor a call the standard library lacks.
+#[cfg(any(target_os = "linux", windows))]
+#[test]
+fn an_export_fails_when_a_write_does() -> Result<(), Error> {
+    let scratch = Scratch::new("refused");
+    #[cfg(windows)]
+    let (path, _held) = {
+        let held = fs::File::create(&scratch.0)?;
+        held.lock()?;
+        (&scratch.0, held)
+    };
+    #[cfg(target_os = "linux")]
+    let (path, _unused) = (Path::new("/dev/full"), &scratch);
+
+    // One write is all the first needs, and the second needs several.
+    for len in [50_000, 3_000_000] {
+        let plain = fs::write(path, "x").unwrap_err();
+        let head = Db::import_bytes(&image_of(len)?, Options::default())?.head();
+        let Err(Error::Io(refused)) = head.export_file(path) else {
+            panic!("no byte of {len} was written and the export did not say so");
+        };
+        assert_eq!(refused.raw_os_error(), plain.raw_os_error(), "{refused}, {plain}");
+    }
     Ok(())
 }
 
