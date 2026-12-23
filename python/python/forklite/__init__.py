@@ -26,8 +26,9 @@ The SQL of those calls is held to a policy, ``"dml_ddl"`` unless the database
 is opened with another: it reads and writes the tables of the database and
 changes its schema, and reaches nothing else. What one statement returns is
 bounded too, by ``max_rows`` and ``max_bytes``, and one that returns more
-raises :class:`LimitError`. A :class:`Fork` is under no policy and has no
-limit: it is for SQL the program wrote itself.
+raises :class:`LimitError`, as does a ``diff`` that has more. A
+:class:`Fork` is under no policy and has no limit: it is for SQL the program
+wrote itself.
 
 :mod:`forklite.env` is a layer over these for evaluating a program that
 writes SQL: one base, and many episodes that each go their own way from it.

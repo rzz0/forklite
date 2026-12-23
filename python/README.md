@@ -73,7 +73,7 @@ SQLite reports, `InvalidImageError` for bytes that are not a database it can
 load, `ClosedError` for a transaction that has ended or a fork that is closed,
 `TransactionOpenError` for a snapshot asked of a fork whose SQL has a
 transaction open, `LimitError` for a statement that returns more than its
-database hands over. Parameters that do not fit the statement raise `ValueError`
+database hands over, or a diff that has more. Parameters that do not fit the statement raise `ValueError`
 or `TypeError`, and a file that cannot be read or written raises `OSError`.
 
 A `SqliteError` says which error it was: `code` is SQLite's result code and
@@ -139,6 +139,9 @@ transaction, a statement that writes and returns rows (`RETURNING`) has
 written by the time it is stopped, as SQLite makes its changes before it
 returns the first row.
 
+The answer of `Snapshot.diff` is held to the same two numbers, as said
+[below](#what-differs-between-two-snapshots).
+
 A `Fork` is the way out of both. Its connection is its own, so its SQL is
 under no policy and what it returns has no limit; the snapshots taken of it
 are held like any other. Use it for the SQL the program wrote itself: a
@@ -176,6 +179,8 @@ What a deadline is, and what it is not:
   statement, whose steps add up, and is stopped on the run in which it is
   asked.
 - A commit and a rollback are never what is stopped.
+- `Snapshot.diff` has as many seconds, and there they are the time of the
+  whole comparison, as said [below](#what-differs-between-two-snapshots).
 - A `Fork` has no deadline, as it has no policy and no limit.
 
 ## How many pages a call may hold
@@ -244,6 +249,36 @@ a row or a key the answer has to hold, raises a `forklite.Error` and no part
 of the answer is given; `CAST(v AS BLOB)` in a query reads such bytes. The
 Rust crate does not count `diff` as part of its stable API yet.
 
+A diff is held to the limits its database was opened with, and gives the
+whole answer or none of it:
+
+- **`max_rows` and `max_bytes`** bound the answer. Each row that was deleted,
+  inserted or updated is a row, and so is each `SchemaRow`. The bytes are
+  counted as those of a query, eight for each value and the length of each
+  text and blob: of the key for a row that was deleted, of the key and the
+  values for one inserted or updated, and of the four fields of a
+  `SchemaRow`. The names in a `TableDiff` are not counted. The answer is
+  counted while it is made, so one over a limit is stopped at the row that is
+  one too many, before that row is copied, and raises `LimitError`.
+- **`deadline`** is the time of the whole comparison, the opening of its
+  connection included. When it is up the call raises `SqliteError` with the
+  code `sqlite3.SQLITE_INTERRUPT`. It is no guarantee to the millisecond:
+  what SQLite does in one step is not stopped, such as comparing two long
+  values, preparing a statement about a table of many hundred columns, or
+  sorting the rows a table has in the answer. It sorts them for a table
+  `WITHOUT ROWID` whose primary key goes both ways, `(a, b DESC)`, and for a
+  table that is new when what `ANALYZE` left makes it prefer another index to
+  the key. The rows are counted before they are sorted, so the other
+  two limits bound the sort, as they bound the making of the Python objects,
+  which comes after the deadline.
+- Of the snapshots of two databases the smaller of each limit holds, and
+  `None` is no limit.
+
+Two snapshots that share every page are found equal before any of this is
+asked. So a snapshot compared with itself gives an empty `Diff` with no time
+left, and also in a database of which every other diff is refused, such as
+one with a table of 2000 columns.
+
 ## Episodes: `forklite.env`
 
 A module for evaluating a program that writes SQL, an agent for one, against
@@ -297,7 +332,7 @@ at the same snapshot. `sql` does not say how many rows a statement changed;
 `RETURNING` gives the rows themselves. The deadline and the quota are of
 each statement, not of the episode: an episode of many statements can run
 for longer than the deadline, and the snapshots it leaves behind are in no
-count.
+count. `diff()` has the deadline and the limits as `Snapshot.diff` has them.
 
 **A checkpoint is a `Snapshot`**, the one the episode is at, and it can be
 used as any other. `rewind` takes any snapshot of the same database: one

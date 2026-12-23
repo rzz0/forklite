@@ -12,9 +12,9 @@
 //! - **SQL is held to a policy unless the caller says otherwise.** The
 //!   methods that run SQL on a pooled connection are what a program hands
 //!   SQL it did not write to. A database is therefore opened under
-//!   `Policy::DmlDdl`, and what one statement returns is bounded in rows
-//!   and in bytes. A fork is the way out: its connection is the caller's
-//!   own, under no policy and with no bound.
+//!   `Policy::DmlDdl`, and what one statement returns, or one diff, is
+//!   bounded in rows and in bytes. A fork is the way out: its connection is
+//!   the caller's own, under no policy and with no bound.
 //! - **The interpreter lock is released around SQLite.** Arguments are
 //!   copied out of Python first and results are copied back afterwards, so
 //!   no Python object is touched while it is released. The lock of a
@@ -212,14 +212,16 @@ fn opened(
 /// Python from those methods; one that returns more fails with
 /// `LimitError` and returns nothing. The bytes of a result are eight for
 /// each value and the length of each text and blob. `None` is no limit,
-/// and a `Fork` has none.
+/// and a `Fork` has none. The answer of `Snapshot.diff` is held to both
+/// limits too.
 ///
 /// `deadline` is how many seconds the SQL of one such call has, and of one
 /// transaction from its `begin` to its end, the time Python takes between
 /// its statements included. A statement that is running when the time is
 /// up, or is run after it, fails with `SqliteError` and the code
 /// `SQLITE_INTERRUPT`. It stops a statement that runs long, not a call made
-/// of short ones, and a commit is never what is stopped. `None` is no
+/// of short ones, and a commit is never what is stopped. `Snapshot.diff`
+/// has as many seconds for the whole of it. `None` is no
 /// deadline, and a `Fork` has none. A number of 2^64 nanoseconds or more,
 /// some 584 years, is refused with `ValueError`: the library does not
 /// count that far, and no deadline is said with `None`.
@@ -587,13 +589,24 @@ impl Snapshot {
     /// of the tables and not what changed in them. The answer is held in
     /// memory, every changed row of it.
     ///
+    /// It is held to `max_rows` and `max_bytes` while it is made. A row that
+    /// was deleted, inserted or updated is a row, and so is one of the
+    /// schema; the bytes are those of its key and its values, or of the four
+    /// fields of a `SchemaRow`, counted as those of a query. An answer over
+    /// either raises `LimitError`. The `deadline` is the time of the whole
+    /// comparison, the opening of its connection included, and one that is
+    /// out of time raises `SqliteError` with the code `SQLITE_INTERRUPT`.
+    /// Nothing of the answer is returned then. Of two databases with two
+    /// limits the smaller holds.
+    ///
     /// Tables are matched by name and their rows by rowid, or by primary key
     /// for a table `WITHOUT ROWID`. A table that is new, or whose `CREATE
     /// TABLE` statement is not the one it was, is given whole in `inserted`.
     /// A virtual table is not compared; its shadow tables are.
     fn diff(&self, py: Python<'_>, other: &Snapshot) -> PyResult<Diff> {
         let (first, second) = (&self.snapshot, &other.snapshot);
-        let diff = py.detach(|| first.diff(second)).map_err(Fail::Lib)?;
+        let limits = self.home.limits.least(other.home.limits);
+        let diff = py.detach(|| diff::compare(first, second, limits))?;
         Diff::new(py, diff)
     }
 

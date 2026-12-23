@@ -43,8 +43,8 @@ impl<'a> FromPyObject<'a, '_> for Sql<'a> {
     }
 }
 
-/// The most one statement may return to Python: what `max_rows` and
-/// `max_bytes` of a database say. `None` is no bound.
+/// The most one statement, or one diff, may return to Python: what
+/// `max_rows` and `max_bytes` of a database say. `None` is no bound.
 ///
 /// The bytes of a result are eight for each value, NULL included, and the
 /// length of each text and blob. That is the size of what SQLite returned,
@@ -58,38 +58,67 @@ pub(crate) struct Limits {
 impl Limits {
     /// For a connection that is the caller's own.
     pub(crate) const NONE: Limits = Limits { rows: None, bytes: None };
+
+    /// For a result made from two databases: of each limit the smaller, and
+    /// where one of the two has no bound, that of the other.
+    pub(crate) fn least(self, other: Limits) -> Limits {
+        let least = |a: Option<u64>, b: Option<u64>| a.into_iter().chain(b).min();
+        Limits { rows: least(self.rows, other.rows), bytes: least(self.bytes, other.bytes) }
+    }
 }
 
 /// What a result has so far, held to its limits.
-struct Returned {
+pub(crate) struct Returned {
     limits: Limits,
+    /// What returned it, and whose the limits are: the two ends of what the
+    /// caller is told when it is over one.
+    what: &'static str,
+    whose: &'static str,
     rows: u64,
     bytes: u64,
 }
 
 impl Returned {
+    fn by_a_statement(limits: Limits) -> Returned {
+        let (what, whose) = ("the statement returned", "this database hands to Python");
+        Returned { limits, what, whose, rows: 0, bytes: 0 }
+    }
+
+    pub(crate) fn by_a_diff(limits: Limits) -> Returned {
+        let (what, whose) = ("the diff has", "its snapshots may hand to Python");
+        Returned { limits, what, whose, rows: 0, bytes: 0 }
+    }
+
     /// One more row. It is refused before any of it is copied.
     fn row(&mut self) -> Result<(), Fail> {
         self.rows = self.rows.saturating_add(1);
         match self.limits.rows {
             Some(most) if self.rows > most => Err(Fail::Limit(format!(
-                "the statement returned more than {most} rows, the most this database hands to                  Python (max_rows)"
+                "{} more than {most} rows, the most {} (max_rows)",
+                self.what, self.whose
             ))),
             _ => Ok(()),
         }
     }
 
-    /// One more value, with `content` bytes of text or blob. It is refused
-    /// before it is copied.
-    fn value(&mut self, content: usize) -> Result<(), Fail> {
-        let content = u64::try_from(content).unwrap_or(u64::MAX);
-        self.bytes = self.bytes.saturating_add(8).saturating_add(content);
+    /// `count` more values, with `content` bytes of text and blob in them.
+    /// They are refused before they are copied.
+    fn values(&mut self, count: u64, content: u64) -> Result<(), Fail> {
+        let bytes = count.saturating_mul(8).saturating_add(content);
+        self.bytes = self.bytes.saturating_add(bytes);
         match self.limits.bytes {
             Some(most) if self.bytes > most => Err(Fail::Limit(format!(
-                "the statement returned more than {most} bytes, the most this database hands to                  Python (max_bytes)"
+                "{} more than {most} bytes, the most {} (max_bytes)",
+                self.what, self.whose
             ))),
             _ => Ok(()),
         }
+    }
+
+    /// One more row and its values, all of them at once.
+    pub(crate) fn whole_row(&mut self, values: u64, content: u64) -> Result<(), Fail> {
+        self.row()?;
+        self.values(values, content)
     }
 }
 
@@ -140,7 +169,7 @@ pub(crate) fn query(
     bind(&mut stmt, params)?;
     let mut rows = stmt.raw_query();
     let mut out = Vec::new();
-    let mut returned = Returned { limits, rows: 0, bytes: 0 };
+    let mut returned = Returned::by_a_statement(limits);
     while let Some(row) = rows.next()? {
         returned.row()?;
         // The width is read from the row and not from the statement before
@@ -151,10 +180,11 @@ pub(crate) fn query(
         let mut cells = Vec::with_capacity(width);
         for at in 0..width {
             let value = row.get_ref(at)?;
-            returned.value(match value {
+            let content = match value {
                 ValueRef::Text(bytes) | ValueRef::Blob(bytes) => bytes.len(),
                 ValueRef::Null | ValueRef::Integer(_) | ValueRef::Real(_) => 0,
-            })?;
+            };
+            returned.values(1, u64::try_from(content).unwrap_or(u64::MAX))?;
             cells.push(match value {
                 ValueRef::Null => Cell::Null,
                 ValueRef::Integer(n) => Cell::Integer(n),
