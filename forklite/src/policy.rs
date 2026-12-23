@@ -45,7 +45,9 @@ use crate::ffi::conn as raw;
 ///   functions of SQLite's that the policy refuses to a statement,
 ///   `total_changes()` for one, when a statement evaluates it. A table with
 ///   one is read as any other, but for a column that calls the function, and
-///   takes no row for which the call is made.
+///   takes no row for which the call is made. To read such a column that is
+///   stored fails with `SQLITE_ERROR`, as a statement that calls the function
+///   itself does.
 ///
 /// Both work on a fork.
 ///
