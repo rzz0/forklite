@@ -40,6 +40,7 @@ class Database:
         policy: Policy = "dml_ddl",
         max_rows: int | None = 1_000_000,
         max_bytes: int | None = 67_108_864,
+        deadline: float | None = None,
     ) -> Database: ...
     @property
     def head(self) -> Snapshot: ...
@@ -151,6 +152,7 @@ def load(
     policy: Policy = "dml_ddl",
     max_rows: int | None = 1_000_000,
     max_bytes: int | None = 67_108_864,
+    deadline: float | None = None,
 ) -> Database: ...
 def loads(
     data: bytes,
@@ -161,5 +163,6 @@ def loads(
     policy: Policy = "dml_ddl",
     max_rows: int | None = 1_000_000,
     max_bytes: int | None = 67_108_864,
+    deadline: float | None = None,
 ) -> Database: ...
 def sqlite_version() -> str: ...
