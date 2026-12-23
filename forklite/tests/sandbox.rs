@@ -1463,14 +1463,14 @@ fn in_every_call(snapshot: &Snapshot, sql: &str) -> Vec<Result<(), Error>> {
 /// module, so a table declared with `dbstat` under another name is an
 /// ordinary table to it. It is refused all the same, by the module.
 ///
-/// The caller's `on_connect` runs before the policy is in force and may have
-/// used such a table. SQLite keeps an open table on the connection, so each
-/// hook here opens one in another way, and sees what it holds.
+/// The caller's `on_connect` runs before the policy is in force. SQLite keeps
+/// a table that was opened on the connection, so each hook here tries to open
+/// one in another way.
 #[test]
 fn a_table_that_reads_pages_is_refused_whatever_its_name() {
     // The `CHECK` calls a function SQLite lets into no schema that is not
     // trusted. Such a schema is read all the same, because it is read before
-    // the trust is taken away, and that has to stay so when it is read twice.
+    // the trust is taken away.
     let image = made_elsewhere(
         "CREATE TABLE t(id INTEGER PRIMARY KEY, v CHECK (rtreedepth(x'00000000') IS NOT v));
          INSERT INTO t VALUES (1, 'a'), (2, 'b');
@@ -1487,8 +1487,8 @@ fn a_table_that_reads_pages_is_refused_whatever_its_name() {
     ];
     fn uses(sql: &'static str) -> Option<forklite::ConnectHook> {
         Some(Arc::new(move |conn| {
-            let mut stmt = conn.prepare_cached(sql)?;
-            assert!(stmt.exists([])?, "`{sql}` found nothing in the hook");
+            // Refused under a policy, which the test below holds.
+            let _ = conn.prepare_cached(sql).and_then(|mut stmt| stmt.exists([]));
             Ok(())
         }))
     }
@@ -1546,24 +1546,110 @@ fn a_table_that_reads_pages_is_refused_whatever_its_name() {
     }
 }
 
-/// Whether the schema is read again after `on_connect` goes by its text, and
-/// a statement can write the name of the module in more than one way.
+/// The module is kept from the connection before `on_connect` runs, so the
+/// hook is refused as well, however the statement that declares the table
+/// writes the name of the module. A hook that passes the error on fails the
+/// call.
 #[test]
-fn a_table_a_hook_opened_is_refused_however_its_module_is_written() {
+fn a_hook_reads_no_pages_under_a_policy() {
     for module in ["dbstat", "DBSTAT", "\"DbStat\"", "[dbstat]", "`dbstat`/* */(main)"] {
         let image = made_elsewhere(&format!(
             "CREATE TABLE t(a); INSERT INTO t VALUES (1), (2);
              CREATE VIRTUAL TABLE pages USING {module};"
         ));
+        const PAGES: &str = "SELECT name FROM pages";
         for policy in PRESETS {
-            let on_connect: forklite::ConnectHook =
-                Arc::new(|conn| conn.execute_batch("SELECT name FROM pages"));
-            let on_connect = Some(on_connect);
-            let (_db, base) =
-                imported(&image, Options { policy, on_connect, ..Options::default() });
-            assert_eq!(base.read(count).unwrap(), 2, "{module}, {policy:?}");
-            for said in in_every_call(&base, "SELECT name FROM pages") {
-                assert!(said.as_ref().is_err_and(is_refusal), "{module}, {policy:?}: {said:?}");
+            for passes_on in [false, true] {
+                let what = format!("{module}, {policy:?}, passes the error on: {passes_on}");
+                let on_connect: forklite::ConnectHook = Arc::new(move |conn| {
+                    let said = conn.execute_batch("SELECT name FROM pages");
+                    if passes_on { said } else { Ok(()) }
+                });
+                let opts = Options { on_connect: Some(on_connect), ..Options::default() };
+                let (_db, base) = imported(&image, Options { policy, ..opts.clone() });
+                let read = base.read(count);
+                if passes_on {
+                    let why = read.expect_err(&what);
+                    assert!(is_refusal(&why), "{what}: {why}");
+                    assert!(why.to_string().contains("dbstat"), "{what}: {why}");
+                } else {
+                    assert_eq!(read.unwrap(), 2, "{what}");
+                    for said in in_every_call(&base, "SELECT name FROM pages") {
+                        assert!(said.as_ref().is_err_and(is_refusal), "{what}: {said:?}");
+                    }
+                }
+                // A fork has no policy, and neither has its hook.
+                assert!(!rows_of(base.fork().unwrap().conn(), PAGES).unwrap().is_empty(), "{what}");
+                let (_db, trusted) = imported(&image, opts);
+                assert_eq!(trusted.read(count).unwrap(), 2, "{what}");
+            }
+        }
+    }
+}
+
+/// A host that does not trust its SQL sets limits in `on_connect`, those
+/// <https://www.sqlite.org/security.html> gives among them. They are for the
+/// SQL of the calls. A schema that was there before is served as it is with
+/// no policy, also when it is longer or wider than a statement may be, and
+/// when it has the name of the module in it.
+#[test]
+fn a_limit_of_the_hook_does_not_keep_a_policy_from_a_connection() {
+    let columns: String = (0..120).map(|n| format!(", c{n} INTEGER")).collect();
+    let terms: Vec<String> = (0..12).map(|n| format!("dbstatus = 'v{n}'")).collect();
+    let schemas = [
+        ("a long statement", format!("CREATE TABLE t(a{columns})")),
+        ("a long statement, dbstat", format!("CREATE TABLE t(a, dbstatus{columns})")),
+        (
+            "a deep CHECK, dbstat",
+            format!("CREATE TABLE t(a, dbstatus CHECK ({}))", terms.join(" OR ")),
+        ),
+        (
+            "a table of pages",
+            format!("CREATE TABLE t(a{columns}); CREATE VIRTUAL TABLE pages USING dbstat"),
+        ),
+    ];
+    let limits: [(&str, &[(Limit, i32)]); 3] = [
+        ("the length of a value", &[(Limit::SQLITE_LIMIT_LENGTH, 1000)]),
+        ("the length of a statement", &[(Limit::SQLITE_LIMIT_SQL_LENGTH, 100)]),
+        (
+            "those SQLite recommends",
+            &[
+                (Limit::SQLITE_LIMIT_LENGTH, 1_000_000),
+                (Limit::SQLITE_LIMIT_SQL_LENGTH, 100_000),
+                (Limit::SQLITE_LIMIT_COLUMN, 100),
+                (Limit::SQLITE_LIMIT_EXPR_DEPTH, 10),
+                (Limit::SQLITE_LIMIT_COMPOUND_SELECT, 3),
+                (Limit::SQLITE_LIMIT_VDBE_OP, 25_000),
+                (Limit::SQLITE_LIMIT_FUNCTION_ARG, 8),
+                (Limit::SQLITE_LIMIT_ATTACHED, 0),
+                (Limit::SQLITE_LIMIT_LIKE_PATTERN_LENGTH, 50),
+                (Limit::SQLITE_LIMIT_VARIABLE_NUMBER, 10),
+                (Limit::SQLITE_LIMIT_TRIGGER_DEPTH, 10),
+            ],
+        ),
+    ];
+    for (shape, schema) in &schemas {
+        let image = made_elsewhere(&format!("{schema}; INSERT INTO t(a) VALUES (1), (2);"));
+        for (which, limits) in limits {
+            let on_connect: forklite::ConnectHook = Arc::new(move |conn| {
+                for &(limit, most) in limits {
+                    conn.set_limit(limit, most)?;
+                }
+                Ok(())
+            });
+            for policy in [Policy::Trusted].into_iter().chain(PRESETS) {
+                let what = format!("{shape}, {which}, {policy:?}");
+                let opts =
+                    Options { policy, on_connect: Some(on_connect.clone()), ..Options::default() };
+                let (_db, base) = imported(&image, opts);
+                for said in in_every_call(&base, "SELECT a FROM t") {
+                    assert!(said.is_ok(), "{what}: {said:?}");
+                }
+                if policy != Policy::Trusted && schema.contains("pages") {
+                    for said in in_every_call(&base, "SELECT name FROM pages") {
+                        assert!(said.as_ref().is_err_and(is_refusal), "{what}: {said:?}");
+                    }
+                }
             }
         }
     }
