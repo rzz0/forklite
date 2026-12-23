@@ -386,10 +386,11 @@ pub struct Options {
     /// pooled call on a connection that has either fails with SQLite's
     /// `SQLITE_MISUSE`.
     ///
-    /// What the policy keeps from a schema, the module `dbstat` and eight
-    /// functions of SQLite's, is replaced on the connection after
-    /// `on_connect`. A function the hook registered under one of those
-    /// names, with as many arguments, is replaced too; any other stays.
+    /// What the policy keeps from a schema is replaced on the connection:
+    /// the module `dbstat` before `on_connect`, which cannot read such a
+    /// table either, and eight functions of SQLite's after it. A function
+    /// the hook registered under one of those names, with as many
+    /// arguments, is replaced too; any other stays.
     ///
     /// Not part of the stable API.
     #[doc(hidden)]
@@ -789,9 +790,13 @@ fn length_in_header(image: &[u8]) -> Option<u64> {
 /// Opens a connection on `table`. With a `slot` the connection is one whose
 /// calls have a page quota: it is opened on the VFS of the slot, and its
 /// files, the temporary ones included, charge to the budget of the slot.
+/// `policy` is the one the connection will carry, which `Snapshot::fork`
+/// and the like do not take from `opts`. All it does here is keep a module
+/// from the connection before the caller's `on_connect` runs.
 fn open_connection(
     table: PageTable,
     opts: &Options,
+    policy: Policy,
     slot: Option<&vfs::Slot>,
 ) -> Result<(Connection, Arc<ForkFile>, u64), Error> {
     let _probe = probe::span(Phase::Open);
@@ -830,6 +835,7 @@ fn open_connection(
         if slot.is_some() { "FILE" } else { "MEMORY" },
         opts.cache_pages
     ))?;
+    policy.refuse_page_tables(&conn)?;
     if let Some(hook) = &opts.on_connect {
         hook(&conn)?;
         // The hook is the caller's, and so is the setting, but for a
@@ -1132,7 +1138,8 @@ impl Shared {
         snapshot: &Snapshot,
         slot: Option<&vfs::Slot>,
     ) -> Result<(Connection, Arc<ForkFile>, Own, Clock), Error> {
-        let (mut conn, file, _) = open_connection(snapshot.table.clone(), &self.opts, slot)?;
+        let (mut conn, file, _) =
+            open_connection(snapshot.table.clone(), &self.opts, self.opts.policy, slot)?;
         // From here on SQLite asks the policy about every statement it
         // compiles on this connection, but for those the library says are
         // its own. What `open_connection` ran, the caller's `on_connect`
@@ -1141,12 +1148,11 @@ impl Shared {
         let policy = self.opts.policy;
         if policy.asks() {
             // An authorizer the hook set is replaced below, and until then it
-            // would answer for the statements the library runs here: it
-            // could refuse them, or hide from them what they look for.
+            // would answer for the look at what the hook left.
             conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
             refuse_what_the_hook_left(&conn)?;
         }
-        policy.harden(&conn, self.opts.on_connect.is_some())?;
+        policy.harden(&conn)?;
         // A quota refuses savepoints, and it does under a policy that asks
         // nothing else too.
         let bounded = slot.is_some();
@@ -1330,7 +1336,8 @@ impl Db {
         let pool = Pool::new(opts.pool_size);
         let schema_id = match opts.experiment().schema_identity {
             SchemaIdentity::ContentHash => {
-                let (conn, _file, _id) = open_connection(table.clone(), &opts, None)?;
+                let (conn, _file, _id) =
+                    open_connection(table.clone(), &opts, Policy::Trusted, None)?;
                 schema_hash(&conn)?
             }
             identity if identity.rewrites_cookie() && table.size() >= 100 => {
@@ -1432,7 +1439,8 @@ impl Snapshot {
     /// For one unit of work, [`Snapshot::apply`] is faster because it reuses
     /// connections.
     pub fn fork(&self) -> Result<Fork, Error> {
-        let (conn, file, id) = open_connection(self.table.clone(), &self.shared.opts, None)?;
+        let (conn, file, id) =
+            open_connection(self.table.clone(), &self.shared.opts, Policy::Trusted, None)?;
         LIVE_FORKS.fetch_add(1, Ordering::Relaxed);
         Ok(Fork {
             conn,
@@ -1579,7 +1587,8 @@ impl Snapshot {
         if self.table.size() == other.table.size() && self.table.shares_every_page(&other.table) {
             return Ok(Diff::default());
         }
-        let (conn, _first, _) = open_connection(self.table.clone(), &self.shared.opts, None)?;
+        let (conn, _first, _) =
+            open_connection(self.table.clone(), &self.shared.opts, Policy::Trusted, None)?;
         // The second snapshot is a file of its own under a name that the
         // attach takes, as the open of a connection takes its name.
         let (id, name) = vfs::publish(ForkFile::new(other.table.clone()));

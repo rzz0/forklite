@@ -16,7 +16,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use rusqlite::config::DbConfig;
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::limits::Limit;
-use rusqlite::types::ValueRef;
 use rusqlite::{Connection, Result, ffi};
 
 use crate::ffi::conn as raw;
@@ -112,19 +111,34 @@ impl Policy {
         self.grants().is_some()
     }
 
+    /// Keeps the module `dbstat` from a connection that will carry this
+    /// policy. It is for a connection on which nothing of the caller's has
+    /// run: SQLite opens a virtual table when a statement first uses it, and
+    /// an open one keeps the module it was opened with. So the caller's
+    /// `on_connect` reads no such table either.
+    ///
+    /// The other way, to look after the hook for tables it opened and have
+    /// SQLite read the schema again, leaves the look and the reading to the
+    /// limits, the functions and the handlers the hook set. They can fail on
+    /// a schema that every other call reads.
+    pub(crate) fn refuse_page_tables(self, conn: &Connection) -> Result<()> {
+        if self.asks() {
+            replaced(raw::refuse_module(conn, c"dbstat", WHY_NOT_PAGES))
+        } else {
+            Ok(())
+        }
+    }
+
     /// Sets what SQLite itself offers against SQL that is not trusted, on a
     /// connection that will carry this policy. Each setting is a second
     /// line behind an answer of the authorizer, or covers what the
     /// authorizer is not asked about. It runs after the caller's
-    /// `on_connect`, so these are the settings the connection has. `hooked`
-    /// says whether there was one.
-    pub(crate) fn harden(self, conn: &Connection, hooked: bool) -> Result<()> {
+    /// `on_connect`, so these are the settings the connection has.
+    pub(crate) fn harden(self, conn: &Connection) -> Result<()> {
         if !self.asks() {
             return Ok(());
         }
-        // Before trusted schema goes off below: it may have SQLite read the
-        // schema again.
-        refuse_what_a_schema_uses(conn, hooked)?;
+        refuse_what_a_schema_uses(conn)?;
         // No write to a shadow table of a virtual table or to the schema
         // table, by a statement that is otherwise an ordinary write, and no
         // `PRAGMA writable_schema`.
@@ -485,27 +499,15 @@ const WHY_NOT_PAGES: &CStr = c"not authorized to use module: dbstat: the table r
 ///
 /// It replaces what the caller's `on_connect` registered under these names
 /// too. The policy refuses the names to a statement whoever registered them,
-/// and a schema gets the same answer.
-fn refuse_what_a_schema_uses(conn: &Connection, hooked: bool) -> Result<()> {
+/// and a schema gets the same answer. The module of SQLite's was gone before
+/// the hook ran ([`Policy::refuse_page_tables`]); one the hook registered
+/// under its name serves the tables the hook opened with it, and no other.
+fn refuse_what_a_schema_uses(conn: &Connection) -> Result<()> {
     for function in INNOCUOUS {
         let Innocuous { name, arguments, deterministic, why } = function;
         replaced(raw::refuse_function(conn, name, *arguments, *deterministic, why))?;
     }
-    replaced(raw::refuse_module(conn, c"dbstat", WHY_NOT_PAGES))?;
-    // SQLite opens a virtual table when a statement first uses it, and an
-    // open one keeps the module it was opened with. The library has used
-    // none by now, and the caller's `on_connect` may have. Reading the
-    // schema again closes them. It costs as much as the first reading did,
-    // so it is for a schema that has such a table.
-    if hooked && names_dbstat(conn)? {
-        // As it was read when the connection was opened: with trusted schema
-        // off SQLite refuses the whole of a schema in which a `CHECK` calls
-        // a function that is not innocuous. The statement after the pragma
-        // is what reads it.
-        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, true)?;
-        conn.execute_batch("PRAGMA writable_schema=RESET; SELECT 1 FROM sqlite_schema LIMIT 1")?;
-    }
-    Ok(())
+    replaced(raw::refuse_module(conn, c"dbstat", WHY_NOT_PAGES))
 }
 
 /// The result of a replacement. SQLite makes none while a statement of the
@@ -521,25 +523,6 @@ fn replaced(rc: c_int) -> Result<()> {
             .to_owned()
     });
     Err(rusqlite::Error::SqliteFailure(ffi::Error::new(rc), why))
-}
-
-/// Whether the schema of `conn` may have a table declared with the module
-/// `dbstat`: the statement that declares one has the name in it, in any
-/// case. Others may have it too.
-///
-/// The name is looked for here and not in SQL, because a function of SQL is
-/// whatever the caller's `on_connect` registered under its name.
-fn names_dbstat(conn: &Connection) -> Result<bool> {
-    let mut statement = conn.prepare("SELECT sql FROM sqlite_schema")?;
-    let mut rows = statement.query([])?;
-    while let Some(row) = rows.next()? {
-        if let ValueRef::Text(sql) | ValueRef::Blob(sql) = row.get_ref(0)?
-            && sql.windows(b"dbstat".len()).any(|word| word.eq_ignore_ascii_case(b"dbstat"))
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 /// SQLite says of the names it passes that their case is arbitrary.
