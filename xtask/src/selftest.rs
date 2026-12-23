@@ -87,6 +87,8 @@ const GATE_NEEDS: &[&str] =
     &["cargo", "test", "-p", "xtask", "--locked", "the_gate_needs_every_other_job"];
 const LABEL_EVENTS: &[&str] =
     &["cargo", "test", "-p", "xtask", "--locked", "a_label_starts_the_guard_and_nothing_else"];
+const MACOS_WHEEL: &[&str] =
+    &["cargo", "test", "-p", "xtask", "--locked", "no_macos_wheel_is_built_for_a_pull_request"];
 const RULESET_RECORD: &[&str] = &[
     "cargo",
     "test",
@@ -359,6 +361,14 @@ pub const CASES: &[Case] = &[
         Plant::Replace("\"context\": \"guard\"", "\"context\": \"gate\""),
         RULESET_RECORD,
         &["the_ruleset_on_record_requires_the_gate_and_the_guard ... FAILED"],
+    ),
+    // What a pull request does not wait for and is not marked by.
+    case(
+        "a macOS wheel built for a pull request again",
+        ".github/workflows/wheels.yml",
+        Plant::Replace("&& 'macos-arm64' || 'none'", "&& 'none' || 'none'"),
+        MACOS_WHEEL,
+        &["no_macos_wheel_is_built_for_a_pull_request ... FAILED"],
     ),
     // The guard of pull requests: what waits for the owner.
     case(
