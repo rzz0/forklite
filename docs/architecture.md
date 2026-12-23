@@ -31,9 +31,13 @@ reference-counted pointer.
 - Two tables can be asked which pages they do not share
   (`PageTable::changed_pages`). The walk compares pointers and does not look
   into a subtree both tables hold, so it costs what was written since the
-  two were one, not the size of the file. A page written back to the bytes
-  it had is still listed: the answer is "written", which includes every
-  page whose bytes differ.
+  two were one, not the size of the file. Every page whose bytes differ is
+  listed, and a listed page may hold the same bytes in both: a write copies
+  a shared page whatever it writes. Only under a page quota does a write of
+  the bytes that are there leave the page shared. Whether any page is not
+  shared is the same walk, ended at the first one. A page is 4 KiB here,
+  whatever page size the database has, and the lengths of the two files are
+  not compared.
 - The height grows with the file: three levels cover 128 MiB, four cover
   4 GiB. The maximum is 2^27 pages, 512 GiB.
 
@@ -45,8 +49,11 @@ against a plain vector and by Miri. The choice of 32 slots is measured in
 
 `forklite/src/ffi/vfs.rs`. A `sqlite3_vfs` written by hand over
 `libsqlite3-sys`, registered under the name `forklite`. Each fork has one
-file, named after its id, backed by its page table. The page size is fixed at
-4096. Locks are tracked in memory. There is no journal file and no WAL:
+file, named after its id, backed by its page table. SQLite gives a new
+database pages of 4096 bytes, its default and the size of a page of the
+tree. An imported file, or `PRAGMA page_size` and a `VACUUM` on a fork, can
+bring another size: the tree keeps the bytes in pages of 4 KiB all the same.
+Locks are tracked in memory. There is no journal file and no WAL:
 connections run with `journal_mode=MEMORY`, `synchronous=OFF` and
 `temp_store=MEMORY`.
 
@@ -72,17 +79,19 @@ why.
 
 `Snapshot::diff` says what differs between two snapshots: the rows of
 `sqlite_schema`, and for each table the rows inserted, deleted and updated,
-by key (`forklite/src/diff.rs`). Two snapshots that share every page hold
-the same bytes, which `PageTable::changed_pages` finds out at a cost that
-follows what was written since they were one version; the answer is then
-empty and SQLite is not asked. Otherwise it opens a connection of its own on the
-first snapshot, attaches the second to it as a second file of the VFS, and
-compares table with table in SQL, so SQLite does the reading and the cost
-follows the size of the tables. A table with a rowid is compared by rowid
-and a table without one by its primary key, as SQLite's `sqldiff` does
-unless told otherwise; tables are matched by name, and one that is new or
-whose statement changed is given whole. It is hidden from the documentation
-and not part of the stable API.
+by key (`forklite/src/diff.rs`). Two snapshots of one length that share
+every page hold the same bytes. The walk of their page trees finds that out
+at a cost that follows what was written since they were one version; the
+answer is then empty and SQLite is not asked. The walk ends at the first
+page they do not share. That a page is not shared does not say that a row
+differs, so the rows are what is compared next: `diff` opens a connection of
+its own on the first snapshot, attaches the second to it as a second file of
+the VFS, and compares table with table in SQL, so SQLite does the reading
+and the cost follows the size of the tables. A table with a rowid is
+compared by rowid and a table without one by its primary key, as SQLite's
+`sqldiff` does unless told otherwise; tables are matched by name, and one
+that is new or whose statement changed is given whole. It is hidden from the
+documentation and not part of the stable API.
 
 In a search, a tree node is a `Snapshot`. Expanding a node is
 `snapshot.apply(..)`, pruning is dropping it, and choosing the winner is
@@ -371,7 +380,7 @@ Measured on a table of 4,000 rows in 269 pages (`tests/quota.rs`):
 | `tests/model.rs` | random lists of the public operations against the same twins: `apply` that succeeds and that fails, `read` that writes and leaves its connection dirty, forks kept open with transactions left open on them, snapshots and forks of forks, `promote`, `compare_and_promote`, export and import, and transactions handed out by `Snapshot::begin`: kept open across other operations, ended by their own statements, committed, abandoned, and two at once on one snapshot that each change the schema, as two forks do too. A failure shrinks to the operations that cause it and its seed is recorded in `proptest-regressions/model.txt`. 256 cases, 16 in the quick verification |
 | `tests/model_concurrent.rs` | eight threads, each deriving children from shared snapshots through `apply` and through forks and checking them, and the parent again, against its own copy of a twin; the first turns all on one snapshot, with pools of 0, 1, 3 and 16 connections; then the same run on the library with a mechanism taken away, which has to fail. Runs under ThreadSanitizer in CI |
 | `tests/faults.rs` | the cases of `tests/model.rs`, drawn from a fixed seed, on the library with one mechanism taken away at a time: the cache reset, the schema identity, the clean-connection check, the rowid reset, the unbinding of an idle connection, the `expected` of `compare_and_promote`, the new schema id after a schema change in `apply` and in a fork, the refusal to freeze a fork in a write transaction. Each must fail within a fixed number of cases, and with nothing taken away the same cases pass |
-| `tests/cost.rs` | what operations cost, on counters and at two database sizes with the same bounds: a head, a clone and a fork allocate nothing; a read leaves nothing behind; a one-row step costs at most two pages and two paths of the page tree, a ten-row step eleven; a read 300 steps from the base reads the pages a read one step from it does; a thousand steps and reads open no connection, and neither do a thousand transactions that were handed out, committed or abandoned; a schema change opens one; a diff of a snapshot with itself, with a clone or with what a transaction that wrote nothing gave opens no connection and reads no page, and a diff of two snapshots that differ opens one and leaves nothing; a thousand live snapshots cost what they changed and nothing once dropped. With connections opened on every call, or left bound while idle, or with an abandoned transaction that is not rolled back, it fails. Needs the cargo feature `probe` |
+| `tests/cost.rs` | what operations cost, on counters and at two database sizes with the same bounds: a head, a clone and a fork allocate nothing; a read leaves nothing behind; a one-row step costs at most two pages and two paths of the page tree, a ten-row step eleven; a read 300 steps from the base reads the pages a read one step from it does; a thousand steps and reads open no connection, and neither do a thousand transactions that were handed out, committed or abandoned; a schema change opens one; a diff of a snapshot with itself, with a clone or with what a transaction that wrote nothing gave opens no connection and reads no page, and a diff of two snapshots that differ opens one and leaves nothing; a diff of two snapshots with most pages rewritten and no row changed is empty, and looks into the nodes of the page trees on the way to the first page and no other; a thousand live snapshots cost what they changed and nothing once dropped. With connections opened on every call, or left bound while idle, or with an abandoned transaction that is not rolled back, it fails. Needs the cargo feature `probe` |
 | `tests/diff.rs` | `Snapshot::diff` on pairs of snapshots of random trees, a parent and its child and any two, against two things that do not share its code: the diff applied to a stock copy of the first snapshot's twin gives what the second's twin holds, schema and rows and rowids, and back; and the twins compared by `EXCEPT` in stock SQLite give the same rows and keys. The trees start from tables of the three shapes with rows and grow by the SQL of `tests/common/mod.rs`, with `VACUUM` now and then. Cases written by hand for what that SQL does not write: a value that changed type, case under a collation, or to `NULL`; names that need quotes; a column called `rowid`; a table that hides its rowid, which is refused. 64 trees in the long run |
 | `tests/diff_wide.rs` | `Snapshot::diff` on tables as wide as SQLite makes them, where a condition with a term for each column is an expression deeper than SQLite prepares unless its terms are joined half with half: tables of 498 to 1999 columns with a rowid and with a key of one column, and of 496 to 1000 columns that are all in the key, each left alone while another table changes, then with a row inserted, one deleted, and two changed in the last column, in value and in type alone. The rows the diff has to give are written out, and the diff applied to a stock database that ran the statements of the first snapshot gives what one that ran those of the second holds, and back. A wide table that is new is given whole. Then narrow tables of every width up to 33, with a row for each column that differs from another in that column alone, and the same for the columns of a key, so that a condition wrong in one part gives a wrong answer. With the terms joined as a chain it fails from 499 columns and from a key of 497. The two things a diff does not answer are held to an error and to nothing left broken: a table whose key and columns are more than the 2000 values SQLite gives a row, a rowid with 2000 columns or 1001 columns all in the key, fails every diff that compares it with SQLite's `too many columns in result set`, after which the snapshots read and are written to as before and a diff that compares no such table answers; and text that is not UTF-8 fails a diff that has to give it, in a row or in a key, and no other. With such text read as replacement characters, or a query SQLite does not prepare taken for one with no rows, it fails |
 | `tests/sandbox.rs` | the policy against a table of its own: every action code of the bundled `sqlite3.h`, every function and every pragma of the engine has a line, or the test fails; each statement of the table asks stock SQLite about the action its line names; each runs under every preset and is refused exactly where its line says, virtual tables, renames, triggers and tables of SQLite's own included. `apply` and `begin` work under every preset and a statement cannot end their transaction; thirty-odd calls, refused ones among them, open one connection and discard none; the settings behind the authorizer are read back, also after an `on_connect` that unset them. With the authorizer taken away the table fails and the settings still stop a write under `ReadOnly` and an attach under every preset. With a deadline, a statement that never ends is stopped within its budget in `read`, `apply` and `begin`, the call that follows has its own time on the same connection, and two thousand rounds of calls with a budget of nothing lose no connection, which they do if the library's own statements are held to the clock. Every statement of the table runs again through `read`, `apply` and a transaction from `begin` that is committed, rolled back and dropped, beside a stock database that is given what the policy let through: what a call gives equals it, a refusal leaves no trace, the snapshot the calls were made on and the next pooled read of it do not change, and no connection is closed but that of a `read` that changed the schema or left a savepoint open |
@@ -379,7 +388,7 @@ Measured on a table of 4,000 rows in 269 pages (`tests/quota.rs`):
 | `tests/escape.rs` | a recorder in the place of every VFS of the platform, the default first, that opens, deletes and loads nothing and writes down what it was asked for. On a database with no policy an `ATTACH` or a `VACUUM INTO` through a VFS of the platform and the load of an extension are recorded; under every preset nothing is, for those and for every other way SQL has to a file or to code, on a connection whose `on_connect` turned extension loading on; and with no policy the library's own work, temporary files and `VACUUM` included, leaves the record empty. With the authorizer taken away the record stays empty under every preset as well, which it does not if extension loading is left as `on_connect` set it |
 | `tests/schema_reuse.rs` | trees of branches whose schemas diverge, compared node by node with independent copies: statement results, schema rows, table contents, `PRAGMA integrity_check`; pools of 0, 1 and 16 |
 | `tests/pool.rs`, `promotion.rs`, `stress.rs`, `leak.rs`, `smoke.rs` | pool rules, head promotion, 12-thread stress, live-object counters back to zero, API basics |
-| unit tests in `page_table.rs` | the tree against a plain vector model, with every page whose bytes differ between two files among the pages `changed_pages` lists; how many nodes that walk looks into, counted; also run under Miri, the random cases fewer and shorter there |
+| unit tests in `page_table.rs` | the tree against a plain vector model, with every page whose bytes differ between two files among the pages `changed_pages` lists; whether two tables share every page, and how many they do not, against that list; how many nodes each of the three looks into, counted; also run under Miri, the random cases fewer and shorter there |
 | `tests/page_table_model.rs` | the page table against a model that stores only the pages that exist and counts who holds each: offsets up to the 512 GiB limit and past it, the sizes at which the tree gains a level, `live_pages` and `stats` after every operation, the counters falling by what `stats` said when a table is dropped, `ptr_eq`, `changed_pages` of every two tables against the pages the two models do not share, an emptied file that keeps only its root, reads into a buffer that is not zero |
 | unit tests in `ffi/vfs.rs` | every callback of the VFS called the way SQLite calls it, on a buffer the size of its file handle and with no SQLite: open by name and without one, names nobody published, reads past the end, negative amounts, truncation, lock levels, the forged version read, close twice, the callbacks that forward to the platform's VFS. Run under Miri, whose leak check holds `xClose` to releasing what `xOpen` took |
 | README examples | compiled and run as documentation tests |

@@ -221,12 +221,12 @@ interleaving. It runs in every `cargo test`, and under ThreadSanitizer in CI
 (`cargo xtask tsan`, Linux only).
 
 `tests/cost.rs` checks what operations cost on counters, not on a clock:
-pages and tree nodes alive, connections opened, pages read through the VFS.
-The last two are counted only with the cargo feature `probe`, so a plain
-`cargo test` leaves the file out and the full verification runs it in a step
-of its own. A change that makes an operation cost more than its bound fails
-there with the number it reached; raise a bound only with the reason in the
-pull request.
+pages and tree nodes alive, connections opened, pages read through the VFS,
+nodes a walk of two page trees looks into. The last three are counted only
+with the cargo feature `probe`, so a plain `cargo test` leaves the file out
+and the full verification runs it in a step of its own. A change that makes
+an operation cost more than its bound fails there with the number it
+reached; raise a bound only with the reason in the pull request.
 
 ## Changes to connection reuse
 

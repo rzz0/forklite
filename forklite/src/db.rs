@@ -1557,9 +1557,7 @@ impl Snapshot {
     /// Not part of the stable API.
     #[doc(hidden)]
     pub fn diff(&self, other: &Snapshot) -> Result<Diff, Error> {
-        if self.table.size() == other.table.size()
-            && self.table.changed_pages(&other.table).is_empty()
-        {
+        if self.table.size() == other.table.size() && self.table.shares_every_page(&other.table) {
             return Ok(Diff::default());
         }
         let (conn, _first, _) = open_connection(self.table.clone(), &self.shared.opts, None)?;

@@ -1,5 +1,6 @@
-//! Phase timers for the cost study. They exist only with the `probe` cargo
-//! feature; without it every call compiles to nothing.
+//! Phase timers for the cost study, and a count of the nodes a walk of two
+//! page trees looks into. They exist only with the `probe` cargo feature, the
+//! count in the unit tests too; without it every call compiles to nothing.
 
 /// A part of one `apply` or `read`. `VfsRead` and `VfsWrite` are nested
 /// inside the others: they are "of which" figures, not extra time.
@@ -125,3 +126,22 @@ mod off {
 
 #[cfg(not(feature = "probe"))]
 pub use off::{Span, span, take};
+
+#[cfg(any(test, feature = "probe"))]
+thread_local! {
+    static NODES_WALKED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts one node that a walk of two page trees looked into, on this
+/// thread. A node both trees have at one place is one.
+pub(crate) fn node_walked() {
+    #[cfg(any(test, feature = "probe"))]
+    NODES_WALKED.with(|nodes| nodes.set(nodes.get().saturating_add(1)));
+}
+
+/// The nodes counted on this thread since the last call. What a walk costs
+/// is in no answer it gives, so the tests that bound it read this.
+#[cfg(any(test, feature = "probe"))]
+pub fn take_nodes_walked() -> u64 {
+    NODES_WALKED.with(|nodes| nodes.replace(0))
+}
