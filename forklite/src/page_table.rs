@@ -1210,6 +1210,27 @@ mod tests {
     }
 
     #[test]
+    fn a_cut_inside_the_last_page_a_tree_has_room_for_copies_nothing() {
+        // Found by cargo-mutants: with `<=` for `<` in `truncate`, a file
+        // that needs every page its tree has room for is cut as if some
+        // had to go. None has, and the root was copied when another table
+        // held it. Random sizes meet this in most runs and not in all.
+        // The last page is a hole: one that is there has its tail zeroed,
+        // which copies the way to it. Six levels hold more than a file can.
+        for levels in 1..=5 {
+            let full = (1u64 << (levels * FANOUT_BITS)) * P;
+            let mut a = PageTable::new();
+            a.write_at(0, &[1]).unwrap();
+            a.truncate(full).unwrap();
+            let mut b = a.clone();
+            b.truncate(full - 10).unwrap();
+            assert_eq!(b.size(), full - 10);
+            assert!(b.root.ptr_eq(&a.root), "{levels} levels: the root was copied");
+            assert_eq!(b.stats().unique_nodes, 0, "{levels} levels");
+        }
+    }
+
+    #[test]
     fn an_offset_is_a_granule_and_a_place_inside_it() {
         // Found by cargo-mutants: with `+` for `%` in `ByteOffset::within`
         // the place is past the end of the granule, and a read or a write
