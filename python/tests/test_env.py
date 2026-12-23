@@ -491,6 +491,21 @@ def test_an_environment_that_opens_its_database_gives_it_a_deadline_a_policy_and
             open_(unknown=1)
 
 
+def test_a_subclass_opens_an_environment_of_its_own_class(tmp_path):
+    class Named(Environment):
+        """Has something of its own, so it is told from its parent."""
+
+        __slots__ = ("name",)
+
+    path = tmp_path / "base.db"
+    path.write_bytes(IMAGE)
+    for env in (Named.load(path), Named.loads(IMAGE)):
+        assert type(env) is Named
+        env.name = "mine"
+        assert env.episode().environment is env
+    assert type(Environment.loads(IMAGE)) is Environment
+
+
 def keywords(callable_):
     return {
         parameter.name: parameter.default

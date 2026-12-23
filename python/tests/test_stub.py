@@ -153,6 +153,25 @@ def test_every_class_has_the_members_the_stub_gives_it(name):
     assert seen > at_least
 
 
+def test_a_method_of_a_class_says_it_makes_one_of_that_class():
+    # Each is a way to make one, and calls the class it is called on. With
+    # the name of the class in place of `Self`, what a subclass makes would
+    # be taken for one of the class it came from.
+    made = {}
+    for module, file, *_ in MODULES.values():
+        for name, node in defined(stub(file).body).items():
+            if not isinstance(node, ast.ClassDef):
+                continue
+            for member, member_node in defined(node.body).items():
+                marks = getattr(member_node, "decorator_list", [])
+                if any(isinstance(d, ast.Name) and d.id == "classmethod" for d in marks):
+                    made[f"{module.__name__}.{name}.{member}"] = ast.unparse(member_node.returns)
+    assert made == {
+        "forklite.env.Environment.load": "Self",
+        "forklite.env.Environment.loads": "Self",
+    }
+
+
 @EACH
 def test_every_function_takes_what_the_stub_says(name):
     module, file, _, _, functions = MODULES[name]
