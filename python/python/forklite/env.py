@@ -214,13 +214,14 @@ class Environment:
         each, in the order of the items. An exception a call raises is the
         outcome of its item, and the other calls go on.
 
-        Without `workers` there are as many threads as `run` has. The items
-        are drawn, and the episodes made with `self.episode()`, on the thread
-        that called `map`, one item at a time, and the threads take them in
-        their order. At most twice as many items as there are threads are
-        drawn and not over, `on_outcome` included: one under way on each
-        thread and one ready for it. A slow call keeps its thread and holds
-        nothing else.
+        Without `workers` there are as many threads as `run` has. They are
+        started as calls begin, so that `n` items start `n + 1` at most. The
+        items are drawn, and the episodes made with `self.episode()`, on the
+        thread that called `map`, one item at a time, and the threads take them
+        in their order. At most twice as many items as there are threads are
+        drawn and not over, `on_outcome` included: one under way on each thread
+        and one ready for it. A slow call keeps its thread and holds nothing
+        else.
 
         `on_outcome(outcome, item, index, episode)` is called for each
         outcome when its call ends, on the thread that ran it and before that
@@ -232,17 +233,20 @@ class Environment:
         items that were drawn and had no call, at most twice as many as there
         are threads, are not given back to the iterator, here and below.
 
-        What stops the calls in the same way and is raised when those that
-        had begun are over: an error of `items`, of `self.episode()` or of
-        `on_outcome`, the `RuntimeError` of a thread that cannot be started,
-        an exception of a call that is not an `Exception`, such as
-        `SystemExit`, and an interrupt. If there are several, one that is not
-        an `Exception` is raised before one that is, and then the first. The
-        outcomes so far are its attribute `outcomes`: a list in the order of
-        the items with a place for each call that had begun, and `None` in
-        the place of a call that ended with no outcome, by an exception that
-        is not an `Exception`. An error that comes before the first item is
-        asked for has no `outcomes`.
+        What stops the calls in the same way and is raised when those that had
+        begun are over: an error of `items`, of `self.episode()`, of
+        `on_outcome` or of `cancel.is_set()`, the `RuntimeError` of a thread
+        that cannot be started or ends as it begins, an exception of a call
+        that is not an `Exception`, such as `SystemExit`, and an interrupt. An
+        exception that another thread sends to one of these, as packages that
+        limit the time of a call do, is one of the call if it comes in time,
+        and stops the calls and is raised if it comes when the call is over. If
+        there are several, one that is not an `Exception` is raised before one
+        that is, and then the first. The outcomes so far are its attribute
+        `outcomes`: a list in the order of the items with a place for each call
+        that had begun, and `None` in the place of a call that ended with no
+        outcome, by an exception that is not an `Exception`. An error that
+        comes before the first item is asked for has no `outcomes`.
 
         Another interrupt that follows does not cut the wait short, unless it
         comes in the few steps in which `map` puts an interrupt away: then it
@@ -254,8 +258,10 @@ class Environment:
 
         An outcome holds the type, the message and the formatted text of an
         exception, and the exception loses its traceback, wherever else it is
-        stored: one that many calls raise would gather the frames of them
-        all. With `keep_exceptions` the outcome holds the exception as well,
+        stored, and so do its cause, its context and those of a group: one that
+        many calls raise would gather the frames of them all. If two threads
+        raise the same one at once, the text of either can have lines of the
+        other. With `keep_exceptions` the outcome holds the exception as well,
         and so the frames of its traceback and what is in them, the episode
         among it.
         """
@@ -278,23 +284,32 @@ class Environment:
         most = 2 * workers
         items = iter(items)
 
-        # An interrupt can come between any two steps of the calling thread,
-        # and one that comes as it takes a lock leaves the lock taken for
-        # good. So it takes none: it shares two queues with the others, and
-        # names that are set and never set back.
+        # Python raises an interrupt in the calling thread, and an exception
+        # that another thread sends with `PyThreadState_SetAsyncExc` in any,
+        # between two steps: after a call, as a function begins or as a loop
+        # goes round. One that comes as a lock is taken leaves it taken, and
+        # one that comes as a call returns loses what it returned. So what
+        # must not be lost is told by a queue or a list, in one call, or by a
+        # name that is set with no call before the next step that matters.
         ready = SimpleQueue()  # items with their episodes, and `None` after the last
-        over = SimpleQueue()  # one token for each item let go, and one at the end
-        turn = threading.Lock()  # for the threads that take items
+        over = SimpleQueue()  # one token for each item let go and each thread gone
+        turn = threading.RLock()  # for the thread that takes an item
         held = outcomes = []  # one for each call begun, `None` until it has one
         errors = []  # what stopped the calls
         raised = None  # the one of them that `map` raises
-        started = stopped = ended = False
+        asks = []  # the threads that were asked for
+        gone = set()  # the queue of each of them that is over, or never was
+        stopped = False
 
         def is_stopped():
-            # Remembered: an event that is cleared again starts nothing.
+            # Remembered: an event that is cleared again starts nothing. The
+            # class of the event may be the caller's, and its check may fail.
             nonlocal stopped
-            if cancel is not None and cancel.is_set():
-                stopped = True
+            try:
+                if cancel is not None and cancel.is_set():
+                    stopped = True
+            except BaseException as error:
+                stop(error)
             return stopped
 
         def stop(error):
@@ -302,18 +317,19 @@ class Environment:
             stopped = True
             errors.append(error)
 
-        # What the calling thread does.
+        # What the calling thread does. It takes no lock: `Thread.start` and
+        # `Thread.join` do.
 
         def wait():
             """Waits for a token, for a moment, and returns how many came."""
             try:
                 over.get(timeout=_MOMENT)
             except Empty:
+                ask_again()
                 return 0
             return 1
 
         def draw():
-            nonlocal started, ended
             room = most
             while not is_stopped():
                 if not room:
@@ -325,16 +341,8 @@ class Environment:
                 except StopIteration:
                     return
                 drawn = item, self.episode()
-                if not started:
-                    first = threading.Thread(target=lead)
-                    # Before it is: an interrupt can come as the call returns.
-                    started = True
-                    try:
-                        # By another thread, as `Thread.start` takes locks.
-                        start_new_thread(start, (first,))
-                    except Exception:
-                        ended = True
-                        raise
+                if not asks:
+                    ask()
                 ready.put(drawn)
                 del item, drawn
 
@@ -344,8 +352,10 @@ class Environment:
             nonlocal outcomes, raised
             while True:
                 try:
-                    ready.put(None)
-                    while started and not ended:
+                    while len(gone) < len(asks):
+                        # Again if a thread was ended as it took it.
+                        if ready.empty():
+                            ready.put(None)
                         wait()
                     break
                 except BaseException as error:
@@ -354,7 +364,7 @@ class Environment:
             # its traceback, and they are not to have every outcome.
             outcomes = None
             if errors:
-                raised = next((one for one in errors if not isinstance(one, Exception)), errors[0])
+                raised = next((one for one in errors if not _is_a(one, Exception)), errors[0])
                 try:
                     # Not by the `__setattr__` of its class, which may refuse.
                     BaseException.__setattr__(raised, "outcomes", held)
@@ -362,48 +372,89 @@ class Environment:
                     pass
                 errors.clear()
 
-        # What the other threads do.
+        # How a thread comes to be: one of `_thread` starts it and sees it
+        # begin, for `Thread.start` takes a lock and waits.
 
-        def start(thread):
-            nonlocal ended
+        def ask():
+            nonlocal asks
+            told, go = SimpleQueue(), SimpleQueue()
+            thread = threading.Thread(target=work, args=(told,))
+            one = thread, told, go
+            try:
+                start_new_thread(start, one)
+                asks += (one,)
+                go.put(True)
+            except BaseException:
+                go.put(False)
+                raise
+
+        def ask_again():
+            # Python 3.11 gives an exception that is sent to a thread to one
+            # that it is starting, which may end before its first step. There
+            # is a token for each that is started, and one `True` among them.
+            for one in asks:
+                thread, told, go = one
+                if thread.ident is None and told not in gone:
+                    go.put(False)
+                    start_new_thread(start, one)
+
+        def start(thread, told, go):
+            if not go.get():
+                return
             try:
                 thread.start()
+                while True:
+                    alive = thread.is_alive()
+                    try:
+                        told.get(timeout=_MOMENT if alive else 0)
+                        return
+                    except Empty:
+                        if not alive:
+                            raise RuntimeError("a thread of `map` ended as it began") from None
             except BaseException as error:
-                # The calling thread sees it when it looks up.
                 stop(error)
-                ended = True
+                gone.add(told)
 
-        def lead():
-            """The first of the threads: starts the others, works like them
-            and says when all are over."""
-            nonlocal ended
-            others = []
+        # What the threads do.
+
+        def work(told):
+            nonlocal stopped
             try:
-                for _ in range(workers - 1):
-                    thread = threading.Thread(target=work)
-                    thread.start()
-                    others.append(thread)
+                told.put(None)
+                take()
             except BaseException as error:
-                stop(error)
-            work()
-            for thread in others:
-                thread.join()
-            ended = True
-            over.put(None)
+                # Of no call, which has its own: what `take` could not do, or
+                # an exception that was sent and came too late for a call.
+                stopped = True
+                errors.append(error)
+            finally:
+                gone.add(told)
+                over.put(None)
 
-        def work():
+        def take():
+            nonlocal stopped
             while True:
                 # Looked at and given its place in one turn, so the calls
                 # that had begun are always of the first items.
-                with turn:
+                try:
+                    turn.acquire()
                     drawn = ready.get()
                     if drawn is None:
                         ready.put(None)
                         return
                     begins = not is_stopped()
                     if begins:
+                        if len(asks) < workers:
+                            ask()
                         index = len(outcomes)
                         outcomes.append(None)
+                except BaseException:
+                    # Before the turn is over: the item may be lost, and no
+                    # other is to have its place.
+                    stopped = True
+                    raise
+                finally:
+                    turn.release()
                 if begins:
                     call(index, *drawn)
                 del drawn
@@ -472,8 +523,19 @@ def _drop_tracebacks(error):
         # By `BaseException` and not by what its class may have in its place.
         BaseException.with_traceback(one, None)
         left += [BaseException.__cause__.__get__(one), BaseException.__context__.__get__(one)]
-        if isinstance(one, BaseExceptionGroup):
-            left += one.exceptions
+        if _is_a(one, BaseExceptionGroup):
+            left += BaseExceptionGroup.exceptions.__get__(one)
+
+
+def _is_a(error, kind):
+    # As `except` sees it. `isinstance` also asks the error for its
+    # `__class__`, which may say another or fail.
+    return issubclass(type(error), kind)
+
+
+def _name(kind):
+    # Not by its metaclass, which may have something else in its place.
+    return type.__dict__["__qualname__"].__get__(kind)
 
 
 class Outcome:
@@ -498,19 +560,20 @@ class Outcome:
             self._error_type = type(error)
             # Both run code of the class of the error, which may fail too.
             try:
-                self._error_message = str(error)
+                # A string of Python: `str()` lets one of a class of its own by.
+                self._error_message = str.__str__(str(error))
             except Exception:
                 self._error_message = "<the exception has no message: its str() failed>"
             try:
                 self._error_text = "".join(traceback.format_exception(error))
             except Exception:
-                self._error_text = f"{type(error).__qualname__}: {self._error_message}\n"
+                self._error_text = f"{_name(type(error))}: {self._error_message}\n"
 
     def __repr__(self):
         if self.ok:
             return f"Outcome(value={self._value!r})"
         return (
-            f"Outcome(error_type={self._error_type.__qualname__}, "
+            f"Outcome(error_type={_name(self._error_type)}, "
             f"error_message={self._error_message!r})"
         )
 
@@ -527,7 +590,7 @@ class Outcome:
         if not self.ok:
             raise AttributeError(
                 f"the call returned no value, it raised "
-                f"{self._error_type.__qualname__}: {self._error_message}"
+                f"{_name(self._error_type)}: {self._error_message}"
             )
         return self._value
 

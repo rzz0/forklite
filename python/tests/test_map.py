@@ -7,6 +7,7 @@ after `WAIT_AGAIN` if one before it did not.
 """
 
 import _thread
+import ctypes
 import dis
 import gc
 import inspect
@@ -19,6 +20,7 @@ import sys
 import textwrap
 import threading
 import weakref
+from typing import get_args, get_origin
 
 import pytest
 
@@ -220,6 +222,142 @@ def test_an_exception_that_cannot_say_what_it_is_is_an_outcome_too():
     assert [outcome.ok for outcome in outcomes] == [True, False, True]
     assert outcomes[1].error_type is Mute and "str() failed" in outcomes[1].error_message
     assert "Mute" in outcomes[1].error_text
+
+
+class Unnamed(type):
+    """A class that does not say its name."""
+
+    def __getattribute__(cls, name):
+        if name in ("__name__", "__qualname__"):
+            raise Boom("no name")
+        return super().__getattribute__(name)
+
+
+class Nameless(Exception, metaclass=Unnamed):
+    pass
+
+
+class Wordy(Nameless):
+    """Its words are of a class of their own, and it has no other text."""
+
+    class Words(str):
+        def __format__(self, spec):
+            raise Boom("no format")
+
+    def __str__(self):
+        return self.Words("words")
+
+
+class Shut(ExceptionGroup):
+    """Does not say what is in it."""
+
+    @property
+    def exceptions(self):
+        raise Boom("shut")
+
+
+class Lying(Exception):
+    """Says it is a group."""
+
+    __class__ = ExceptionGroup
+
+
+class Faceless(Exception):
+    @property
+    def __class__(self):
+        raise Boom("no class")
+
+
+class Sealed(Exception):
+    """Has something else where `BaseException` has what `map` asks for."""
+
+    def refuse(self, *_args):
+        raise Boom("sealed")
+
+    with_traceback = refuse
+    __cause__ = __context__ = property(refuse)
+
+
+def told(call):
+    """What `call` returned, and of what it raised the class and the values
+    in its outcomes: Pytest fails on an error like those above."""
+
+    def caught():
+        try:
+            return call(), None
+        except BaseException as error:
+            left = getattr(error, "outcomes", [])
+            return None, (type(error), [one and one.value for one in left])
+
+    return within(caught)
+
+
+# By name, for the same reason.
+ODD = {
+    "nameless": lambda: Nameless("words"),
+    "wordy": Wordy,
+    "shut": lambda: Shut("words", [Boom("inside")]),
+    "lying": lambda: Lying("words"),
+    "faceless": lambda: Faceless("words"),
+    "sealed": lambda: Sealed("words"),
+}
+
+
+@pytest.mark.parametrize("odd", ODD)
+def test_no_class_of_an_exception_makes_it_more_than_the_outcome_of_its_item(odd):
+    error = ODD[odd]()
+
+    def task(_episode, item):
+        if item == 1:
+            raise error
+        return item
+
+    outcomes, raised = told(lambda: Environment.loads(IMAGE).map(task, range(3), 1))
+    assert raised is None, "an ordinary failure stopped the calls"
+    assert [outcome.ok for outcome in outcomes] == [True, False, True]
+    failure = outcomes[1]
+    assert failure.error_type is type(error) and error.__traceback__ is None
+    assert type(failure.error_message) is str and failure.error_message.startswith("words")
+    assert type(failure.error_text) is str and "words" in failure.error_text
+    assert "words" in repr(failure)
+    with pytest.raises(AttributeError, match="words"):
+        failure.value
+
+
+def test_an_exit_that_does_not_say_its_class_is_raised_with_the_outcomes():
+    class Faceless(Halt):
+        @property
+        def __class__(self):
+            raise Boom("no class")
+
+    def task(_episode, item):
+        if item == 1:
+            raise Faceless
+        return item
+
+    _, raised = told(lambda: Environment.loads(IMAGE).map(task, range(3), 1))
+    assert raised == (Faceless, [0, None])
+
+
+def test_a_group_that_does_not_say_what_is_in_it_gathers_no_frames():
+    env = tracing()
+    inside = Boom("inside")
+
+    def task(episode, item):
+        writes(episode)
+        try:
+            raise inside
+        except Boom:
+            pass
+        raise Shut("words", [inside])
+
+    left, (outcomes, raised) = pages_left(env, lambda: told(lambda: env.map(task, range(5), 1)))
+    assert raised is None and len(outcomes) == 5
+    assert left == 0 and inside.__traceback__ is None
+
+
+def test_an_outcome_can_be_written_with_the_type_of_its_value():
+    assert get_origin(Outcome[int]) is Outcome and get_args(Outcome[int]) == (int,)
 
 
 def test_an_outcome_can_be_pickled():
@@ -609,9 +747,9 @@ def test_an_item_is_let_go_before_another_is_drawn_in_its_place():
     assert early == [False]
 
 
-def test_nothing_but_the_outcomes_grows_with_the_items():
+def test_nothing_but_the_outcomes_grows_with_the_items(monkeypatch):
     env = tracing()
-    others = threading.Event()
+    others, drawn = threading.Event(), threading.Event()
     threads, count = 2, 400
     lock = threading.Lock()
     alive, most_alive, over = [0], [], []
@@ -624,6 +762,7 @@ def test_nothing_but_the_outcomes_grows_with_the_items():
 
     def items():
         for _ in range(count):
+            drawn.set()
             with lock:
                 # Items, and the episodes made for them.
                 most_alive.append((alive[0], sum(ref() is not None for ref in env.made)))
@@ -647,14 +786,18 @@ def test_nothing_but_the_outcomes_grows_with_the_items():
             if len(over) == count - 1:
                 others.set()
 
-    # Threads take turns as often as they can, so that one is stopped where
-    # its call is over for `map` and not yet for what it holds.
-    interval = sys.getswitchinterval()
-    sys.setswitchinterval(1e-6)
-    try:
-        outcomes = mapped(env, task, items(), threads, on_outcome=hook)
-    finally:
-        sys.setswitchinterval(interval)
+    class Queue(queue.SimpleQueue):
+        """Holds a thread where its call is over for `map`, until an item is
+        drawn in the place of the one it had."""
+
+        def put(self, token):
+            drawn.clear()
+            super().put(token)
+            if token is None:
+                drawn.wait(0.02)
+
+    monkeypatch.setattr("forklite.env.SimpleQueue", Queue)
+    outcomes = mapped(env, task, items(), threads, on_outcome=hook)
     assert len(outcomes) == count and outcomes[0].ok, outcomes[0]
     # Before an item is drawn there is room for it.
     assert max(items for items, _ in most_alive) < 2 * threads
@@ -685,7 +828,7 @@ def test_there_are_as_many_threads_as_run_has():
 def test_an_item_has_its_place_before_the_next_is_taken(monkeypatch):
     env = Environment.loads(IMAGE)
     later, never = threading.Event(), threading.Event()
-    caller, first, places = [], [], []
+    caller, first, places, held_at_the_end = [], [], [], []
 
     class Asked(threading.Event):
         """Notes the thread that took the first item: it looks at this."""
@@ -698,8 +841,9 @@ def test_an_item_has_its_place_before_the_next_is_taken(monkeypatch):
     def trace(frame, _event, _arg):
         if frame.f_code.co_filename != forklite.env.__file__:
             return None
-        if frame.f_code.co_name == "lead":
+        if frame.f_code.co_name == "work":
             # The others go on between the steps that tell of the end.
+            held_at_the_end.append(frame)
             never.wait(0.005)
         elif first == [threading.get_ident()]:
             # Wherever that thread can be passed by the call of the second
@@ -728,6 +872,7 @@ def test_an_item_has_its_place_before_the_next_is_taken(monkeypatch):
     monkeypatch.setattr("forklite.env._MOMENT", 3 * WAIT)
     assert values(within(call)) == [0, 1, 2, 3]
     assert later.is_set() and sorted(places) == [(item, item, item) for item in range(4)]
+    assert held_at_the_end, "no function of `map` has this name"
 
 
 def test_the_threads_are_threads_like_any_and_none_is_left():
@@ -814,14 +959,14 @@ def test_a_thread_that_cannot_be_started_is_an_error_that_is_raised(started, mon
         else:
             monkeypatch.setattr(threading.Thread, "start", start)
         try:
-            return env.map(lambda _episode, item: calls.append(item), range(100), 3)
+            return env.map(lambda _episode, item: calls.append(item), range(1_000_000), 3)
         finally:
             monkeypatch.undo()
 
     begun = []
     with pytest.raises(RuntimeError, match="can't start new thread") as failed:
         within(call)
-    assert len(failed.value.outcomes) == len(calls) < 100
+    assert len(failed.value.outcomes) == len(calls) < 1_000_000
     for thread in begun:
         thread.join(HELD)
         assert not thread.is_alive()
@@ -1001,20 +1146,53 @@ def test_of_two_errors_the_one_that_is_not_an_exception_is_raised():
     assert ended.value.code == 3 and ended.value.outcomes == [None]
 
 
-def test_of_two_errors_of_one_kind_the_first_is_raised():
+class Noted(threading.Event):
+    """A cancel that says when the thread in `first`, whose call failed, looks
+    at it again, for the item that is ready: its error has been taken note of
+    by then."""
+
+    def __init__(self, first, noted):
+        super().__init__()
+        self.first, self.noted = first, noted
+
+    def is_set(self):
+        if self.first == [threading.get_ident()]:
+            self.noted.set()
+        return False
+
+
+def test_the_hook_is_called_for_a_call_that_ends_after_an_error():
+    under_way = threading.Barrier(2, timeout=HELD)
+    drawn, noted = threading.Event(), threading.Event()
+    first, hooked = [], []
+
+    def items():
+        yield from range(3)
+        drawn.set()
+
+    def task(_episode, item):
+        under_way.wait()
+        held(noted if item else drawn)
+        return item
+
+    def hook(outcome, item, _index, _episode):
+        hooked.append((item, outcome.value))
+        if item == 0:
+            first.append(threading.get_ident())
+            raise Boom
+
+    env = Environment.loads(IMAGE)
+    with pytest.raises(Boom) as failed:
+        mapped(env, task, items(), 2, on_outcome=hook, cancel=Noted(first, noted))
+    assert values(failed.value.outcomes) == [0, 1] and hooked == [(0, 0), (1, 1)]
+
+
+@pytest.mark.parametrize("kind", [Boom, Halt])
+def test_of_two_errors_of_one_kind_the_first_is_raised(kind):
     env = Environment.loads(IMAGE)
     under_way = threading.Barrier(2, timeout=HELD)
     drawn, noted = threading.Event(), threading.Event()
     first = []
-
-    class Asked(threading.Event):
-        """Says when the thread whose call failed looks at it again, for the
-        item that is ready: its error has been taken note of by then."""
-
-        def is_set(self):
-            if first == [threading.get_ident()]:
-                noted.set()
-            return False
 
     def items():
         yield from range(3)
@@ -1025,12 +1203,13 @@ def test_of_two_errors_of_one_kind_the_first_is_raised():
         held(drawn)
         if item == 0:
             first.append(threading.get_ident())
-            raise Boom("the first")
+            raise kind("the first")
         held(noted)
-        raise Boom("the second")
+        raise kind("the second")
 
-    with pytest.raises(Boom, match="the first"):
-        mapped(env, lambda _episode, item: item, items(), 2, on_outcome=hook, cancel=Asked())
+    cancel = Noted(first, noted)
+    with pytest.raises(kind, match="the first"):
+        mapped(env, lambda _episode, item: item, items(), 2, on_outcome=hook, cancel=cancel)
 
 
 def test_what_was_ready_goes_when_the_calls_stop():
@@ -1079,6 +1258,250 @@ def test_what_ended_after_the_item_that_stops_the_calls_is_not_left_out():
     first, *rest = ended.value.outcomes
     assert first is None and 50 <= len(rest) < 99_999
     assert values(rest) == list(range(1, len(rest) + 1))
+
+
+@pytest.mark.parametrize("kind", [Boom, Halt])
+@pytest.mark.parametrize(("at", "workers"), [(1, 1), (3, 1), (1, 3), (3, 3)])
+def test_an_error_of_the_cancel_stops_the_calls_and_is_raised(at, workers, kind):
+    error = kind("the cancel")
+    caller, calls = [], []
+    asked = itertools.count(1)
+
+    class Broken(threading.Event):
+        def is_set(self):
+            # The threads ask one at a time. Which of them is the third is
+            # not certain: it may be the first of them or another.
+            if threading.get_ident() not in caller and next(asked) == at:
+                raise error
+            return False
+
+    def call():
+        caller.append(threading.get_ident())
+        return env.map(
+            lambda _episode, item: calls.append(item), range(100_000), workers, cancel=Broken()
+        )
+
+    env = Environment.loads(IMAGE)
+    with pytest.raises(kind) as failed:
+        within(call)
+    assert failed.value is error
+    # Each item before it has its outcome, and no call began after.
+    assert sorted(calls) == list(range(at - 1))
+    assert values(error.outcomes) == [None] * (at - 1)
+
+
+def test_an_error_of_the_cancel_on_the_calling_thread_is_raised_too():
+    error = Boom("the cancel")
+
+    class Broken(threading.Event):
+        def is_set(self):
+            raise error
+
+    with pytest.raises(Boom) as failed:
+        mapped(Environment.loads(IMAGE), lambda _episode, item: item, range(3), cancel=Broken())
+    assert failed.value is error and error.outcomes == []
+
+
+@pytest.mark.parametrize("which", [0, 1])
+def test_a_thread_that_fails_in_a_way_nobody_thought_of_ends_the_calls(which, monkeypatch):
+    error = Boom("nobody thought of")
+    under_way = threading.Barrier(2, timeout=HELD)
+    failed, returned = threading.Event(), threading.Event()
+    failing, calls, early = [], [], []
+
+    class Queue(queue.SimpleQueue):
+        """Fails once, when the thread that had that item lets go of it."""
+
+        def put(self, token):
+            if failing == [threading.get_ident()] and not failed.is_set():
+                failed.set()
+                raise error
+            super().put(token)
+
+    def task(_episode, item):
+        calls.append(item)
+        if item < 2:
+            under_way.wait()
+            if item == which:
+                failing.append(threading.get_ident())
+            else:
+                # Under way when the other thread is gone.
+                held(failed)
+                early.append(returned.wait(0.3))
+        return item
+
+    def call():
+        try:
+            return env.map(task, range(100_000), 2)
+        finally:
+            returned.set()
+
+    env = Environment.loads(IMAGE)
+    monkeypatch.setattr("forklite.env.SimpleQueue", Queue)
+    with pytest.raises(Boom) as ended:
+        within(call)
+    assert ended.value is error and early == [False]
+    assert values(error.outcomes) == sorted(calls) == list(range(len(calls)))
+    assert len(calls) < 100_000
+
+
+def test_a_thread_that_loses_its_item_gives_its_place_to_no_other(monkeypatch):
+    """The calls stop before another thread takes the next item."""
+    error = Boom("lost")
+    later, failed = threading.Event(), threading.Event()
+    ended_late = []
+
+    class Queue(queue.SimpleQueue):
+        """Loses the second item as a thread takes it."""
+
+        def get(self, *args, **options):
+            token = super().get(*args, **options)
+            if type(token) is tuple and token[0] == 1:
+                failed.set()
+                raise error
+            return token
+
+    def trace(frame, event, _arg):
+        if frame.f_code.co_filename != forklite.env.__file__:
+            return None
+        if event == "exception" and frame.f_code.co_name == "work":
+            # Out of its turn, and not yet where it says what ended it.
+            ended_late.append(later.wait(0.3))
+        return trace
+
+    def task(_episode, item):
+        if item == 0:
+            held(failed)
+        else:
+            later.set()
+        return item
+
+    def call():
+        threading.settrace(trace)
+        try:
+            return env.map(task, range(4), 2)
+        finally:
+            threading.settrace(None)
+
+    env = Environment.loads(IMAGE)
+    monkeypatch.setattr("forklite.env.SimpleQueue", Queue)
+    with pytest.raises(Boom) as ended:
+        within(call)
+    assert ended.value is error and values(error.outcomes) == [0]
+    assert ended_late == [False]
+
+
+@pytest.mark.parametrize("before", [True, False])
+def test_a_thread_that_fails_as_it_says_it_began_is_waited_for_once(before, monkeypatch):
+    """It is counted by itself and by what started it, and is one."""
+    under_way, failed, returned = events(3)
+    first, early = [], []
+
+    class Queue(queue.SimpleQueue):
+        """Fails when the second thread says, with its first token, that it
+        began: before it is told, or after."""
+
+        def put(self, token):
+            thread = threading.current_thread()
+            if token is None and first and thread not in first and not failed.is_set():
+                if not before:
+                    super().put(token)
+                failed.set()
+                raise Boom
+            super().put(token)
+
+    def task(_episode, item):
+        held(failed)
+        early.append(returned.wait(0.3))
+        return item
+
+    class Asked(threading.Event):
+        def is_set(self):
+            if threading.current_thread() is not caller[0] and not first:
+                first.append(threading.current_thread())
+            return False
+
+    caller = []
+
+    def call():
+        caller.append(threading.current_thread())
+        try:
+            return Environment.loads(IMAGE).map(task, range(9), 2, cancel=Asked())
+        finally:
+            returned.set()
+
+    monkeypatch.setattr("forklite.env.SimpleQueue", Queue)
+    with pytest.raises(Boom) as ended:
+        within(call)
+    assert early == [False] and values(ended.value.outcomes) == [0]
+
+
+@pytest.mark.parametrize("lost", [{1}, {2}, {1, 2, 3}])
+def test_a_start_that_came_to_nothing_is_made_again(lost, monkeypatch):
+    # An exception can be sent to the thread that starts one, before its first
+    # step.
+    asked = itertools.count(1)
+    both = threading.Barrier(2, timeout=HELD)
+
+    def start(*args, start=_thread.start_new_thread):
+        if next(asked) not in lost:
+            start(*args)
+
+    monkeypatch.setattr("forklite.env.start_new_thread", start)
+    outcomes = mapped(Environment.loads(IMAGE), lambda _episode, item: both.wait() and item, [0] * 4, 2)
+    assert values(outcomes) == [0] * 4
+
+
+def test_a_start_that_is_slow_starts_one_thread(monkeypatch):
+    slow, ended = threading.Event(), queue.SimpleQueue()
+    asked, seen = [], set()
+
+    def start(function, args, start=_thread.start_new_thread):
+        asked.append(args)
+        first = len(asked) == 1
+
+        def later():
+            if first:
+                held(slow)
+            function(*args)
+            ended.put(None)
+
+        start(later, ())
+
+    def task(_episode, item):
+        seen.add(threading.current_thread())
+        if item == 0:
+            # The slow one goes on now, and all that start one end.
+            slow.set()
+            for _ in asked:
+                ended.get(timeout=HELD)
+        return item
+
+    monkeypatch.setattr("forklite.env._MOMENT", 0.01)
+    monkeypatch.setattr("forklite.env.start_new_thread", start)
+    assert values(mapped(Environment.loads(IMAGE), task, range(9), 1)) == list(range(9))
+    assert len(asked) >= 2 and len(seen) == 1
+
+
+def test_few_items_start_few_threads(monkeypatch):
+    started = []
+
+    def start(thread, start=threading.Thread.start):
+        started.append(thread)
+        start(thread)
+
+    def call():
+        monkeypatch.setattr(threading.Thread, "start", start)
+        try:
+            return env.map(lambda _episode, item: item, range(count), 64)
+        finally:
+            monkeypatch.undo()
+
+    env = Environment.loads(IMAGE)
+    for count in (0, 1, 3):
+        started.clear()
+        assert values(within(call)) == list(range(count))
+        assert len(started) <= (count + 1 if count else 0)
 
 
 def test_an_error_that_takes_no_attribute_is_raised_all_the_same():
@@ -1251,6 +1674,8 @@ class Interrupted(Environment):
             # is printed and goes nowhere.
             return None
         frame.f_trace_opcodes = True
+        if event == "call":
+            self.takes[frame] = True
         if event == "opcode":
             # Before a step: what counts is the one that was made.
             if self.takes.get(frame) and self.failed:
@@ -1349,28 +1774,32 @@ def test_an_interrupt_at_any_place_of_the_calling_thread_ends_the_calls(
     assert every_place(rehearse) > (40 if after is None else 10)
 
 
-def test_an_interrupt_as_the_threads_start_waits_for_them(monkeypatch):
-    returned = threading.Event()
-    early = []
+def test_an_interrupt_as_a_thread_starts_starts_none(monkeypatch):
+    left = threading.Event()
+    calls, begun = [], queue.SimpleQueue()
 
     def interrupted(function, args, start=_thread.start_new_thread):
         def later():
-            early.append(returned.wait(0.3))
+            before = set(threading.enumerate())
+            left.wait(HELD)
             function(*args)
+            begun.put(set(threading.enumerate()) - before)
 
         start(later, ())
         raise KeyboardInterrupt
 
     def call():
         try:
-            Environment.loads(IMAGE).map(lambda _episode, item: item, range(3), 2)
+            Environment.loads(IMAGE).map(lambda _episode, item: calls.append(item), range(3), 2)
         finally:
-            returned.set()
+            left.set()
 
+    # What starts it is under way when `map` leaves, and starts nothing.
     monkeypatch.setattr("forklite.env.start_new_thread", interrupted)
     with pytest.raises(KeyboardInterrupt) as ended:
         within(call)
-    assert ended.value.outcomes == [] and early == [False]
+    assert ended.value.outcomes == []
+    assert begun.get(timeout=HELD) == set() and calls == []
 
 
 @pytest.mark.parametrize("more", [1, 3])
@@ -1386,6 +1815,129 @@ def test_interrupts_at_places_in_a_row_leave_no_thread_behind(more, monkeypatch)
         return run.raised
 
     assert every_place(rehearse) > 10
+
+
+class Sent(Exception):
+    """What a package that puts a limit on the time of a thread sends to it,
+    with `PyThreadState_SetAsyncExc`."""
+
+
+class Hit(Interrupted):
+    """A `map` of four items one of whose threads is sent an exception.
+
+    It takes one where the calling thread takes an interrupt. `place` is
+    counted over all the threads, from the first step of the first of them."""
+
+    def __init__(self, place, workers):
+        super().__init__(place, workers)
+        self.count = itertools.count(1)
+        self.left = threading.Event()
+
+    def task(self, _episode, item):
+        self.begun.append(item)
+        self.over.append(item)
+        return item
+
+    def hook(self, _outcome, _item, _index, _episode):
+        pass
+
+    def trace(self, frame, event, _arg):
+        above = frame
+        while above is not None and above.f_code.co_filename != forklite.env.__file__:
+            above = above.f_back
+        if above is None and frame.f_code.co_name != "run" or frame.f_code.co_name == "_remove":
+            # What Python does before and after, and for a weak reference.
+            return None
+        frame.f_trace_opcodes = True
+        if event == "call":
+            self.takes[frame] = True
+        if event == "opcode":
+            if self.takes.get(frame) and next(self.count) in self.wanted:
+                self.raised += 1
+                self.takes.clear()
+                raise Sent
+            step = dis.opname[frame.f_code.co_code[frame.f_lasti]]
+            self.takes[frame] = step.startswith(("CALL", "RESUME", "JUMP_BACKWARD", "POP_JUMP_B"))
+        return self.trace
+
+    def call(self):
+        before = set(threading.enumerate())
+        threading.settrace(self.trace)
+        try:
+            return self.map(self.task, self, self.workers, on_outcome=self.hook)
+        finally:
+            threading.settrace(None)
+            self.others = set(threading.enumerate()) - before
+
+
+# Python 3.12.13 ends with an access violation when the steps of two threads
+# are traced, with no native code but its own. 3.13 has not been tried.
+traceable = pytest.mark.skipif(
+    (3, 12) <= sys.version_info[:2] <= (3, 13), reason="Python fails when it traces two threads"
+)
+
+
+@pytest.mark.parametrize("workers", [1, *(pytest.param(n, marks=traceable) for n in (2, 3))])
+def test_an_exception_sent_to_a_thread_at_any_place_leaves_no_item_out(workers, monkeypatch):
+    monkeypatch.setattr("forklite.env._MOMENT", 0.002)
+    # One that comes before the first step of `map` in the thread is printed.
+    monkeypatch.setattr("threading.excepthook", lambda _args: None)
+    ways = set()
+
+    def rehearse(place):
+        run = Hit(place, workers)
+        ended = run.ends()
+        if type(ended) is list:
+            outcomes = ended
+            assert len(outcomes) == 4, (place, outcomes)
+            assert None not in outcomes, (place, outcomes)
+        else:
+            assert type(ended) in (Sent, RuntimeError), (place, ended)
+            outcomes = ended.outcomes
+            # Those that had begun, and of them the first.
+            assert set(run.begun) <= set(range(len(outcomes))), (place, outcomes, run.begun)
+        ways.add(type(ended))
+        for index, outcome in enumerate(outcomes):
+            if outcome is not None:
+                assert outcome.error_type is Sent or outcome.value == index, (place, outcomes)
+        return run.raised
+
+    assert every_place(rehearse) > 40
+    assert ways == {list, Sent, RuntimeError}
+
+
+@pytest.mark.parametrize("workers", [1, 2])
+def test_an_exception_sent_when_a_call_is_over_leaves_no_item_out(workers, monkeypatch):
+    # The real one, which comes wherever it does: what holds, holds there.
+    send = ctypes.pythonapi.PyThreadState_SetAsyncExc
+    monkeypatch.setattr("threading.excepthook", lambda _args: None)
+    env = Environment.loads(IMAGE)
+
+    def rehearse(count=30):
+        threads = []
+
+        def task(_episode, item):
+            threads.append(threading.get_ident())
+            return item
+
+        def items():
+            sent = False
+            for item in range(count):
+                if threads and not sent:
+                    sent = send(ctypes.c_ulong(threads[-1]), ctypes.py_object(Sent))
+                yield item
+
+        try:
+            outcomes = mapped(env, task, items(), workers)
+            assert len(outcomes) == count and None not in outcomes
+        except Sent as error:
+            outcomes = error.outcomes
+            assert len(threads) <= len(outcomes)
+        for index, outcome in enumerate(outcomes):
+            assert outcome is None or outcome.error_type is Sent or outcome.value == index
+
+    for _ in range(100):
+        rehearse()
 
 
 # ---------------------------------------------------------------------------

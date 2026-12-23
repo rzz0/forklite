@@ -400,8 +400,8 @@ returned, `None` included. If the call raised, asking for `value` raises
 `AttributeError`, and `error_type`, `error_message` and `error_text` are the
 class of the exception, its `str()`, and the text Python would print for it.
 `map` keeps no episode and no exception, and takes the tracebacks off an
-exception it does not keep: one that the task stored somewhere has lost its
-own. `keep_exceptions=True` leaves them on and gives the exception as
+exception it does not keep, and off its causes: one that the task stored
+somewhere has lost its own. `keep_exceptions=True` leaves them on and gives the exception as
 `exception`, with the `code` of a `SqliteError`, and the frames and the
 episode of the call stay with it.
 
@@ -420,12 +420,16 @@ episode of the call stay with it.
   deadline of the database stops a statement, and nothing stops a task, or an
   iterator, that waits for something else.
 - **What stops the calls and is raised**: an error of the iterator, of
-  `env.episode()` or of the hook, the `RuntimeError` of a thread that cannot
-  be started, and any exception of a task that is not an `Exception`, such as
-  `SystemExit`. Those that had begun are waited for, and the error has the
-  outcomes so far as its attribute `outcomes`, with `None` in the place of a
-  call that ended without one. An error that comes before the first item is
-  asked for, such as that of a wrong argument, has no `outcomes`.
+  `env.episode()`, of the hook or of `cancel.is_set()`, the `RuntimeError` of
+  a thread that cannot be started, and any exception of a task that is not an
+  `Exception`, such as `SystemExit`. Those that had begun are waited for, and
+  the error has the outcomes so far as its attribute `outcomes`, with `None`
+  in the place of a call that ended without one. An error that comes before
+  the first item is asked for, such as that of a wrong argument, has no
+  `outcomes`.
+- **An exception that is sent to a thread**, as packages that limit the time
+  of a call do, is the outcome of the call it ends. One that comes when the
+  call is over stops the calls and is raised: no item is left out in silence.
 - **An interrupt** (`KeyboardInterrupt`) does the same. Another that follows
   does not cut the wait short, unless it comes in the few steps in which
   `map` puts an interrupt away: then it may leave at once, with calls still
@@ -433,9 +437,10 @@ episode of the call stay with it.
 - **After a stop**, a cancel included, the iterator is past the items that
   were drawn and had no call, at most twice as many as there are threads.
   They are not given back.
-- **The threads** are daemon threads if the one that called `map` is, as
-  those of `run` are. A process that ends while a daemon thread is in `map`
-  does not wait for the calls; it does wait for those of `run`.
+- **The threads** are started as calls begin, so few items start few of them.
+  They are daemon threads if the one that called `map` is, as those of `run`
+  are. A process that ends while a daemon thread is in `map` does not wait for
+  the calls; it does wait for those of `run`.
 
 A quick measurement, not a benchmark, on one desktop with twelve logical
 processors and a release build: threads pay for themselves when a statement
