@@ -30,7 +30,7 @@ one it is talking about.
 |---|---|---|
 | **Released** | `forklite` 0.1.1 on crates.io | `Db`, `Snapshot` and `Fork`; `apply`, `read`, `fork`, `promote`, `compare_and_promote`; import and export of a database image. Everything on this page is about this, unless it says otherwise |
 | **In the repository** | The `main` branch, for the next release | The same API, with changes that break code written for 0.1: the error and statistics types gain variants and fields, and a database is refused on a SQLite the release was not tested with. [CHANGELOG.md](CHANGELOG.md) lists them |
-| **Experimental** | The `main` branch, hidden from the documentation and not part of the stable API | Transactions that are handed out (`Snapshot::begin`), a row-by-row comparison of two snapshots (`Snapshot::diff`), and three options that hold SQL the program did not write: a policy, a deadline and a page quota. They change without notice |
+| **Experimental** | The `main` branch, hidden from the documentation and not part of the stable API | Transactions that are handed out (`Snapshot::begin`), a row-by-row comparison of two snapshots (`Snapshot::diff`), the exact length of a snapshot in bytes and the page size SQLite gave it (`Snapshot::size_bytes`, `Snapshot::sqlite_page_size`), and three options that hold SQL the program did not write: a policy, a deadline and a page quota. They change without notice |
 | **Not released** | The `main` branch, [python/](python/README.md) | A Python package over the same engine, with episodes for evaluating a program that writes SQL. It is not on PyPI |
 
 ## What it is for

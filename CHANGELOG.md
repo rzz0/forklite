@@ -49,6 +49,13 @@ moving to a new major version of `rusqlite` counts as a breaking change.
   It went through the walk that counts what a table holds alone, which on
   a snapshot that shares nothing visits every page. The number returned is
   the same. `PageTable::page_count` is the same count on a table.
+- `Snapshot::size_bytes` is the exact length of the database in bytes, and
+  `Snapshot::sqlite_page_size` the size SQLite gave its pages, read from
+  the header: `None` for a database nothing was written to, and
+  `Error::InvalidImage` when the header gives a size that is none SQLite
+  takes, as that of a damaged image that was imported can.
+  `Snapshot::page_count` still counts units of 4 KiB. Both are hidden from
+  the documentation and not part of the stable API yet.
 - `Snapshot::diff` says what differs between two snapshots: the rows of
   the schema, and for each table the rows inserted, deleted and updated,
   by rowid or, for a table without one, by primary key. Two snapshots

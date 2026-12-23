@@ -323,6 +323,187 @@ fn import_goes_by_the_length_of_the_file_where_sqlite_does() -> Result<(), Error
     Ok(())
 }
 
+/// What stock SQLite says of an image: the size of a page, and the bytes
+/// of all the pages.
+fn stock_says(image: &[u8]) -> rusqlite::Result<(u32, u64)> {
+    let mut stock = Connection::open_in_memory()?;
+    stock.deserialize_read_exact("main", image, image.len(), true)?;
+    // This one reads the header, and fails when SQLite does not take it.
+    stock.query_row("SELECT COUNT(*) FROM sqlite_schema", [], |r| r.get::<_, i64>(0))?;
+    let size: u32 = stock.query_row("PRAGMA page_size", [], |r| r.get(0))?;
+    let count: u32 = stock.query_row("PRAGMA page_count", [], |r| r.get(0))?;
+    Ok((size, u64::from(size) * u64::from(count)))
+}
+
+#[test]
+fn the_size_in_bytes_and_the_page_size_are_those_stock_sqlite_gives() -> Result<(), Error> {
+    for page_size in [512, 1024, 2048, 4096, 8192, 16_384, 32_768, 65_536] {
+        let mut stock = Connection::open_in_memory()?;
+        stock.execute_batch(&format!("PRAGMA page_size={page_size}; CREATE TABLE t(v);"))?;
+        // One page for the schema and one for the table.
+        let two_pages = 2 * u64::from(page_size);
+        let image = stock.serialize("main")?.to_vec();
+        assert_eq!(stock_says(&image)?, (page_size, two_pages));
+
+        let base = Db::import_bytes(&image, Options::default())?.head();
+        assert_eq!(base.sqlite_page_size()?, Some(page_size));
+        assert_eq!(base.size_bytes(), two_pages, "pages of {page_size}");
+        // The unit of the library is another: 1024 bytes are in one of 4096.
+        assert_eq!(base.page_count(), two_pages.div_ceil(4096));
+
+        // A write that makes the database longer gives a longer snapshot,
+        // and leaves the one it was made on.
+        let grow = "INSERT INTO t VALUES (zeroblob(200000))";
+        let (_, child) = base.apply(|tx| tx.execute(grow, []))?;
+        stock.execute(grow, [])?;
+        assert_eq!(child.sqlite_page_size()?, Some(page_size));
+        assert_eq!(child.size_bytes(), stock.serialize("main")?.len() as u64);
+        assert_eq!(stock_says(&child.export_bytes())?, (page_size, child.size_bytes()));
+        assert_eq!(base.size_bytes(), two_pages);
+
+        // An image that ends inside its last page, with no count of pages
+        // in the header that would say so.
+        let mut shorter = image.clone();
+        shorter.pop();
+        shorter[28..32].fill(0);
+        let head = Db::import_bytes(&shorter, Options::default())?.head();
+        assert_eq!(stock_says(&shorter)?, (page_size, two_pages));
+        assert_eq!(head.size_bytes(), two_pages - 1);
+
+        // Bytes after the last page are none of SQLite's, and are kept.
+        let mut longer = image;
+        longer.extend_from_slice(&[0; 100]);
+        let head = Db::import_bytes(&longer, Options::default())?.head();
+        assert_eq!(stock_says(&longer)?, (page_size, two_pages));
+        assert_eq!(head.size_bytes(), two_pages + 100);
+        assert_eq!(head.export_bytes().len() as u64, two_pages + 100);
+        assert_eq!(head.sqlite_page_size()?, Some(page_size));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_database_nothing_was_written_to_has_no_bytes_and_no_page_size() -> Result<(), Error> {
+    let new = Db::new(Options::default())?.head();
+    let imported = Db::import_bytes(&[], Options::default())?.head();
+    let (_, looked_at) = new.apply(|tx| tx.query_row("SELECT 1", [], |_| Ok(())))?;
+    // A size that was only asked for is in no header yet.
+    let fork = new.fork()?;
+    fork.conn().execute_batch("PRAGMA page_size=512")?;
+    for empty in [&new, &imported, &looked_at, &fork.snapshot()?] {
+        assert_eq!((empty.size_bytes(), empty.page_count()), (0, 0));
+        assert_eq!(empty.sqlite_page_size()?, None);
+    }
+
+    fork.conn().execute_batch("PRAGMA user_version=1")?;
+    let written = fork.snapshot()?;
+    assert_eq!((written.size_bytes(), written.page_count()), (512, 1));
+    assert_eq!(written.sqlite_page_size()?, Some(512));
+    assert_eq!((new.size_bytes(), new.sqlite_page_size()?), (0, None));
+    Ok(())
+}
+
+#[test]
+fn a_page_size_sqlite_does_not_take_is_an_error_and_not_an_absence() -> Result<(), Error> {
+    // One page with no table in it, which SQLite reads whatever size of a
+    // page it is told.
+    let mut stock = Connection::open_in_memory()?;
+    stock.execute_batch("PRAGMA page_size=4096; PRAGMA user_version=1;")?;
+    let sound = stock.serialize("main")?.to_vec();
+    assert_eq!(sound.len(), 4096);
+    // The image with these two bytes for the size of a page, and this count
+    // of pages. With a count of zero SQLite goes by the length of the file.
+    let labelled = |field: u16, pages: u32| {
+        let mut image = sound.clone();
+        image[16..18].copy_from_slice(&field.to_be_bytes());
+        image[28..32].copy_from_slice(&pages.to_be_bytes());
+        image
+    };
+
+    // Zero, every power of two, every sum of two of them, and three more.
+    // The bytes of each size the wrong way round are a power of two too.
+    let fields = |field: &u16| field.count_ones() <= 2 || [511, 3000, u16::MAX].contains(field);
+    let (mut taken, mut refused) = (Vec::new(), 0);
+    for field in (0..=u16::MAX).filter(fields) {
+        let image = labelled(field, 0);
+        let head = Db::import_bytes(&image, Options::default())?.head();
+        assert_eq!(head.size_bytes(), 4096);
+        // The shortest image an import takes is a header, and says the same.
+        let shortest = Db::import_bytes(&image[..100], Options::default())?.head();
+        assert_eq!(shortest.size_bytes(), 100);
+        assert_eq!(shortest.sqlite_page_size().ok(), head.sqlite_page_size().ok());
+        let loads = |pages| match Db::import_bytes(&labelled(field, pages), Options::default()) {
+            Ok(_) => Ok(true),
+            Err(Error::InvalidImage(_)) => Ok(false),
+            Err(other) => Err(other),
+        };
+        match (stock_says(&image), head.sqlite_page_size()) {
+            (Ok((size, _)), Ok(Some(ours))) => {
+                assert_eq!(ours, size, "the field {field}");
+                taken.push(ours);
+                // The import goes by the same size: it refuses an image
+                // with fewer bytes than its pages have.
+                assert_eq!(loads(1)?, size <= 4096, "one page, the field {field}");
+                assert!(!loads(u32::MAX)?, "the field {field}");
+            }
+            (Err(rusqlite::Error::SqliteFailure(e, _)), Err(Error::InvalidImage(_)))
+                if e.code == rusqlite::ErrorCode::NotADatabase =>
+            {
+                refused += 1;
+                // A count of pages of no size says nothing of the length.
+                assert!(loads(u32::MAX)?, "the field {field}");
+                // SQLite reads nothing here, so nothing is derived from it.
+                assert!(head.fork().is_err() && head.apply(|_| Ok(())).is_err());
+            }
+            (stock, ours) => panic!("the field {field}: SQLite says {stock:?}, we say {ours:?}"),
+        }
+    }
+    taken.sort_unstable();
+    assert_eq!(taken, [512, 1024, 2048, 4096, 8192, 16_384, 32_768, 65_536]);
+    assert!(refused > 100, "{refused} sizes were refused");
+    Ok(())
+}
+
+/// The same error with no import. With its journal off SQLite has nothing
+/// to undo a transaction with, and leaves in the file the pages that went
+/// there when the cache was full. The first page was not one of them.
+#[test]
+fn a_rollback_with_no_journal_can_leave_a_header_with_no_page_size() -> Result<(), Error> {
+    let fork = Db::new(Options { cache_pages: 5, ..Options::default() })?.fork()?;
+    fork.conn().execute_batch(
+        "PRAGMA journal_mode=OFF;
+         BEGIN;
+         CREATE TABLE t(v);
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 200)
+         INSERT INTO t SELECT zeroblob(1000) FROM n;
+         ROLLBACK;",
+    )?;
+    let left = fork.snapshot()?;
+    assert!(left.size_bytes() > 4096, "{} bytes", left.size_bytes());
+    assert_eq!(left.export_bytes()[..100], [0; 100]);
+    assert!(matches!(left.sqlite_page_size(), Err(Error::InvalidImage(_))));
+    // SQLite finds no database there either.
+    assert!(left.fork().is_err() && left.apply(|_| Ok(())).is_err());
+    Ok(())
+}
+
+#[test]
+fn a_vacuum_to_another_page_size_is_seen_in_the_snapshot_after_it() -> Result<(), Error> {
+    let (_db, base) = seeded(1_500)?;
+    let before = base.size_bytes();
+    let fork = base.fork()?;
+    // The last is none SQLite takes: it keeps the one there is.
+    for (asked, given) in [(512, 512), (65_536, 65_536), (1024, 1024), (3000, 1024)] {
+        fork.conn().execute_batch(&format!("PRAGMA page_size={asked}; VACUUM;"))?;
+        let after = fork.snapshot()?;
+        assert_eq!(after.sqlite_page_size()?, Some(given), "asked for {asked}");
+        assert_eq!(stock_says(&after.export_bytes())?, (given, after.size_bytes()));
+        assert_eq!(after.read(count)?, 1_500);
+    }
+    assert_eq!((base.sqlite_page_size()?, base.size_bytes()), (Some(4096), before));
+    Ok(())
+}
+
 /// One row in a table `t`, in a database that is not a fork.
 fn one_row_elsewhere() -> rusqlite::Result<Connection> {
     let stock = Connection::open_in_memory()?;
