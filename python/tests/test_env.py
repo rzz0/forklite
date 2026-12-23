@@ -974,3 +974,284 @@ def test_the_counts_of_a_run_are_counts():
     assert calls == []
     with pytest.raises(TypeError):
         env.run(None, 1)
+
+
+# ---------------------------------------------------------------------------
+# An episode that branches.
+
+COUNT = "SELECT count(*) FROM t0"
+
+
+def branched(player, kept):
+    """A branch of the episode of `player`, with a twin that is a copy of the
+    twin of `player` as it is now."""
+    branch = Player(player.episode.branch(), kept)
+    branch.twin = deep_copy(player.twin)
+    return branch
+
+
+@pytest.mark.parametrize("policy", ["dml", "dml_ddl"])
+@settings(max_examples=120, deadline=None)
+@given(
+    history=st.lists(
+        st.tuples(NODES, st.one_of(OPS, OPS, st.just(("branch", None)))),
+        min_size=1,
+        max_size=24,
+    )
+)
+def test_branches_taken_in_turns_each_see_what_their_twins_see(policy, history):
+    # As the test of the episodes taken in turns, from one episode: every
+    # other one is a branch of it, or of a branch, made where that one was.
+    env, kept = opened(policy)
+    players = [Player(env.episode(), kept)]
+    for which, (op, arg) in history:
+        player = players[which % len(players)]
+        were = [(other, other.episode.checkpoint()) for other in players]
+        if op == "branch":
+            branch = branched(player, kept)
+            assert branch.episode.checkpoint().same_as(player.episode.checkpoint())
+            assert at(branch.episode) == twin_dump(branch.twin)
+            players.append(branch)
+        else:
+            player.step(op, arg)
+        for other, was in were:
+            if op == "branch" or other is not player:
+                assert other.episode.checkpoint().same_as(was)
+    for player in players:
+        assert at(player.episode) == twin_dump(player.twin)
+        player.diff()
+        player.step("reset", None)
+    for snapshot, twin in kept:
+        assert dump(snapshot.query) == twin_dump(twin)
+
+
+def side_by_side(*tasks):
+    """Calls each of `tasks` with one barrier for them all, on a thread of
+    its own. The first error of a thread is raised here, and breaks the
+    barrier: none waits at it for one that is gone, and what is not over
+    within `WAIT` seconds fails."""
+    barrier = threading.Barrier(len(tasks), timeout=WAIT)
+    errors = []
+
+    def work(task):
+        try:
+            task(barrier)
+        except BaseException as error:
+            # Kept before the others are let go, so it is the first.
+            errors.append(error)
+            barrier.abort()
+
+    threads = [threading.Thread(target=work, args=(task,), daemon=True) for task in tasks]
+    for thread in threads:
+        thread.start()
+    end = time.monotonic() + WAIT
+    for thread in threads:
+        thread.join(max(0, end - time.monotonic()))
+    if errors:
+        raise errors[0]
+    assert not any(thread.is_alive() for thread in threads), f"not over in {WAIT} seconds"
+
+
+@pytest.mark.parametrize("pool_size", [16, 1, 0])
+@settings(max_examples=25, deadline=None, phases=AS_DRAWN)
+@given(
+    before=st.lists(OPS, max_size=6),
+    rounds=st.lists(st.tuples(OPS, OPS), min_size=1, max_size=12),
+)
+def test_an_episode_and_its_branch_run_at_once_as_if_alone(pool_size, before, rounds):
+    env, kept = opened("dml_ddl", pool_size=pool_size)
+    parent = Player(env.episode(), kept)
+    for op, arg in before:
+        parent.step(op, arg)
+    # Checkpoints and twins of its own: the threads share the database of
+    # the episodes and nothing of the test.
+    branch = branched(parent, [(snapshot, deep_copy(twin)) for snapshot, twin in kept])
+
+    def plays(player, steps):
+        def task(barrier):
+            for op, arg in steps:
+                barrier.wait()
+                player.step(op, arg)
+
+        return task
+
+    # The steps of a round begin together.
+    mine, its = zip(*rounds, strict=True)
+    side_by_side(plays(parent, mine), plays(branch, its))
+    for player in (parent, branch):
+        assert at(player.episode) == twin_dump(player.twin)
+        player.diff()
+
+
+def test_an_episode_and_its_branch_read_at_once_each_its_own_rows():
+    # What the two would take from each other for a moment only, the few
+    # steps of the histories above seldom meet. Thousands of reads do.
+    env = Environment.loads(IMAGE)
+    episode = env.episode()
+    branch = episode.branch()
+    episode.sql("DELETE FROM t0 WHERE id > 10")
+    branch.sql("DELETE FROM t0 WHERE id <= 10")
+
+    def reads(reader, rows):
+        def task(barrier):
+            barrier.wait()
+            for _ in range(2_000):
+                assert reader.sql("SELECT min(id), max(id), count(*) FROM t0") == rows
+
+        return task
+
+    side_by_side(reads(episode, [(1, 10, 10)]), reads(branch, [(11, ROWS, ROWS - 10)]))
+
+
+def test_a_branch_is_an_episode_that_starts_where_the_other_is():
+    env = Environment.loads(IMAGE)
+    episode = env.episode()
+    # Of an episode that did nothing: at the base.
+    untouched = episode.branch()
+    assert type(untouched) is Episode and untouched is not episode
+    assert untouched.environment is env
+    assert untouched.checkpoint().same_as(env.base) and untouched.diff().is_empty
+    # Of one that wrote, was rewound and wrote again: at the last of these.
+    episode.sql("DELETE FROM t0 WHERE id = 1")
+    one_gone = episode.checkpoint()
+    episode.sql("DELETE FROM t0 WHERE id = 2")
+    episode.rewind(one_gone)
+    episode.sql("DELETE FROM t0 WHERE id = 3")
+    branch = episode.branch()
+    assert branch.checkpoint().same_as(episode.checkpoint())
+    assert branch.sql("SELECT id FROM t0 WHERE id <= 4") == [(2,), (4,)]
+    # And what was branched before is where it was.
+    assert untouched.sql(COUNT) == [(ROWS,)]
+
+
+def test_an_episode_and_its_branches_move_one_without_the_others():
+    env = Environment.loads(IMAGE)
+    episode = env.episode()
+    episode.sql("DELETE FROM t0 WHERE id <= 5")
+    branch = episode.branch()
+    episode.sql("DELETE FROM t0 WHERE id = 10")
+    assert branch.sql(COUNT) == [(ROWS - 5,)]
+    branch.sql("DELETE FROM t0 WHERE id > 20")
+    assert episode.sql(COUNT) == [(ROWS - 6,)]
+    # A branch of the branch has what the branch had, and nothing after.
+    third = branch.branch()
+    branch.sql("DELETE FROM t0")
+    third.sql("DELETE FROM t0 WHERE id = 6")
+    assert third.sql("SELECT min(id), max(id), count(*) FROM t0") == [(7, 20, 14)]
+    assert episode.sql(COUNT) == [(ROWS - 6,)] and branch.sql(COUNT) == [(0,)]
+    # Neither the base nor the head of the database is what they move.
+    assert env.base.query(COUNT) == [(ROWS,)] and env.database.head.same_as(env.base)
+
+
+def test_a_branch_is_reset_to_the_base_and_not_to_where_it_was_made():
+    db = forklite.loads(IMAGE, policy="dml")
+    # A base that is not the head, so the two cannot be taken for each other.
+    base = db.head.execute("DELETE FROM t0 WHERE id > 20")
+    episode = Environment(db, base).episode()
+    episode.sql("DELETE FROM t0 WHERE id = 1")
+    branch = episode.branch()
+    made_at = branch.checkpoint()
+    branch.sql("DELETE FROM t0 WHERE id = 2")
+    here = episode.checkpoint()
+    branch.reset()
+    assert branch.checkpoint().same_as(base) and episode.checkpoint().same_as(here)
+    # Where it was made is a checkpoint like any other, for who took it.
+    branch.rewind(made_at)
+    assert branch.sql(COUNT) == [(19,)]
+    episode.reset()
+    assert episode.checkpoint().same_as(base) and branch.checkpoint().same_as(made_at)
+    # An episode can be somewhere that does not descend from the base. Its
+    # branch is there too, and is reset to the base all the same.
+    aside = db.head.execute("DELETE FROM t0 WHERE id <> 7")
+    episode.rewind(aside)
+    branch = episode.branch()
+    assert branch.checkpoint().same_as(aside)
+    branch.reset()
+    assert branch.checkpoint().same_as(base)
+
+
+def test_the_diff_of_a_branch_is_from_the_base():
+    env = Environment.loads(IMAGE)
+    episode = env.episode()
+    episode.sql("DELETE FROM t0 WHERE id = 1")
+    branch = episode.branch()
+    # It wrote nothing yet, and differs from the base by what the other did.
+    (table,) = branch.diff().tables
+    assert (table.name, table.deleted, table.inserted, table.updated) == ("t0", ((1,),), (), ())
+    branch.sql("DELETE FROM t0 WHERE id = 2")
+    episode.sql("DELETE FROM t0 WHERE id = 3")
+    (table,) = branch.diff().tables
+    assert table.deleted == ((1,), (2,))
+    (table,) = episode.diff().tables
+    assert table.deleted == ((1,), (3,))
+    branch.reset()
+    assert branch.diff().is_empty and not episode.diff().is_empty
+
+
+@pytest.mark.parametrize("pool_size", [16, 0])
+def test_a_branch_makes_no_version_and_asks_the_pool_for_nothing(pool_size):
+    env = Environment.loads(IMAGE, pool_size=pool_size)
+    episode = env.episode()
+    episode.sql("DELETE FROM t0 WHERE id = 1")
+    here = episode.checkpoint()
+    gc.collect()
+    before = env.database.stats()
+    branches = [episode.branch() for _ in range(100)]
+    for _ in range(100):
+        branches.append(branches[-1].branch())
+    gc.collect()
+    # Not a page or a node more, no fork left open, and no call that asked
+    # for a connection of the pool or had one opened in its place. A fork
+    # that was opened and closed again is in none of these counts.
+    assert env.database.stats() == before
+    assert all(branch.checkpoint().same_as(here) for branch in branches)
+
+
+def test_a_branch_keeps_what_it_is_at_and_nothing_of_the_episode_it_came_from():
+    env = Environment.loads(IMAGE)
+    episode = env.episode()
+    # The first statement opens the connection that serves the others.
+    episode.sql(COUNT)
+
+    def live():
+        gc.collect()
+        stats = env.database.stats()
+        return stats["live_pages"], stats["live_nodes"]
+
+    at_the_base = live()
+    episode.sql("UPDATE t0 SET pad = ?", ("z" * 5_000,))
+    written = live()
+    assert written[0] > at_the_base[0] + ROWS
+    branch = episode.branch()
+    # What the first one writes after the branch goes with it.
+    episode.sql("UPDATE t1 SET pad = ?", ("z" * 5_000,))
+    assert live()[0] > written[0] + ROWS
+    del episode
+    assert live() == written
+    assert branch.sql("SELECT sum(length(pad)) FROM t0") == [(5_000 * ROWS,)]
+    branch.reset()
+    assert live() == at_the_base
+
+
+class Noted(Episode):
+    """An episode that keeps the text of what it ran."""
+
+    __slots__ = ("ran",)
+
+    def __init__(self, environment):
+        super().__init__(environment)
+        self.ran = []
+
+    def sql(self, statement, params=None):
+        self.ran.append(statement)
+        return super().sql(statement, params)
+
+
+def test_a_branch_is_of_the_class_of_the_episode_it_came_from():
+    episode = Noted(Environment.loads(IMAGE))
+    episode.sql("DELETE FROM t0 WHERE id = 1")
+    branch = episode.branch()
+    # Made as any other of its class is: what the class adds starts anew.
+    assert type(branch) is Noted and branch.ran == []
+    assert branch.sql(COUNT) == [(ROWS - 1,)]
+    assert branch.ran == [COUNT] and len(episode.ran) == 1
