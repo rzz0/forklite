@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use parking_lot::Mutex;
 use rusqlite::hooks::{AuthContext, Authorization};
+use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags, TransactionState, ffi};
 
 use crate::deadline::{self, Clock};
@@ -26,6 +27,9 @@ const WAL_FORMAT: u8 = 2;
 /// Offset of the schema cookie in the database header. SQLite increments it
 /// on every schema change.
 const SCHEMA_COOKIE_OFFSET: u64 = 40;
+/// Offset of the file change counter in the database header. SQLite
+/// increments it in every transaction that changes the file.
+const CHANGE_COUNTER_OFFSET: u64 = 24;
 /// Offset of the two bytes of the database header that give the size of a
 /// page of SQLite's.
 const PAGE_SIZE_OFFSET: u64 = 16;
@@ -40,6 +44,14 @@ static NEXT_SCHEMA_ID: AtomicU64 = AtomicU64::new(1);
 /// A child keeps its parent's id when the schema cookie did not change, and
 /// gets a fresh id when it did. Ids are never reused, so two branches that
 /// each ran DDL get different ids even if their cookies are equal.
+///
+/// With a virtual table in the schema the id says more. A module keeps what
+/// it likes in the connection, and notices that the file moved by means that
+/// repeat across siblings, as the cookie does: FTS5 counts the changes of its
+/// configuration. So there a child whose transaction changed anything gets a
+/// fresh id, and a connection goes from a snapshot to a child it made itself
+/// and to no other. That is one line of versions, which is all a module sees
+/// on a connection of stock SQLite, so no module has to be known here.
 ///
 /// A snapshot always has one. A pooled connection has `Option<SchemaId>`:
 /// `None` is a connection whose parsed schema matches no snapshot, and it is
@@ -152,6 +164,12 @@ pub enum SchemaIdentity {
 impl SchemaIdentity {
     fn rewrites_cookie(self) -> bool {
         matches!(self, SchemaIdentity::UniqueCookie | SchemaIdentity::UniqueCookieChecked)
+    }
+
+    /// Whether ids are handed out by lineage, the only modes in which the
+    /// state of a virtual table is told apart too.
+    fn is_by_lineage(self) -> bool {
+        matches!(self, SchemaIdentity::Lineage | SchemaIdentity::LineageReload)
     }
 }
 
@@ -343,6 +361,66 @@ fn schema_cookie(table: &PageTable) -> u32 {
     u32::from_be_bytes(raw)
 }
 
+/// The schema cookie and the file change counter, in one read of the header.
+fn cookie_and_counter(table: &PageTable) -> (u32, u32) {
+    // From the first byte of the counter to the last of the cookie.
+    const _: () = assert!(CHANGE_COUNTER_OFFSET + 20 == SCHEMA_COOKIE_OFFSET + 4);
+    // Zeros again when there is no header yet.
+    let mut raw = [0u8; 20];
+    table.read_at(CHANGE_COUNTER_OFFSET, &mut raw);
+    let [a, b, c, d, .., e, f, g, h] = raw;
+    (u32::from_be_bytes([e, f, g, h]), u32::from_be_bytes([a, b, c, d]))
+}
+
+/// Whether the schema of `main` has a virtual table, of any module, or may
+/// have one.
+///
+/// A wrong yes costs a connection. A wrong no can cost an index its content,
+/// so the answer is no only when every row is seen to be something else, and
+/// whatever is odd is a yes: a row that says two things, one with no
+/// statement that is not an index of SQLite's own, an error.
+///
+/// The caller's `on_connect` came before, and its functions, limits, progress
+/// handler and authorizer hold for this statement too. It calls no function,
+/// which the hook could have replaced. An authorizer that answers
+/// `SQLITE_IGNORE` hides the rows or the columns and is no error, so a schema
+/// that shows no statement at all is a yes. That of an empty database is one.
+fn has_virtual_table(conn: &Connection) -> bool {
+    !matches!(is_seen_plain(conn), Ok(true))
+}
+
+/// Whether the schema of `main` shows a statement, and every row of it is
+/// plainly a table that is not virtual, an index, a view or a trigger.
+fn is_seen_plain(conn: &Connection) -> rusqlite::Result<bool> {
+    let mut stmt = conn.prepare("SELECT type, sql FROM main.sqlite_schema")?;
+    let mut rows = stmt.query([])?;
+    let mut shown = false;
+    while let Some(row) = rows.next()? {
+        match (row.get_ref(0)?, row.get_ref(1)?) {
+            // The index of a `UNIQUE` or a `PRIMARY KEY`.
+            (ValueRef::Text(b"index"), ValueRef::Null) => {}
+            (ValueRef::Text(kind), ValueRef::Text(sql)) if is_plain(kind, sql) => shown = true,
+            _ => return Ok(false),
+        }
+    }
+    Ok(shown)
+}
+
+/// Whether `sql` starts as SQLite writes the statement of a `kind` that is
+/// not a virtual table. SQLite opens what the statement says: an image that
+/// was imported can have a virtual table with a root page, and `TABLE` for
+/// its type.
+fn is_plain(kind: &[u8], sql: &[u8]) -> bool {
+    let starts: &[&[u8]] = match kind {
+        b"table" => &[b"CREATE TABLE "],
+        b"index" => &[b"CREATE INDEX ", b"CREATE UNIQUE INDEX "],
+        b"view" => &[b"CREATE VIEW "],
+        b"trigger" => &[b"CREATE TRIGGER "],
+        _ => &[],
+    };
+    starts.iter().any(|start| sql.starts_with(start))
+}
+
 /// Runs once on every connection a database opens, after the pragmas this
 /// crate sets itself.
 pub type ConnectHook = Arc<dyn Fn(&Connection) -> rusqlite::Result<()> + Send + Sync>;
@@ -374,6 +452,11 @@ pub struct Options {
     /// functions, and so on. This is the place for it, because closures
     /// passed to [`Snapshot::apply`] and [`Snapshot::read`] run on reused
     /// connections and must not change connection settings.
+    ///
+    /// A virtual table module registered here may keep what it likes in the
+    /// tables made with it. One that is used by its name alone, without
+    /// `CREATE VIRTUAL TABLE`, is not in the schema and the library does not
+    /// see it: it must keep nothing of the database between statements.
     pub on_connect: Option<ConnectHook>,
     /// What the SQL run by [`Snapshot::apply`], [`Snapshot::read`] and
     /// [`Snapshot::begin`] may do; see [`Policy`]. The default asks
@@ -611,8 +694,9 @@ pub struct Stats {
     /// Times a connection of this database was closed because it was unfit
     /// for reuse: a call left it with temporary objects, an attached
     /// database, an open transaction or a held lock, a `read` changed the
-    /// schema, or SQLite did not purge its cache. A connection closed
-    /// because the pool was full, or has no room at all, is not counted.
+    /// schema, or wrote at all to a database with a virtual table, or SQLite
+    /// did not purge its cache. A connection closed because the pool was
+    /// full, or has no room at all, is not counted.
     pub pool_discarded: u64,
     /// The most pages the files of one pooled call on this database held at
     /// one time beyond its snapshot, over every call so far. Counted only
@@ -870,6 +954,12 @@ struct Lease {
     schema_id: Option<SchemaId>,
     /// Schema cookie of the snapshot the lease was bound to.
     cookie: u32,
+    /// File change counter of the snapshot the lease was bound to.
+    counter: u32,
+    /// Whether the schema of this connection has a virtual table, once a
+    /// call that changed the file made it matter. The answer holds until the
+    /// schema changes.
+    virtual_tables: Option<bool>,
     /// Says to the authorizer of `conn`, when it has one, that a statement
     /// is the library's own.
     own: Own,
@@ -892,14 +982,16 @@ impl Lease {
             return Err(Error::TransactionOpen);
         }
         let mut table = self.file.table.lock().clone();
-        let cookie = schema_cookie(&table);
+        let (cookie, counter) = cookie_and_counter(&table);
+        let identity = shared.opts.experiment().schema_identity;
         debug_assert_eq!(self.schema_id, Some(base));
         let mut schema_id = base;
         if cookie != self.cookie {
             // The closure changed the schema, and this connection has
             // already reloaded it.
             self.cookie = cookie;
-            match shared.opts.experiment().schema_identity {
+            self.virtual_tables = None;
+            match identity {
                 SchemaIdentity::Lineage | SchemaIdentity::LineageReload => {
                     if !shared.opts.has(Fault::ApplyKeepsSchemaId) {
                         schema_id = SchemaId::fresh();
@@ -922,8 +1014,28 @@ impl Lease {
                     self.schema_id = None;
                 }
             }
+        } else if identity.is_by_lineage() && self.moved_virtual_tables(counter) {
+            // What the modules keep in this connection is the child's now.
+            schema_id = SchemaId::fresh();
+            self.schema_id = Some(schema_id);
         }
+        self.counter = counter;
         Ok(Snapshot { table, schema_id, shared: shared.clone() })
+    }
+
+    /// Whether the file, whose change counter is `counter` now, is not what
+    /// the lease was bound to and the schema has a virtual table. The schema
+    /// is asked only when the file changed, and once.
+    ///
+    /// The counter tells: a lease starts unlocked, so the first transaction
+    /// of a call that changes the file increments it, whatever the call does
+    /// to the locking mode.
+    fn moved_virtual_tables(&mut self, counter: u32) -> bool {
+        if counter == self.counter {
+            return false;
+        }
+        let (own, conn) = (&self.own, &self.conn);
+        *self.virtual_tables.get_or_insert_with(|| own.speak(|| has_virtual_table(conn)))
     }
 
     /// Starts the count of pages of the call this lease is handed to, with
@@ -1014,9 +1126,25 @@ impl Pool {
 struct Shared {
     opts: Options,
     pool: Pool,
+    /// The last schema id a fork found to have no virtual table, or zero,
+    /// which is no snapshot's id. It saves every other fork of a database
+    /// without one the question.
+    plain_schema: AtomicU64,
 }
 
 impl Shared {
+    /// Whether the schema `id`, which `conn` has, has a virtual table.
+    fn has_virtual_table(&self, id: SchemaId, conn: &Connection) -> bool {
+        if self.plain_schema.load(Ordering::Relaxed) == id.0 {
+            return false;
+        }
+        let found = has_virtual_table(conn);
+        if !found {
+            self.plain_schema.store(id.0, Ordering::Relaxed);
+        }
+        found
+    }
+
     /// A connection bound to `snapshot`: a pooled one that already parsed
     /// the same schema, or a new one.
     fn checkout(&self, snapshot: &Snapshot) -> Result<Lease, Error> {
@@ -1076,8 +1204,11 @@ impl Shared {
                 let _probe = probe::span(Phase::SchemaReload);
                 lease.own.speak(|| lease.conn.execute_batch("PRAGMA writable_schema=RESET"))?;
             }
+            if lease.schema_id != Some(snapshot.schema_id) {
+                lease.virtual_tables = None;
+            }
             lease.schema_id = Some(snapshot.schema_id);
-            lease.cookie = schema_cookie(&snapshot.table);
+            (lease.cookie, lease.counter) = cookie_and_counter(&snapshot.table);
             if !self.opts.has(Fault::StaleRowid) {
                 raw::clear_last_insert_rowid(&lease.conn);
             }
@@ -1121,11 +1252,14 @@ impl Shared {
             }
         };
         self.pool.opened.fetch_add(1, Ordering::Relaxed);
+        let (cookie, counter) = cookie_and_counter(&snapshot.table);
         Ok(Lease {
             conn,
             file,
             schema_id: Some(snapshot.schema_id),
-            cookie: schema_cookie(&snapshot.table),
+            cookie,
+            counter,
+            virtual_tables: None,
             own,
             clock,
             slot,
@@ -1196,7 +1330,7 @@ impl Shared {
     }
 
     /// Returns a connection for reuse, or closes it if it is not clean.
-    fn checkin(&self, lease: Lease) {
+    fn checkin(&self, mut lease: Lease) {
         let _probe = probe::span(Phase::Checkin);
         self.account(lease.slot.as_ref());
         if self.pool.capacity == 0 {
@@ -1209,7 +1343,16 @@ impl Shared {
         // A `read` closure may have changed the schema; `apply` records such
         // a change in `freeze`. The connection then no longer matches the
         // schema id it is filed under.
-        if schema_cookie(&lease.file.table.lock()) != lease.cookie {
+        let (cookie, counter) = cookie_and_counter(&lease.file.table.lock());
+        if cookie != lease.cookie {
+            self.pool.discarded.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        // Or it wrote, and is thrown away with what it wrote. The modules of
+        // the virtual tables would still hold their view of it.
+        if self.opts.experiment().schema_identity.is_by_lineage()
+            && lease.moved_virtual_tables(counter)
+        {
             self.pool.discarded.fetch_add(1, Ordering::Relaxed);
             return;
         }
@@ -1358,7 +1501,7 @@ impl Db {
             inner: Arc::new(DbInner {
                 head: Mutex::new((table, schema_id)),
                 promotions: AtomicU64::new(0),
-                shared: Arc::new(Shared { opts, pool }),
+                shared: Arc::new(Shared { opts, pool, plain_schema: AtomicU64::new(0) }),
             }),
         })
     }
@@ -1450,6 +1593,7 @@ impl Snapshot {
             shared: self.shared.clone(),
             id: ForkId(id),
             schema: Cell::new((schema_cookie(&self.table), self.schema_id)),
+            virtual_tables: Cell::new(None),
         })
     }
 
@@ -1780,6 +1924,9 @@ pub struct Fork {
     id: ForkId,
     /// Schema cookie and schema id as of the last snapshot taken.
     schema: Cell<(u32, SchemaId)>,
+    /// Whether the schema with that id has a virtual table, once a snapshot
+    /// was taken of it.
+    virtual_tables: Cell<Option<bool>>,
 }
 
 impl Fork {
@@ -1838,6 +1985,20 @@ impl Fork {
                 _ => SchemaId::of_cookie(fresh_unique_cookie()),
             };
             self.schema.set((cookie, schema_id));
+            self.virtual_tables.set(None);
+        } else if identity.is_by_lineage() {
+            let virtual_tables = self
+                .virtual_tables
+                .get()
+                .unwrap_or_else(|| self.shared.has_virtual_table(schema_id, &self.conn));
+            self.virtual_tables.set(Some(virtual_tables));
+            // Every time, and not only when the fork changed. The change
+            // counter does not say: the caller may have set the exclusive
+            // locking mode, which increments it once.
+            if virtual_tables {
+                schema_id = SchemaId::fresh();
+                self.schema.set((cookie, schema_id));
+            }
         }
         if identity.rewrites_cookie() && SchemaId::of_cookie(cookie) != schema_id {
             // The fork's own file keeps the cookie SQLite wrote; the
@@ -1883,6 +2044,9 @@ impl Drop for Fork {
 
 #[cfg(test)]
 mod tests {
+    use rusqlite::hooks::AuthAction;
+    use rusqlite::limits::Limit;
+
     use super::*;
 
     /// Takes what is written, at most `most` bytes in one call, and refuses
@@ -1909,6 +2073,114 @@ mod tests {
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
         }
+    }
+
+    fn empty() -> Fork {
+        Db::new(Options::default()).unwrap().fork().unwrap()
+    }
+
+    /// A database with every kind of object that is not a virtual table, as
+    /// SQLite itself writes them.
+    fn plain() -> Fork {
+        let fork = empty();
+        fork.conn
+            .execute_batch(
+                "CREATE TABLE t(a PRIMARY KEY, b AS (a), c UNIQUE) WITHOUT ROWID;
+             create table if not exists \"a b\"(id integer primary key autoincrement, v);
+             CREATE TABLE c AS SELECT 1 AS x;
+             CREATE TABLE main.s(x INT) STRICT;
+             create index i on t(b);
+             create unique index u on \"a b\"(v) where v > 0;
+             create view w as select * from t;
+             create trigger g after insert on c begin select 1; end;
+             ALTER TABLE c RENAME TO d;
+             ALTER TABLE d ADD COLUMN y;
+             ANALYZE;",
+            )
+            .unwrap();
+        fork
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "calls into SQLite, which Miri cannot run")]
+    fn a_virtual_table_is_told_from_everything_sqlite_writes() {
+        let conn = &plain().conn;
+        assert!(!has_virtual_table(conn));
+        for module in ["fts5(a)", "fts4(a)", "rtree(id, low, high)"] {
+            conn.execute_batch(&format!("CREATE VIRTUAL TABLE m USING {module};")).unwrap();
+            assert!(has_virtual_table(conn), "{module}");
+            conn.execute_batch("DROP TABLE m;").unwrap();
+            assert!(!has_virtual_table(conn), "{module}, dropped");
+        }
+        assert!(has_virtual_table(&empty().conn), "nothing to see");
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "calls into SQLite, which Miri cannot run")]
+    fn a_row_that_is_not_plainly_something_else_counts_as_a_virtual_table() {
+        for odd in [
+            "sql = NULL",
+            "sql = 'create table d(x, y)'",
+            "sql = 'CREATE/**/VIRTUAL TABLE d USING fts5(x)'",
+            "sql = CAST(sql AS BLOB)",
+            "type = NULL",
+            "type = 'TABLE'",
+            "type = 'view'",
+            "type = 'index', sql = 'CREATE VIRTUAL TABLE d USING fts5(x)'",
+        ] {
+            let conn = &plain().conn;
+            conn.execute_batch(&format!(
+                "PRAGMA writable_schema = ON; UPDATE sqlite_schema SET {odd} WHERE name = 'd';"
+            ))
+            .unwrap();
+            assert!(has_virtual_table(conn), "{odd}");
+        }
+    }
+
+    /// What `on_connect` can leave on a connection holds for the library's
+    /// question too. The question names no function, so none can be put in
+    /// the place of one, and what an authorizer or a limit takes from the
+    /// answer makes it a yes.
+    #[test]
+    #[cfg_attr(miri, ignore = "calls into SQLite, which Miri cannot run")]
+    fn what_is_hidden_or_refused_counts_as_a_virtual_table() {
+        let conn = &mut plain().conn;
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let notes = asked.clone();
+        conn.authorizer(Some(move |question: AuthContext<'_>| {
+            if let AuthAction::Function { function_name } = question.action {
+                notes.lock().push(function_name.to_owned());
+            }
+            Authorization::Allow
+        }))
+        .unwrap();
+        assert!(!has_virtual_table(conn));
+        assert_eq!(*asked.lock(), Vec::<String>::new(), "functions a hook can replace");
+
+        type Hides = fn(&AuthAction<'_>) -> bool;
+        let hidden: [(&str, Hides); 4] = [
+            ("the rows", |action| matches!(action, AuthAction::Select)),
+            ("every column", |action| matches!(action, AuthAction::Read { .. })),
+            ("the type", |action| matches!(action, AuthAction::Read { column_name: "type", .. })),
+            ("the statement", |action| {
+                matches!(action, AuthAction::Read { column_name: "sql", .. })
+            }),
+        ];
+        for (what, hides) in hidden {
+            for answer in [Authorization::Ignore, Authorization::Deny] {
+                conn.authorizer(Some(move |question: AuthContext<'_>| {
+                    if hides(&question.action) { answer } else { Authorization::Allow }
+                }))
+                .unwrap();
+                assert!(has_virtual_table(conn), "{what}: {answer:?}");
+            }
+        }
+        conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>).unwrap();
+        assert!(!has_virtual_table(conn));
+
+        // A row longer than the limit of the connection is an error.
+        conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, 40).unwrap();
+        assert!(has_virtual_table(conn), "a limit");
     }
 
     /// Three pieces and a little of a fourth, no two of them alike.

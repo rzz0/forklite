@@ -6,6 +6,25 @@ moving to a new major version of `rusqlite` counts as a breaking change.
 
 ## Unreleased
 
+- **In 0.1.1 a pooled call could commit a damaged FTS5 index.** It took two
+  branches of one snapshot. On one, `secure-delete` was set and a row
+  deleted. On the other, settings of the same table were changed as many
+  times, the first such delete counting as one, and then a `DELETE`, an
+  `UPDATE` or an `INSERT OR REPLACE` ran through `apply` or `begin`. A search
+  of the snapshot this made could return rows that do not exist and miss some
+  that do, with no error, and so could one of a file exported from it.
+  `PRAGMA integrity_check` on a fork or on the exported file says whether a
+  snapshot is damaged, and `INSERT INTO ft(ft) VALUES('rebuild')`, with the
+  name of the table for `ft`, repairs it: the rows themselves were not
+  touched. A contentless table cannot be rebuilt and has to be filled again.
+  Two more wrong answers had the same cause: a sibling's `rank`, and a pooled
+  `integrity_check` that reported damage in a sound snapshot.
+- With a virtual table of any module in the schema, a pooled connection now
+  goes from a snapshot only to the child it made, and a `read` that wrote
+  closes its connection. Many calls on siblings of one base therefore open a
+  connection each: `apply` after `apply` on one base took about 0.35 ms with
+  20 tables in the schema and 1.3 ms with 200, where it took 12 µs. A
+  database with no virtual table is served as before.
 - The page cache of a reused connection is purged with
   `SQLITE_FCNTL_RESET_CACHE`, which SQLite documents, in place of a forged
   read of the file's change counter, which relied on how the pager is

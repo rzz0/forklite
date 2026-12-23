@@ -59,6 +59,7 @@ Read in `sqlite3.c` 3.55.0 (line numbers are of the amalgamation bundled with
 | Parsed schema: tables, columns, indexes with their **root pages**, views, triggers, foreign keys | `Schema` object of the connection | the schema cookie (offset 40) held in memory, compared **inside a statement's `OP_Transaction`**, line 102293, and otherwise only by `schemaIsValid` after certain compile errors (below) | must not be used for a snapshot with another schema | 01 to 15 |
 | Statistics (`sqlite_stat1`, `sqlite_stat4`) | inside the parsed schema | nothing: a repeated `ANALYZE` does not change the cookie | accepted limit (plan only) | X18 |
 | Prepared statements, with root pages compiled in | `Vdbe` objects, here in rusqlite's statement cache | the statement's own cookie and schema generation, line 102293; on mismatch SQLite compiles it again | nothing, given the invariant below | 07-08 |
+| What a virtual table keeps: FTS5 its configuration, the list of its segments and its totals, FTS4 the `automerge` setting, a module of the application anything | the `sqlite3_vtab` object of the module | FTS5: a counter in the file for the configuration, `PRAGMA data_version` for the segments, and `PRAGMA integrity_check` asks neither; FTS4: nothing | must not be used for a snapshot the connection did not make or serve last | `tests/pool.rs` |
 | Open transaction, locks | pager | none | refuse reuse unless autocommit and unlocked | 16 |
 | `last_insert_rowid` | connection | none | reset to 0 | 16 |
 | Temporary tables, attached databases | connection | none | refuse reuse | 16 |
@@ -358,7 +359,15 @@ per commit.
 - The Go peer was tested with the three minimal programs, not with the 16 groups.
 - No other project that re-points connections was tested. Nothing in this
   document says whether any of them is affected.
-- Virtual tables, `ATTACH`, shared-cache mode, WAL mode and `sqlite3_deserialize`
+- Virtual tables are not part of the matrix. `tests/pool.rs` holds the rule
+  above for FTS5 with single programs, and for FTS5, FTS4 and R-tree with a
+  short random walk over siblings.
+- A change that was rolled back is SQLite's to undo in the memory of a module,
+  and the connection then serves the same snapshot again. FTS5 undoes it.
+  FTS4 keeps the value of an `automerge` that was rolled back, on a connection
+  of stock SQLite too, so the next call may merge segments that a new
+  connection would not. The answers are the same.
+- `ATTACH`, shared-cache mode, WAL mode and `sqlite3_deserialize`
   were not part of the matrix. The library refuses to pool a connection with an
   attached database and does not use WAL.
 - On macOS only the default suite ran (in CI), not the variant matrix.

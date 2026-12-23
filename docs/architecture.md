@@ -169,6 +169,30 @@ with that id; for any other snapshot a new connection is opened.
 [correctness.md](correctness.md) has the failing programs, the
 alternatives that were tried and the limits of this scheme.
 
+**Virtual tables.** A module keeps what it likes in the connection. FTS5 keeps
+the configuration of a table and the list of its segments, and tells by
+counters whether they are still those of the file. The counters repeat across
+siblings, as the schema cookie does, and `PRAGMA integrity_check` does not
+look at them. So when the schema has a virtual table, every transaction that
+changed the file gives its snapshot a new schema id, and a `read` that wrote
+closes its connection. A pooled connection then follows one line of versions,
+which is all a module sees on a connection of stock SQLite, and the library
+has to know nothing about any module.
+
+The price is a new connection for a call on any version but the last one a
+pooled connection made or served. It falls on every module, R-tree too, which
+keeps nothing that was seen to go wrong: a list of harmless modules would be a
+claim about each version of SQLite.
+
+`has_virtual_table` in `db.rs` decides, once for each connection and schema,
+when it first matters. A wrong yes costs a connection and a wrong no can cost
+an index, so it says no only when it sees every row of the schema to be
+something else. A row that is odd, an error, and a schema that an authorizer
+of `on_connect` hides are a yes. A module used by its name alone, without
+`CREATE VIRTUAL TABLE`, is not in the schema and is not seen: one that
+`on_connect` registers must keep nothing of the database between statements.
+Those of the bundled SQLite keep nothing.
+
 `Options::on_connect` runs once per connection, which is where settings such
 as `PRAGMA foreign_keys=ON` belong. A closure that changes connection
 settings would hand them to the next user of that connection, and the library

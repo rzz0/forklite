@@ -1,10 +1,13 @@
 //! The connection pool behind `Snapshot::apply` and `Snapshot::read`: a
 //! reused connection must behave like a new one.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use forklite::{Db, Error, OpenTransaction, Options, Snapshot};
+use forklite::rusqlite::Connection;
+use forklite::rusqlite::limits::Limit;
+use forklite::{Db, Error, OpenTransaction, Options, Policy, Snapshot};
 
 fn db_with_pool(pool_size: usize) -> Result<(Db, Snapshot), Error> {
     let db = Db::new(Options { pool_size, ..Options::default() })?;
@@ -336,6 +339,389 @@ fn every_pooled_call_is_counted_once() -> Result<(), Error> {
     Ok(())
 }
 
+/// A database with an FTS5 table of `rows` rows that all have the word
+/// `cat`. Its pages are small, so that the list of one word takes many.
+fn db_with_fts5(opts: Options, rows: i64) -> Result<(Db, Snapshot), Error> {
+    let db = Db::new(opts)?;
+    let (_, base) = db.head().apply(|tx| {
+        tx.execute_batch(
+            "CREATE VIRTUAL TABLE ft USING fts5(title, body);
+             INSERT INTO ft(ft, rank) VALUES ('pgsz', 64);",
+        )?;
+        tx.execute(
+            "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < ?1)
+             INSERT INTO ft(rowid, title, body)
+             SELECT i, 'cat', iif(i % 50 = 0, 'dog', '') FROM s",
+            [rows],
+        )
+    })?;
+    Ok((db, base))
+}
+
+fn pool_of(pool_size: usize) -> Options {
+    Options { pool_size, ..Options::default() }
+}
+
+fn after(parent: &Snapshot, sql: &str) -> Result<Snapshot, Error> {
+    Ok(parent.apply(|tx| tx.execute_batch(sql))?.1)
+}
+
+fn text(conn: &Connection, sql: &str) -> forklite::rusqlite::Result<String> {
+    conn.query_row(sql, [], |row| row.get(0))
+}
+
+const CHECK: &str = "PRAGMA integrity_check";
+
+/// Two rows that the weights of the columns put in one order or the other.
+const TWO_ROWS: &str = "INSERT INTO ft VALUES ('cat', 'dog dog dog'), ('dog', 'cat cat cat cat');";
+
+/// Two siblings of `base`, which has the table `ft` with [`TWO_ROWS`], each
+/// with a weight of its own, are asked for the best row in turn. Each
+/// changes the configuration of the table once, so FTS5 counts one change in
+/// both and cannot tell one from the other.
+fn siblings_rank_apart(base: &Snapshot) -> Result<(), Error> {
+    let weigh =
+        |how: &str| after(base, &format!("INSERT INTO ft(ft, rank) VALUES ('rank', '{how}');"));
+    let (title, body) = (weigh("bm25(100.0, 1.0)")?, weigh("bm25(1.0, 100.0)")?);
+    let best = "SELECT title FROM ft WHERE ft MATCH 'dog' ORDER BY rank LIMIT 1";
+    for _ in 0..2 {
+        assert_eq!(title.read(|c| text(c, best))?, "dog");
+        assert_eq!(body.read(|c| text(c, best))?, "cat");
+    }
+    Ok(())
+}
+
+#[test]
+fn siblings_rank_by_their_own_setting_of_fts5() -> Result<(), Error> {
+    let (_db, base) = db_with_fts5(pool_of(1), 0)?;
+    siblings_rank_apart(&after(&base, TWO_ROWS)?)
+}
+
+/// SQLite opens a table as its statement in the schema says. An image can
+/// give a virtual table a root page, and write its type in capitals, and the
+/// table works.
+#[test]
+fn an_image_whose_schema_lies_about_a_virtual_table_is_not_believed() -> Result<(), Error> {
+    let _forks = forks();
+    for lie in ["rootpage = 2", "type = 'TABLE'", "rootpage = 2, type = 'Table'"] {
+        let (_db, base) = db_with_fts5(pool_of(0), 0)?;
+        let fork = after(&base, TWO_ROWS)?.fork()?;
+        fork.conn().execute_batch(&format!(
+            "PRAGMA writable_schema = ON;
+             UPDATE sqlite_schema SET {lie} WHERE name = 'ft';"
+        ))?;
+        let image = fork.snapshot()?.export_bytes();
+        siblings_rank_apart(&Db::import_bytes(&image, pool_of(1))?.head())?;
+    }
+    Ok(())
+}
+
+/// A policy refuses to open a table of `dbstat`, and says what a statement
+/// may read. Neither hides a virtual table from the library.
+#[test]
+fn a_policy_does_not_hide_a_virtual_table() -> Result<(), Error> {
+    let _forks = forks();
+    let fork = Db::new(pool_of(0))?.fork()?;
+    fork.conn().execute_batch(&format!(
+        "CREATE VIRTUAL TABLE pages USING dbstat;
+         CREATE VIRTUAL TABLE ft USING fts5(title, body); {TWO_ROWS}"
+    ))?;
+    let image = fork.snapshot()?.export_bytes();
+    for policy in [Policy::Trusted, Policy::Dml, Policy::DmlDdl] {
+        let opts = Options { policy, ..pool_of(1) };
+        siblings_rank_apart(&Db::import_bytes(&image, opts)?.head())?;
+    }
+    Ok(())
+}
+
+/// A limit set in `on_connect` holds for the library's own look at the
+/// schema, which here meets a statement longer than the limit.
+#[test]
+fn a_limit_of_the_hook_does_not_hide_a_virtual_table() -> Result<(), Error> {
+    let _forks = forks();
+    let fork = Db::new(pool_of(0))?.fork()?;
+    let long = "x".repeat(3000);
+    fork.conn().execute_batch(&format!(
+        "CREATE TABLE wide({long}); CREATE VIRTUAL TABLE ft USING fts5(title, body); {TWO_ROWS}"
+    ))?;
+    let image = fork.snapshot()?.export_bytes();
+    let hook = Arc::new(|conn: &Connection| {
+        // Has SQLite read the schema while it can.
+        conn.query_row("SELECT count(*) FROM wide", [], |_| Ok(()))?;
+        conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, 2000).map(|_| ())
+    });
+    let opts = Options { on_connect: Some(hook), ..pool_of(1) };
+    siblings_rank_apart(&Db::import_bytes(&image, opts)?.head())
+}
+
+/// An index of FTS5 in which a delete was made with the configuration of a
+/// sibling. `usermerge` stands for any second change: two on each side.
+fn cut_beside_a_secure_sibling(base: &Snapshot) -> Result<Snapshot, Error> {
+    let plain = after(
+        base,
+        "INSERT INTO ft(ft, rank) VALUES ('automerge', 4);
+         INSERT INTO ft(ft, rank) VALUES ('usermerge', 4);",
+    )?;
+    // The first such delete writes the version of the format, which is the
+    // second change of the configuration here.
+    let _secure = after(
+        base,
+        "INSERT INTO ft(ft, rank) VALUES ('secure-delete', 1);
+         DELETE FROM ft WHERE rowid = 5;",
+    )?;
+    after(&plain, "DELETE FROM ft WHERE rowid >= 54;")
+}
+
+const LAST: &str = "SELECT group_concat(rowid) FROM \
+                    (SELECT rowid FROM ft WHERE ft MATCH 'cat' ORDER BY rowid DESC LIMIT 3)";
+
+#[test]
+fn a_write_to_a_sibling_leaves_its_fts5_index_sound() -> Result<(), Error> {
+    let _forks = forks();
+    for pool_size in [0, 1, 16] {
+        let (_db, base) = db_with_fts5(pool_of(pool_size), 100)?;
+        let fork = cut_beside_a_secure_sibling(&base)?.fork()?;
+        assert_eq!(text(fork.conn(), LAST)?, "53,52,51", "pool of {pool_size}");
+        assert_eq!(text(fork.conn(), CHECK)?, "ok", "pool of {pool_size}");
+    }
+    Ok(())
+}
+
+/// What the changelog tells a user of 0.1.1 to do. The mode that goes by the
+/// schema cookie alone does what that version did. The published crate has no
+/// such mode, so there this test is left out.
+#[cfg(feature = "experimental")]
+#[test]
+fn a_rebuild_repairs_the_index_that_0_1_1_damaged() -> Result<(), Error> {
+    use forklite::{Experiment, SchemaIdentity};
+
+    let _forks = forks();
+    let old = Experiment { schema_identity: SchemaIdentity::CookieOnly, ..Experiment::default() };
+    let (_db, base) = db_with_fts5(Options { experiment: old, ..pool_of(1) }, 100)?;
+    let fork = cut_beside_a_secure_sibling(&base)?.fork()?;
+    let content = "SELECT group_concat(rowid || title || body) FROM ft";
+    let before = text(fork.conn(), content)?;
+    assert_eq!(text(fork.conn(), LAST)?, "0,53,52");
+    assert_ne!(text(fork.conn(), CHECK)?, "ok");
+    fork.conn().execute_batch("INSERT INTO ft(ft) VALUES ('rebuild');")?;
+    assert_eq!(text(fork.conn(), LAST)?, "53,52,51");
+    assert_eq!(text(fork.conn(), CHECK)?, "ok");
+    assert_eq!(text(fork.conn(), content)?, before);
+
+    // A table that keeps no content has nothing to rebuild from.
+    fork.conn().execute_batch("CREATE VIRTUAL TABLE bare USING fts5(a, content = '');")?;
+    assert!(fork.conn().execute_batch("INSERT INTO bare(bare) VALUES ('rebuild');").is_err());
+    Ok(())
+}
+
+#[test]
+fn the_integrity_check_of_a_sibling_reads_its_own_fts5_index() -> Result<(), Error> {
+    let _forks = forks();
+    let (_db, base) = db_with_fts5(pool_of(1), 3)?;
+    // No setting changes here. FTS5 keeps the list of the segments of its
+    // index, and its integrity check does not ask whether the file moved.
+    let one = after(&base, "INSERT INTO ft(ft) VALUES ('optimize');")?;
+    let two = after(&base, "INSERT INTO ft VALUES ('bird', '');")?;
+    for _ in 0..2 {
+        assert_eq!(one.read(|c| text(c, CHECK))?, "ok");
+        assert_eq!(two.read(|c| text(c, CHECK))?, "ok");
+    }
+    // Nor after a `read` that wrote and looked at what it wrote, which is
+    // thrown away.
+    base.read(|c| {
+        c.execute_batch("INSERT INTO ft VALUES ('bird', '');")?;
+        text(c, "SELECT title FROM ft WHERE ft MATCH 'bird'")
+    })?;
+    assert_eq!(base.read(|c| text(c, CHECK))?, "ok");
+
+    // The same between two snapshots of one fork. In the exclusive locking
+    // mode the change counter of the file moves once and then stays.
+    let fork = base.fork()?;
+    fork.conn()
+        .execute_batch("PRAGMA locking_mode = EXCLUSIVE; INSERT INTO ft VALUES ('ant', '');")?;
+    let first = fork.snapshot()?;
+    fork.conn().execute_batch("INSERT INTO ft(ft) VALUES ('optimize');")?;
+    let second = fork.snapshot()?;
+    for snapshot in [&first, &second, &first] {
+        assert_eq!(snapshot.read(|c| text(c, CHECK))?, "ok");
+    }
+    Ok(())
+}
+
+/// Whether the schema has a virtual table is asked once and remembered. The
+/// answer must not outlive the schema it is about.
+#[test]
+fn a_virtual_table_made_or_dropped_later_is_noticed() -> Result<(), Error> {
+    let _forks = forks();
+    const MAKE: &str = "CREATE VIRTUAL TABLE ft USING fts5(title, body);";
+    let db = Db::new(pool_of(1))?;
+    let plain = after(&db.head(), "CREATE TABLE t(v);")?;
+    let asked = after(&plain, "INSERT INTO t VALUES (1);")?;
+    siblings_rank_apart(&after(&asked, &format!("{MAKE} {TWO_ROWS}"))?)?;
+
+    let fork = plain.fork()?;
+    let snapshot_after = |sql: &str| -> Result<Snapshot, Error> {
+        fork.conn().execute_batch(sql)?;
+        fork.snapshot()
+    };
+    snapshot_after("INSERT INTO t VALUES (1);")?;
+    snapshot_after(&format!("{MAKE} {TWO_ROWS}"))?;
+    let one = snapshot_after("INSERT INTO ft VALUES ('ant', '');")?;
+    let two = snapshot_after("INSERT INTO ft(ft) VALUES ('optimize');")?;
+    for snapshot in [&one, &two, &one] {
+        assert_eq!(snapshot.read(|c| text(c, CHECK))?, "ok");
+    }
+
+    // With the last one gone, one connection serves all that follow.
+    let bare = snapshot_after("DROP TABLE ft;")?;
+    let more = snapshot_after("INSERT INTO t VALUES (2);")?;
+    let (opened, ..) = pool_counts(&db);
+    for snapshot in [&bare, &more, &bare] {
+        snapshot.read(|c| text(c, CHECK))?;
+    }
+    assert_eq!(pool_counts(&db).0, opened + 1);
+    Ok(())
+}
+
+#[test]
+fn with_a_virtual_table_a_connection_follows_one_line_of_versions() -> Result<(), Error> {
+    let (db, base) = db_with_fts5(pool_of(16), 3)?;
+    assert_eq!(pool_counts(&db), (1, 0, 0));
+    // Down the line it made, on a transaction handed out too, and again and
+    // again on one version: no other connection is opened.
+    let mut last = base.clone();
+    for _ in 0..5 {
+        last = after(&last, "INSERT INTO ft VALUES ('ant', '');")?;
+        let mut tx = last.begin()?;
+        tx.conn().unwrap().execute_batch("DELETE FROM ft WHERE title = 'ant';")?;
+        last = tx.commit()?;
+        assert!(last.apply(|tx| tx.execute_batch("DELETE FROM ft; SELECT * FROM none")).is_err());
+        assert_eq!(last.read(|c| text(c, CHECK))?, "ok");
+    }
+    assert_eq!(pool_counts(&db), (1, 20, 0));
+    // A version it left behind needs another, and keeps it.
+    for _ in 0..3 {
+        assert_eq!(base.read(|c| text(c, CHECK))?, "ok");
+    }
+    assert_eq!(pool_counts(&db), (2, 22, 0));
+    // A `read` that wrote costs its connection.
+    base.read(|c| c.execute_batch("INSERT INTO ft VALUES ('ant', '');"))?;
+    assert_eq!(pool_counts(&db), (2, 23, 1));
+    // Once the last virtual table is gone, one connection serves them all.
+    let plain = after(&last, "DROP TABLE ft; CREATE TABLE t(v);")?;
+    let children: Vec<Snapshot> = (0..4)
+        .map(|n| after(&plain, &format!("INSERT INTO t VALUES ({n});")))
+        .collect::<Result<_, _>>()?;
+    for child in &children {
+        assert_eq!(child.read(|c| text(c, "SELECT count(*) || '' FROM t"))?, "1");
+    }
+    assert_eq!(pool_counts(&db), (2, 32, 1));
+    Ok(())
+}
+
+/// What a step of the walk below runs, `?` being a number under 100. The
+/// first half changes what a module keeps in memory, the second the rows.
+const STEPS: [&str; 18] = [
+    "INSERT INTO ft(ft, rank) VALUES ('rank', 'bm25(100.0, 1.0)');",
+    "INSERT INTO ft(ft, rank) VALUES ('rank', 'bm25(1.0, 100.0)');",
+    "INSERT INTO ft(ft, rank) VALUES ('secure-delete', 1);",
+    "INSERT INTO ft(ft, rank) VALUES ('secure-delete', 1); DELETE FROM ft WHERE rowid = ?;",
+    "INSERT INTO ft(ft, rank) VALUES ('usermerge', 4);",
+    "INSERT INTO ft(ft, rank) VALUES ('crisismerge', 3);",
+    "INSERT INTO ft(ft, rank) VALUES ('pgsz', 40 + ?);",
+    "INSERT INTO ft(ft) VALUES ('optimize');",
+    "INSERT INTO f4(f4) VALUES ('automerge=2');",
+    "DELETE FROM ft WHERE rowid >= ?;",
+    "DELETE FROM ft WHERE rowid % 9 = ? % 9;",
+    "UPDATE ft SET body = 'dog cow' WHERE rowid % 7 = ? % 7;",
+    "INSERT INTO ft(title, body) SELECT 'dog', 'cat ' || id FROM rt WHERE id > ?;",
+    "INSERT INTO ft(title, body) SELECT 'cat cat', 'dog' FROM rt LIMIT ?;",
+    "INSERT INTO f4 SELECT 'cat ' || id FROM rt WHERE id < ?;",
+    "DELETE FROM f4 WHERE docid % 5 = ? % 5;",
+    "INSERT OR REPLACE INTO rt SELECT id + ?, low + ?, high + 100 FROM rt WHERE id < 40;",
+    "DELETE FROM rt WHERE id % 11 = ? % 11;",
+];
+
+/// What every snapshot of the walk is asked, each an answer of one text.
+const QUESTIONS: [&str; 5] = [
+    CHECK,
+    "SELECT ifnull(group_concat(rowid || ':' || round(rank, 4)), '') FROM \
+     (SELECT rowid, rank FROM ft WHERE ft MATCH 'dog' ORDER BY rank LIMIT 4)",
+    "SELECT ifnull(group_concat(rowid), '') FROM \
+     (SELECT rowid FROM ft WHERE ft MATCH 'cat' ORDER BY rowid DESC)",
+    "SELECT ifnull(group_concat(docid), '') FROM f4 WHERE f4 MATCH 'cat'",
+    "SELECT count(*) || ifnull(sum(id), '') FROM rt WHERE low < 60 AND high > 30",
+];
+
+/// A tree of siblings whose modules are configured and written to at random,
+/// built twice: through a small pool, and with a connection for each call.
+/// What a pooled call answers, and what a snapshot made by one holds on a
+/// connection of its own, is what the second tree says.
+#[test]
+fn siblings_with_virtual_tables_answer_as_on_connections_of_their_own() -> Result<(), Error> {
+    let _forks = forks();
+    let answer = |c: &Connection, sql: &str| text(c, sql).unwrap_or_else(|why| why.to_string());
+    let mut wrong: BTreeMap<&str, (u32, String)> = BTreeMap::new();
+    for seed in 1..=13_u64 {
+        // The generator of Lehmer, with the modulus 2^31 - 1.
+        let mut state = seed * 48_271;
+        let mut below = |n: usize| {
+            state = state * 48_271 % 0x7fff_ffff;
+            usize::try_from(state).unwrap() % n
+        };
+        let make = |pool_size| {
+            let (_, base) = db_with_fts5(pool_of(pool_size), 100)?;
+            after(
+                &base,
+                "CREATE VIRTUAL TABLE f4 USING fts4(a);
+                 CREATE VIRTUAL TABLE rt USING rtree(id, low, high);
+                 WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 80)
+                 INSERT INTO rt SELECT i, i, i + 5 FROM s;",
+            )
+        };
+        let mut tree = vec![(make(1 + below(3))?, make(0)?)];
+        for step in 0..30 {
+            let mut sql = String::new();
+            for _ in 0..=below(3) {
+                sql += &STEPS[below(STEPS.len())].replace('?', &below(100).to_string());
+            }
+            let (pooled, alone) = &tree[below(tree.len())];
+            let mut hold = |what, got: String, want: &str| {
+                if got != want {
+                    let how = format!("seed {seed}, step {step}, `{sql}`: {got}, not {want}");
+                    wrong.entry(what).or_insert((0, how)).0 += 1;
+                }
+            };
+            match below(6) {
+                0 => {
+                    let failing = format!("{sql} SELECT * FROM none;");
+                    assert!(after(pooled, &failing).is_err());
+                }
+                1 => pooled.read(|c| c.execute_batch(&sql))?,
+                _ => {
+                    let made = (after(pooled, &sql)?, after(alone, &sql)?);
+                    let fork = made.0.fork()?;
+                    let kept = QUESTIONS.map(|question| answer(fork.conn(), question));
+                    let want =
+                        made.1.read(|c| Ok(QUESTIONS.map(|question| answer(c, question))))?;
+                    for (kept, want) in kept.into_iter().zip(&want) {
+                        hold("kept", kept, want);
+                    }
+                    tree.push(made);
+                }
+            }
+            for _ in 0..3 {
+                let (pooled, alone) = &tree[below(tree.len())];
+                let question = QUESTIONS[below(QUESTIONS.len())];
+                let want = alone.read(|c| Ok(answer(c, question)))?;
+                let got = pooled.read(|c| Ok(answer(c, question)))?;
+                hold(if question == CHECK { "checked" } else { "read" }, got, &want);
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    Ok(())
+}
 /// The value of the row `id`, read on the connection of a transaction that
 /// is open.
 fn seen_inside(tx: &OpenTransaction, id: i64) -> i64 {
