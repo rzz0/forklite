@@ -91,6 +91,7 @@ struct Opened {
     limits: Limits,
 }
 
+#[expect(clippy::too_many_arguments, reason = "the keyword arguments of `Database`, one by one")]
 fn opened(
     pool_size: usize,
     cache_pages: u32,
@@ -99,6 +100,7 @@ fn opened(
     max_rows: Option<u64>,
     max_bytes: Option<u64>,
     deadline: Option<f64>,
+    quota_pages: Option<u64>,
 ) -> PyResult<Opened> {
     let policy = match policy {
         "trusted" => forklite::Policy::Trusted,
@@ -128,6 +130,7 @@ fn opened(
         lookaside,
         policy,
         deadline,
+        quota_pages,
         ..forklite::Options::default()
     };
     Ok(Opened { opts, limits: Limits { rows: max_rows, bytes: max_bytes } })
@@ -165,6 +168,15 @@ fn opened(
 /// `SQLITE_INTERRUPT`. It stops a statement that runs long, not a call made
 /// of short ones, and a commit is never what is stopped. `None` is no
 /// deadline, and a `Fork` has none.
+///
+/// `quota_pages` is how many pages of 4 KiB the files of one such call, or
+/// of one transaction from its `begin` to its end, may hold at one time
+/// beyond the pages of its snapshot: the private copy it writes and what
+/// SQLite keeps in temporary files for it. A write that needs a page more
+/// fails with `SqliteError` and the code `SQLITE_FULL`, and the call keeps
+/// nothing. With a quota `SAVEPOINT` is refused under every policy. It
+/// bounds those pages, not the memory of the process. `None` is no quota,
+/// and a `Fork` has none.
 #[pyclass(module = "forklite", frozen)]
 struct Database {
     db: forklite::Db,
@@ -185,6 +197,7 @@ impl Database {
         max_rows=Some(MAX_ROWS),
         max_bytes=Some(MAX_BYTES),
         deadline=None,
+        quota_pages=None,
     ))]
     fn new(
         py: Python<'_>,
@@ -195,9 +208,18 @@ impl Database {
         max_rows: Option<u64>,
         max_bytes: Option<u64>,
         deadline: Option<f64>,
+        quota_pages: Option<u64>,
     ) -> PyResult<Self> {
-        let Opened { opts, limits } =
-            opened(pool_size, cache_pages, lookaside, policy, max_rows, max_bytes, deadline)?;
+        let Opened { opts, limits } = opened(
+            pool_size,
+            cache_pages,
+            lookaside,
+            policy,
+            max_rows,
+            max_bytes,
+            deadline,
+            quota_pages,
+        )?;
         let db = py.detach(|| forklite::Db::new(opts)).map_err(Fail::Lib)?;
         Ok(Database { db, limits })
     }
@@ -228,7 +250,8 @@ impl Database {
     }
 
     /// Memory in use by the process, in pages of 4 KiB and in nodes of the
-    /// page tree, and what the connection pool of this database did.
+    /// page tree, what the connection pool of this database did, and what
+    /// its calls held and wrote under a page quota.
     fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let stats = self.db.stats();
         let out = PyDict::new(py);
@@ -240,6 +263,9 @@ impl Database {
         out.set_item("pool_opened", stats.pool_opened)?;
         out.set_item("pool_reused", stats.pool_reused)?;
         out.set_item("pool_discarded", stats.pool_discarded)?;
+        out.set_item("quota_peak_pages", stats.quota_peak_pages)?;
+        out.set_item("quota_written_pages", stats.quota_written_pages)?;
+        out.set_item("quota_refused", stats.quota_refused)?;
         Ok(out)
     }
 
@@ -264,6 +290,7 @@ impl Database {
     max_rows=Some(MAX_ROWS),
     max_bytes=Some(MAX_BYTES),
     deadline=None,
+    quota_pages=None,
 ))]
 #[expect(clippy::too_many_arguments, reason = "the keyword arguments of `Database`, one by one")]
 fn load(
@@ -276,9 +303,18 @@ fn load(
     max_rows: Option<u64>,
     max_bytes: Option<u64>,
     deadline: Option<f64>,
+    quota_pages: Option<u64>,
 ) -> PyResult<Database> {
-    let Opened { opts, limits } =
-        opened(pool_size, cache_pages, lookaside, policy, max_rows, max_bytes, deadline)?;
+    let Opened { opts, limits } = opened(
+        pool_size,
+        cache_pages,
+        lookaside,
+        policy,
+        max_rows,
+        max_bytes,
+        deadline,
+        quota_pages,
+    )?;
     let db = py.detach(|| forklite::Db::import_file(path, opts)).map_err(Fail::Lib)?;
     Ok(Database { db, limits })
 }
@@ -298,6 +334,7 @@ fn load(
     max_rows=Some(MAX_ROWS),
     max_bytes=Some(MAX_BYTES),
     deadline=None,
+    quota_pages=None,
 ))]
 #[expect(clippy::too_many_arguments, reason = "the keyword arguments of `Database`, one by one")]
 fn loads(
@@ -310,9 +347,18 @@ fn loads(
     max_rows: Option<u64>,
     max_bytes: Option<u64>,
     deadline: Option<f64>,
+    quota_pages: Option<u64>,
 ) -> PyResult<Database> {
-    let Opened { opts, limits } =
-        opened(pool_size, cache_pages, lookaside, policy, max_rows, max_bytes, deadline)?;
+    let Opened { opts, limits } = opened(
+        pool_size,
+        cache_pages,
+        lookaside,
+        policy,
+        max_rows,
+        max_bytes,
+        deadline,
+        quota_pages,
+    )?;
     // `bytes` never change, and the caller holds them for the length of the
     // call, so they are read with the interpreter lock released.
     let db = py.detach(|| forklite::Db::import_bytes(data, opts)).map_err(Fail::Lib)?;
