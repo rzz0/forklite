@@ -28,6 +28,9 @@ changes its schema, and reaches nothing else. What one statement returns is
 bounded too, by ``max_rows`` and ``max_bytes``, and one that returns more
 raises :class:`LimitError`. A :class:`Fork` is under no policy and has no
 limit: it is for SQL the program wrote itself.
+
+:mod:`forklite.env` is a layer over these for evaluating a program that
+writes SQL: one base, and many episodes that each go their own way from it.
 """
 
 from ._forklite import (

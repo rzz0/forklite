@@ -222,6 +222,62 @@ a row or a key the answer has to hold, raises a `forklite.Error` and no part
 of the answer is given; `CAST(v AS BLOB)` in a query reads such bytes. The
 Rust crate does not count `diff` as part of its stable API yet.
 
+## Episodes: `forklite.env`
+
+A module for evaluating a program that writes SQL, an agent for one, against
+a database. There is one base, the snapshot every episode starts at, and an
+episode is a line of snapshots of its own: what one episode does no other
+sees, and going back is free.
+
+```python
+from forklite.env import Environment
+
+env = Environment.load("app.db")      # or Environment(db) for a database you opened
+episode = env.episode()               # starts at the base
+
+names = episode.sql("SELECT name FROM users WHERE id = ?", (1,))
+before = episode.checkpoint()         # a snapshot, kept for as long as you keep it
+episode.sql("DELETE FROM users WHERE id = ?", (2,))
+changes = episode.diff()              # from the base to where the episode is
+episode.rewind(before)                # back to the checkpoint
+episode.reset()                       # back to the base
+```
+
+| Object | What it is |
+|---|---|
+| `Environment` | A database and a base: `database`, `base`, `episode()` for a new episode. `Environment(database, base=None)` is of a database you opened; `Environment.load(path)` and `Environment.loads(data)` open one |
+| `Episode` | A line of snapshots from the base: `sql`, `checkpoint`, `rewind`, `reset`, `diff`, and `environment` |
+
+**What holds the SQL is the database.** An episode runs its statements under
+the policy, the limits, the deadline and the quota its database was opened
+with. `Environment.load` and `Environment.loads` take the options of
+`forklite.load` and open a database with a deadline of 30 seconds, the policy
+`"dml"` and a quota of 16,384 pages (64 MiB) unless told. The 30 seconds are
+a round number with no measurement behind it. `Environment(database)` takes a
+database as it is and adds nothing: a plain `forklite.Database()` handed to
+it has no deadline, no quota and the policy `"dml_ddl"`. A database under
+`"trusted"` is refused with `ValueError`, however it was opened.
+
+**`sql` runs one statement** with its parameters, returns its rows as `query`
+does and moves the episode to the snapshot after it. A statement that fails
+raises what it raises on a snapshot (`SqliteError` with its `code`,
+`LimitError`) and leaves the episode where it was, with nothing of what it
+wrote. A statement that writes nothing makes no version: the episode stays
+at the same snapshot. `sql` does not say how many rows a statement changed;
+`RETURNING` gives the rows themselves. The deadline and the quota are of
+each statement, not of the episode: an episode of many statements can run
+for longer than the deadline, and the snapshots it leaves behind are in no
+count.
+
+**A checkpoint is a `Snapshot`**, the one the episode is at, and it can be
+used as any other. `rewind` takes any snapshot of the same database: one
+another episode took, or one the program made itself. What is asked is the
+database and not where the snapshot came from, so an episode can be put
+somewhere that does not descend from its base. A snapshot of another
+database raises `ValueError`, and so does a `base` of another database. The
+base is the head of the database when the environment is made, and does not
+follow the head afterwards.
+
 ## Three things to know
 
 **Connections are reused.** `Snapshot` and `Transaction` run on connections
@@ -286,5 +342,6 @@ snapshot against an independent copy made with the backup API
 (`tests/test_differential.py`), every value against what `sqlite3` stores
 and returns for it (`tests/test_values.py`), and every diff by applying it to
 such a copy of the first snapshot, which must then hold what the copy of the
-second holds (`tests/test_diff.py`). `FORKLITE_FIRST_SEED` moves the seeds of
+second holds (`tests/test_diff.py`). Every episode is compared with a copy
+of its own after each step (`tests/test_env.py`). `FORKLITE_FIRST_SEED` moves the seeds of
 the first.
