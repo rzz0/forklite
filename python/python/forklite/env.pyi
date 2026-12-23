@@ -25,7 +25,7 @@ class Environment:
         max_bytes: int | None = 67_108_864,
         deadline: float | None = 30.0,
         quota_pages: int | None = 16_384,
-    ) -> Environment: ...
+    ) -> Self: ...
     @classmethod
     def loads(
         cls,
@@ -39,7 +39,7 @@ class Environment:
         max_bytes: int | None = 67_108_864,
         deadline: float | None = 30.0,
         quota_pages: int | None = 16_384,
-    ) -> Environment: ...
+    ) -> Self: ...
     @property
     def database(self) -> Database: ...
     @property
