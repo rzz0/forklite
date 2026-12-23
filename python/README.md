@@ -36,7 +36,7 @@ has it.
 | Object | What it is | Its SQL methods return |
 |---|---|---|
 | `Database` | A pointer to the head snapshot: `head`, `fork`, `promote`, `compare_and_promote`, `stats`; and what it was opened with: `pool_size`, `policy`, `deadline`, `quota_pages` | |
-| `Snapshot` | A version that never changes: `query`, `query_dicts`, `execute`, `executemany`, `executescript`, `begin`, `fork`, `diff`, `to_bytes`, `save`, `page_count`, `same_as`, `is_of` | rows, or a **new snapshot** |
+| `Snapshot` | A version that never changes: `query`, `query_dicts`, `execute`, `executemany`, `executescript`, `begin`, `fork`, `diff`, `to_bytes`, `save`, `page_count`, `size_bytes`, `sqlite_page_size`, `same_as`, `is_of` | rows, or a **new snapshot** |
 | `Transaction` | A transaction in progress on a branch, from `snapshot.begin()`. It commits at the end of its `with` block and rolls back on an exception; `snapshot` is what it committed | rows, or the number of rows changed |
 | `Fork` | A branch with a connection of its own, from `snapshot.fork()`. Statements commit one by one, `snapshot()` gives what is committed, `close()` discards the rest | rows, or the number of rows changed |
 
@@ -44,6 +44,14 @@ has it.
 database file and from its bytes; `Snapshot.save` and `Snapshot.to_bytes` go
 the other way. `forklite.sqlite_version()` is the version of the SQLite that
 is compiled in.
+
+`page_count` counts units of 4 KiB, whatever pages SQLite uses. `size_bytes`
+is the exact length of the database, that of `to_bytes()`, and
+`sqlite_page_size` the size in bytes SQLite gave its pages. It is `None` for
+a database nothing was written to, and raises `InvalidImageError` when the
+header gives a size SQLite does not take, as that of a damaged file that was
+loaded can. The Rust crate does not count the last two as part of its stable
+API yet.
 
 A snapshot belongs to the database it came from: it runs its SQL on that
 database's connections, under the policy, the limits, the deadline and the

@@ -619,6 +619,26 @@ impl Snapshot {
         self.snapshot.page_count()
     }
 
+    /// The size of the database in bytes, which is the length of what
+    /// `to_bytes` returns: 0 for a database nothing was written to yet.
+    #[getter]
+    fn size_bytes(&self) -> u64 {
+        self.snapshot.size_bytes()
+    }
+
+    /// The size in bytes SQLite gave a page of this database, or `None` for
+    /// a database nothing was written to yet. It is not the unit of
+    /// `page_count`, which is 4 KiB in every database.
+    ///
+    /// Raises `InvalidImageError` when the header of the database gives a
+    /// size that is none SQLite takes. A damaged file that was loaded can
+    /// have such a header, and so can a fork that rolled back with `PRAGMA
+    /// journal_mode=OFF`.
+    #[getter]
+    fn sqlite_page_size(&self) -> PyResult<Option<u32>> {
+        Ok(self.snapshot.sqlite_page_size().map_err(Fail::Lib)?)
+    }
+
     /// Whether both are the same version of the database.
     fn same_as(&self, other: &Snapshot) -> bool {
         self.snapshot.ptr_eq(&other.snapshot)

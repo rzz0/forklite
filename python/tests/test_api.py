@@ -157,6 +157,57 @@ def test_a_database_round_trips_through_bytes_and_files(db, tmp_path):
         child.save(tmp_path / "no such directory" / "out.db")
 
 
+@pytest.mark.parametrize("page_size", [512, 4096, 65536])
+def test_the_size_in_bytes_and_the_page_size_are_those_sqlite_gives(page_size):
+    stock = sqlite3.connect(":memory:")
+    stock.executescript(f"PRAGMA page_size={page_size}; CREATE TABLE t(v);")
+    assert stock.execute("PRAGMA page_size").fetchall() == [(page_size,)]
+    # One page for the schema and one for the table.
+    assert stock.execute("PRAGMA page_count").fetchall() == [(2,)]
+    data = stock.serialize()
+
+    base = forklite.loads(data).head
+    assert (base.size_bytes, base.sqlite_page_size) == (2 * page_size, page_size)
+    assert len(data) == len(base.to_bytes()) == base.size_bytes
+    # The unit of `page_count` is 4 KiB in each of them.
+    assert base.page_count == {512: 1, 4096: 2, 65536: 32}[page_size]
+
+    grow = "INSERT INTO t VALUES (zeroblob(200000))"
+    child = base.execute(grow)
+    stock.execute(grow)
+    stock.commit()
+    assert (child.size_bytes, child.sqlite_page_size) == (len(stock.serialize()), page_size)
+    assert base.size_bytes == 2 * page_size
+    stock.close()
+
+
+def test_a_vacuum_to_another_page_size_is_seen(db):
+    base = db.head
+    before = (base.size_bytes, base.sqlite_page_size)
+    with base.fork() as fork:
+        fork.executescript("PRAGMA page_size = 512; VACUUM;")
+        after = fork.snapshot()
+        assert after.sqlite_page_size == 512
+        assert fork.query("PRAGMA page_count") == [(after.size_bytes // 512,)]
+    assert (base.size_bytes, base.sqlite_page_size) == before == (8192, 4096)
+
+
+def test_an_empty_database_has_no_page_size_and_a_damaged_one_an_error():
+    for empty in (forklite.Database().head, forklite.loads(b"").head):
+        assert (empty.size_bytes, empty.page_count) == (0, 0)
+        assert empty.sqlite_page_size is None
+
+    data = bytearray(image())
+    data[16:18] = (3000).to_bytes(2, "big")
+    damaged = forklite.loads(bytes(data)).head
+    assert damaged.size_bytes == len(data)
+    with pytest.raises(forklite.InvalidImageError, match="page size"):
+        damaged.sqlite_page_size
+    # SQLite says the same of it on the first read.
+    with pytest.raises(forklite.SqliteError, match="not a database"):
+        damaged.query("SELECT 1 FROM users")
+
+
 def test_stats_say_what_the_pool_did():
     db = forklite.loads(image())
     before = db.stats()

@@ -24,6 +24,9 @@ const WAL_FORMAT: u8 = 2;
 /// Offset of the schema cookie in the database header. SQLite increments it
 /// on every schema change.
 const SCHEMA_COOKIE_OFFSET: u64 = 40;
+/// Offset of the two bytes of the database header that give the size of a
+/// page of SQLite's.
+const PAGE_SIZE_OFFSET: u64 = 16;
 
 static LIVE_FORKS: AtomicUsize = AtomicUsize::new(0);
 static NEXT_SCHEMA_ID: AtomicU64 = AtomicU64::new(1);
@@ -747,7 +750,17 @@ impl fmt::Display for HeadMoved {
 
 impl std::error::Error for HeadMoved {}
 
-/// Opens a connection whose main database file is `table`.
+/// The size of a page that bytes 16 and 17 of a database header give, when
+/// it is one SQLite takes: a power of two from 512 to 65536. The largest
+/// does not fit in the two bytes, and 1 stands for it.
+fn page_size_in_header(bytes: [u8; 2]) -> Option<u32> {
+    match u16::from_be_bytes(bytes) {
+        1 => Some(65_536),
+        size if size >= 512 && size.is_power_of_two() => Some(u32::from(size)),
+        _ => None,
+    }
+}
+
 /// The length in bytes the header of a database image gives the database,
 /// when it gives one that SQLite itself goes by.
 ///
@@ -755,20 +768,15 @@ impl std::error::Error for HeadMoved {}
 /// not zero and the change counter (bytes 24 to 27) equals the
 /// version-valid-for number (bytes 92 to 95); a file last written by a
 /// SQLite older than 3.7.0 does not pass, and SQLite then goes by the length
-/// of the file. Bytes 16 and 17 are the size of a page, where 1 stands for
-/// 65536.
+/// of the file.
 fn length_in_header(image: &[u8]) -> Option<u64> {
     let word = |at: usize| Some(u32::from_be_bytes(*image.get(at..)?.first_chunk()?));
     let pages = word(28)?;
     if pages == 0 || word(24)? != word(92)? {
         return None;
     }
-    let page = match u16::from_be_bytes(*image.get(16..)?.first_chunk()?) {
-        1 => 65_536,
-        size if size >= 512 && size.is_power_of_two() => u64::from(size),
-        _ => return None,
-    };
-    page.checked_mul(u64::from(pages))
+    let page = page_size_in_header(*image.get(16..)?.first_chunk()?)?;
+    u64::from(page).checked_mul(u64::from(pages))
 }
 
 /// Opens a connection on `table`. With a `slot` the connection is one whose
@@ -1581,6 +1589,49 @@ impl Snapshot {
     /// database.
     pub fn page_count(&self) -> u64 {
         self.table.page_count()
+    }
+
+    /// Database size in bytes, the length of what
+    /// [`Snapshot::export_bytes`] returns: zero for a database nothing was
+    /// written to yet. O(1).
+    ///
+    /// A database SQLite wrote is as long as its pages, `PRAGMA page_count`
+    /// times `PRAGMA page_size`. An imported image can be longer, and can
+    /// end inside its last page when its header has no count of pages that
+    /// SQLite goes by. What counts here is the bytes there are.
+    ///
+    /// Not part of the stable API.
+    #[doc(hidden)]
+    pub fn size_bytes(&self) -> u64 {
+        self.table.size()
+    }
+
+    /// The size in bytes SQLite gave a page of this database, read from the
+    /// header: a power of two from 512 to 65,536, and `None` for a database
+    /// nothing was written to yet, which has no header. O(1).
+    ///
+    /// The library keeps every database in units of 4 KiB, whatever this
+    /// says, and [`Snapshot::page_count`] counts those.
+    ///
+    /// Fails with [`Error::InvalidImage`] when the header gives a size that
+    /// is none SQLite takes, and SQLite then reads nothing from the
+    /// database. A damaged image that was imported can have such a header,
+    /// and so can a fork that rolled back with `PRAGMA journal_mode=OFF`.
+    ///
+    /// Not part of the stable API.
+    #[doc(hidden)]
+    pub fn sqlite_page_size(&self) -> Result<Option<u32>, Error> {
+        if self.table.size() == 0 {
+            return Ok(None);
+        }
+        // Both bytes are there: an import refuses an image of fewer than
+        // 100, and SQLite writes whole pages.
+        let mut bytes = [0; 2];
+        self.table.read_at(PAGE_SIZE_OFFSET, &mut bytes);
+        match page_size_in_header(bytes) {
+            Some(size) => Ok(Some(size)),
+            None => Err(Error::InvalidImage("the header gives no page size that SQLite takes")),
+        }
     }
 
     /// The database as a SQLite file image.
