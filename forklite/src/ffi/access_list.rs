@@ -255,7 +255,7 @@ fn system_name(path: &Path) -> io::Result<Vec<u16>> {
 #[expect(clippy::disallowed_methods, reason = "opens the files of tests")]
 pub(crate) mod text {
     use super::*;
-    use std::fs::OpenOptions;
+    use std::fs::{self, OpenOptions};
     use std::os::windows::fs::OpenOptionsExt;
     use std::process::Command;
     use std::slice;
@@ -350,26 +350,40 @@ pub(crate) mod text {
 
     /// The list of the file or directory at `path`, as text.
     pub(crate) fn list_at(path: &Path) -> String {
-        AccessList::of(&open(path, READ_CONTROL)).unwrap().unwrap().text()
+        AccessList::of(&open(path, READ_CONTROL).unwrap()).unwrap().unwrap().text()
     }
 
+    /// Makes `text` the whole list. `icacls` changes the one that is there,
+    /// where entries can be that a test does not know of.
     pub(crate) fn set_at(path: &Path, text: &str) {
-        AccessList::from_text(text).set_on(&open(path, WRITE_DAC)).unwrap();
+        AccessList::from_text(text).set_on(&open(path, WRITE_DAC).unwrap()).unwrap();
     }
 
-    fn open(path: &Path, access: u32) -> File {
+    /// Removes the directory of a test, which may have been left with a list
+    /// that lets nobody do that.
+    pub(crate) fn remove_all(directory: &Path) {
+        if fs::remove_dir_all(directory).is_err()
+            && let Ok(opened) = open(directory, WRITE_DAC)
+        {
+            AccessList::from_text("D:P(A;OICI;FA;;;ME)").set_on(&opened).ok();
+            drop(opened);
+            fs::remove_dir_all(directory).ok();
+        }
+    }
+
+    fn open(path: &Path, access: u32) -> io::Result<File> {
         const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
         let mut options = OpenOptions::new();
         // The flag is what opens a directory.
         options.access_mode(access).custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
-        options.open(path).unwrap()
+        options.open(path)
     }
 }
 
 #[cfg(test)]
 #[expect(clippy::disallowed_methods, reason = "these tests are of what is done to files")]
 mod tests {
-    use super::text::{list_at, set_at};
+    use super::text::{list_at, remove_all, set_at};
     use super::*;
     use crate::ffi::open_file;
     use std::fs::{self, OpenOptions};
@@ -394,7 +408,7 @@ mod tests {
 
     impl Drop for Open {
         fn drop(&mut self) {
-            fs::remove_dir_all(&self.0).ok();
+            remove_all(&self.0);
         }
     }
 

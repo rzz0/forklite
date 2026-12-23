@@ -552,7 +552,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     use crate::ffi::access_list::text::set_default;
     #[cfg(windows)]
-    use crate::ffi::access_list::text::{list_at, set_at};
+    use crate::ffi::access_list::text::{list_at, remove_all, set_at};
 
     /// An empty directory for one test, removed with what is in it.
     struct Scratch(PathBuf);
@@ -575,6 +575,9 @@ mod tests {
 
     impl Drop for Scratch {
         fn drop(&mut self) {
+            #[cfg(windows)]
+            remove_all(&self.0);
+            #[cfg(not(windows))]
             fs::remove_dir_all(&self.0).ok();
         }
     }
@@ -796,7 +799,7 @@ mod tests {
         .unwrap();
         assert_eq!(times.get(), 2);
         assert_eq!(fs::read(&path).unwrap(), b"new");
-        assert!(is_private(&path));
+        assert_private(&path);
         assert_eq!(scratch.others(), [] as [PathBuf; 0]);
     }
 
@@ -807,19 +810,25 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn is_private(path: &Path) -> bool {
+    fn assert_private(path: &Path) {
         use std::os::unix::fs::MetadataExt;
-        fs::metadata(path).unwrap().mode() & 0o777 == 0o600
+        let mode = fs::metadata(path).unwrap().mode() & 0o777;
+        assert_eq!(mode, 0o600, "{mode:o}");
     }
+
+    #[cfg(windows)]
+    const PRIVATE: &str = "D:P(A;;FA;;;ME)";
 
     #[cfg(windows)]
     fn make_private(path: &Path) {
-        set_at(path, "D:P(A;;FA;;;ME)");
+        set_at(path, PRIVATE);
     }
 
+    /// Both lists are as Windows writes them. A user is not always a number
+    /// there: the administrator that every machine has is `LA`.
     #[cfg(windows)]
-    fn is_private(path: &Path) -> bool {
-        list_at(path).starts_with("D:P(A;;FA;;;S-1-")
+    fn assert_private(path: &Path) {
+        assert_eq!(list_at(path), AccessList::from_text(PRIVATE).text());
     }
 
     /// The answer of a file server can be that a rename failed which it did,
@@ -863,29 +872,30 @@ mod tests {
         }
     }
 
-    /// Sets what this user may do with the file or the directory at `path`.
+    /// For an export that has to be refused before it writes. If it is not, a
+    /// list lets it, and this says which there are.
     #[cfg(windows)]
-    fn let_me(path: &Path, option: &str, rights: &str) {
-        let me = format!("{}:{rights}", std::env::var("USERNAME").unwrap());
-        let mut icacls = std::process::Command::new("icacls");
-        let done = icacls.arg(path).args(["/inheritance:r", option, &me]).output().unwrap();
-        assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stdout));
+    fn not_to_be_written(directory: &Path) -> impl Fn(&mut File) -> io::Result<()> {
+        move |file| {
+            let list = AccessList::of(file).unwrap().unwrap().text();
+            panic!("it is written to, with {list} in {}", list_at(directory))
+        }
     }
 
     /// The process may read, write and make files, and not delete them, as in
-    /// a directory for backups.
+    /// a directory for backups. The list has nobody else. With an entry for
+    /// the administrators, a test that runs as one could delete them.
     #[cfg(windows)]
     #[test]
     fn a_directory_that_lets_no_file_be_deleted_is_refused_at_once() {
         let scratch = Scratch::new("no-delete-new");
         let path = scratch.0.join("out.db");
-        let_me(&scratch.0, "/grant:r", "(OI)(CI)(RX,W)");
+        set_at(&scratch.0, "D:P(A;OICI;0x1201bf;;;ME)");
         for _ in 0..2 {
-            let error = replace(&path, |_| panic!("it is written to")).unwrap_err();
+            let error = replace(&path, not_to_be_written(&scratch.0)).unwrap_err();
             assert_eq!(error.kind(), ErrorKind::PermissionDenied);
             assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 0);
         }
-        let_me(&scratch.0, "/grant:r", "(OI)(CI)F");
     }
 
     /// Some volumes do not tell the name of an open file.
@@ -1040,14 +1050,12 @@ mod tests {
         let path = scratch.0.join("out.db");
         fs::write(&path, "old").unwrap();
         // In a directory that lets files be made and not deleted.
-        let_me(&path, "/grant:r", "(RX,W)");
-        let_me(&path, "/deny", "(DE)");
-        let_me(&scratch.0, "/grant:r", "(RX,W)");
-        let error = replace(&path, |_| panic!("it is written to")).unwrap_err();
+        set_at(&path, "D:P(D;;SD;;;ME)(A;;0x1201bf;;;ME)");
+        set_at(&scratch.0, "D:P(A;;0x1201bf;;;ME)");
+        let error = replace(&path, not_to_be_written(&scratch.0)).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::PermissionDenied);
         assert_eq!(fs::read(&path).unwrap(), b"old");
         assert_eq!(scratch.others(), [] as [PathBuf; 0]);
-        let_me(&scratch.0, "/grant:r", "F");
     }
 
     /// Files with the names the next exports of this process would use, of

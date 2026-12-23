@@ -315,7 +315,13 @@ impl ScratchDirectory {
 
 impl Drop for ScratchDirectory {
     fn drop(&mut self) {
-        fs::remove_dir_all(&self.0).ok();
+        if fs::remove_dir_all(&self.0).is_err() && cfg!(windows) {
+            // A test can have left an access list that lets nobody do that.
+            let me = format!("{}:(OI)(CI)F", std::env::var("USERNAME").unwrap_or_default());
+            let mut icacls = Command::new("icacls");
+            icacls.arg(&self.0).args(["/grant", &me, "/T", "/C", "/Q"]).output().ok();
+            fs::remove_dir_all(&self.0).ok();
+        }
     }
 }
 
@@ -818,6 +824,36 @@ fn an_exported_file_has_the_mode_of_the_one_it_replaces() -> Result<(), Error> {
     Ok(())
 }
 
+/// Runs `icacls` on what is at `path`, in the scratch directory.
+#[cfg(windows)]
+fn icacls(scratch: &ScratchDirectory, path: &Path, arguments: &[&str]) {
+    let mut command = Command::new("icacls");
+    let done = command.arg(path).args(arguments).current_dir(&scratch.0).output().unwrap();
+    assert!(done.status.success(), "{arguments:?}: {}", String::from_utf8_lossy(&done.stdout));
+}
+
+/// The access list of what is at `path`, as `icacls` saves it.
+#[cfg(windows)]
+fn access_list(scratch: &ScratchDirectory, path: &Path) -> String {
+    icacls(scratch, path, &["/save", "saved"]);
+    let saved = fs::read(scratch.0.join("saved")).unwrap();
+    let units = saved.as_chunks().0.iter().map(|unit| u16::from_le_bytes(*unit));
+    String::from_utf16(&units.collect::<Vec<_>>()).unwrap()
+}
+
+/// Gives the directory at `path` a list of these `entries` and no other. The
+/// first call is for the ones it was made with: they are not marked as
+/// inherited if the directory it is in hands none down, and the second would
+/// leave them. One for the administrators lets a test that runs as one do
+/// what it is not to.
+#[cfg(windows)]
+fn let_only(scratch: &ScratchDirectory, path: &Path, entries: &[&str]) {
+    icacls(scratch, path, &["/reset"]);
+    icacls(scratch, path, &[&["/inheritance:r", "/grant:r"], entries].concat());
+    let list = access_list(scratch, path);
+    assert_eq!(list.matches("(").count(), entries.len(), "{list}");
+}
+
 /// In a directory that lets everybody do everything with its files. The list
 /// is compared as `icacls` saves it, with what is inherited and whether
 /// anything is.
@@ -827,23 +863,14 @@ fn an_exported_file_has_the_access_list_of_the_one_it_replaces() -> Result<(), E
     let scratch = ScratchDirectory::new("access-list");
     let (open, elsewhere) = (scratch.0.join("open"), scratch.0.join("elsewhere"));
     let path = &open.join("out.db");
-    let icacls = |path: &Path, arguments: &[&str]| {
-        let mut command = Command::new("icacls");
-        let done = command.arg(path).args(arguments).current_dir(&scratch.0).output().unwrap();
-        assert!(done.status.success(), "{arguments:?}: {}", String::from_utf8_lossy(&done.stdout));
-    };
-    let list = |path: &Path| {
-        icacls(path, &["/save", "saved"]);
-        let saved = fs::read(scratch.0.join("saved")).unwrap();
-        let units = saved.as_chunks().0.iter().map(|unit| u16::from_le_bytes(*unit));
-        String::from_utf16(&units.collect::<Vec<_>>()).unwrap()
-    };
+    let list = |path: &Path| access_list(&scratch, path);
     fs::create_dir(&open)?;
     fs::create_dir(&elsewhere)?;
+    let user = std::env::var("USERNAME").unwrap();
+    let (me, all_for_me) = (&format!("{user}:F"), &format!("{user}:(OI)(CI)F"));
     // S-1-1-0 is everybody, S-1-5-32-545 the users of the machine.
-    icacls(&open, &["/grant", "*S-1-1-0:(OI)(CI)F"]);
-    icacls(&elsewhere, &["/grant", "*S-1-5-32-545:(OI)(CI)R"]);
-    let me = &format!("{}:F", std::env::var("USERNAME").unwrap());
+    let_only(&scratch, &open, &[all_for_me, "*S-1-1-0:(OI)(CI)F"]);
+    let_only(&scratch, &elsewhere, &[all_for_me, "*S-1-5-32-545:(OI)(CI)R"]);
 
     let (_db, base) = seeded(50)?;
     let shapes: [(&str, &[&str]); 4] = [
@@ -858,7 +885,7 @@ fn an_exported_file_has_the_access_list_of_the_one_it_replaces() -> Result<(), E
         let made = elsewhere.join("out.db");
         fs::write(&made, "what was there")?;
         if !arguments.is_empty() {
-            icacls(&made, arguments);
+            icacls(&scratch, &made, arguments);
         }
         fs::rename(made, path)?;
         let old = list(path);
@@ -869,7 +896,8 @@ fn an_exported_file_has_the_access_list_of_the_one_it_replaces() -> Result<(), E
     }
     // Where nothing is, the directory says it.
     exported_whole(&base, path)?;
-    assert!(list(path).contains(";;;WD)"));
+    let new = list(path);
+    assert!(new.contains(";;;WD)"), "{new}");
     Ok(())
 }
 
@@ -1041,21 +1069,17 @@ fn an_export_to_where_files_are_made_and_not_deleted_leaves_nothing() -> Result<
     let directory = scratch.0.join("kept");
     fs::create_dir(&directory)?;
     let me = std::env::var("USERNAME").unwrap();
-    let icacls = |arguments: &[&str]| {
-        let done = Command::new("icacls").arg(&directory).args(arguments).output().unwrap();
-        assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stdout));
-    };
-    icacls(&["/inheritance:r", "/grant:r", &format!("{me}:(OI)(CI)(RX,W)")]);
+    let_only(&scratch, &directory, &[&format!("{me}:(OI)(CI)(RX,W)")]);
     let (_db, base) = seeded(50)?;
     for _ in 0..2 {
         let Err(Error::Io(error)) = base.export_file(directory.join("out.db")) else {
-            panic!("a file was renamed where none may be deleted");
+            let list = access_list(&scratch, &directory);
+            panic!("a file was renamed where none may be deleted: {list}");
         };
         assert_eq!(error.kind(), ErrorKind::PermissionDenied);
         let left: Vec<_> = fs::read_dir(&directory)?.collect();
         assert!(left.is_empty(), "{left:?}");
     }
-    icacls(&["/grant:r", &format!("{me}:(OI)(CI)F")]);
     Ok(())
 }
 
