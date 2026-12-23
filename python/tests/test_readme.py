@@ -58,6 +58,10 @@ def test_the_example_of_the_episodes_runs(tmp_path, monkeypatch):
     assert (changes.schema_removed, changes.schema_added) == ((), ())
     (users,) = changes.tables
     assert (users.name, users.deleted, users.inserted, users.updated) == ("users", ((2,),), (), ())
+    # The branch is where the episode was when it was made, on the same base.
+    other = names["other"]
+    assert other is not episode and other.environment is env
+    assert other.sql(names_of) == [("Augusta",), ("Edsger",)]
     # The episode is back at the base, and the base is as it was.
     assert episode.checkpoint().same_as(env.base) and episode.diff().is_empty
     assert env.base.query(names_of) == all_three

@@ -1,9 +1,11 @@
 """Episodes over one database, for evaluating a program that writes SQL.
 
-An :class:`Environment` is a database and a base, the snapshot every episode
-starts at. An :class:`Episode` is a line of snapshots of its own: each
-statement it runs moves it to the snapshot after that statement, and what one
-episode does no other sees.
+An :class:`Environment` is a database and a base, the snapshot
+:meth:`Environment.episode` starts one at. An :class:`Episode` is a line of
+snapshots of its own: each statement it runs moves it to the snapshot after
+that statement, and what one episode does no other sees. A second episode can
+start where one is, with :meth:`Episode.branch`, to try another continuation
+from there.
 
     from forklite.env import Environment
 
@@ -13,6 +15,7 @@ episode does no other sees.
     before = episode.checkpoint()
     episode.sql("DELETE FROM users WHERE id = ?", (2,))
     changes = episode.diff()
+    other = episode.branch()
     episode.rewind(before)
     episode.reset()
 
@@ -133,7 +136,8 @@ class Environment:
 
     @property
     def base(self):
-        """The snapshot every episode starts at and is reset to."""
+        """The snapshot `episode()` starts one at and every episode is reset
+        to."""
         return self._base
 
     def episode(self):
@@ -181,7 +185,8 @@ class Environment:
 
 
 class Episode:
-    """A line of snapshots that starts at the base of its environment.
+    """A line of snapshots that starts at the base of its environment, or
+    where another episode was if it is a branch of that one.
 
     An episode is at one snapshot at a time. It is for one thread at a time:
     two threads that run statements on one episode at once each start from
@@ -221,6 +226,26 @@ class Episode:
         """The snapshot the episode is at. It never changes, and it is kept
         for as long as the caller keeps it."""
         return self._current
+
+    def branch(self):
+        """A new episode of the same environment, at the snapshot this one is
+        at. From there each moves without the other.
+
+        The snapshot is shared: nothing is copied and no version is made. The
+        base is shared too: `reset` puts the new episode at the base of the
+        environment and not at where it was made, and its `diff` is from the
+        base. For the way back to where it was made, take a `checkpoint` of
+        it before it moves, and `rewind` to that.
+
+        It is an episode like any other and not a `Fork`: it has no
+        connection of its own and nothing to close. An episode of a subclass
+        gives one of that subclass, made by calling the class with the
+        environment alone and not by `Environment.episode`, so what the
+        subclass adds starts anew.
+        """
+        branch = type(self)(self._environment)
+        branch._current = self._current
+        return branch
 
     def rewind(self, snapshot):
         """Puts the episode at `snapshot`, any snapshot of the database of

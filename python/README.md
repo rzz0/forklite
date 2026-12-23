@@ -227,9 +227,10 @@ Rust crate does not count `diff` as part of its stable API yet.
 ## Episodes: `forklite.env`
 
 A module for evaluating a program that writes SQL, an agent for one, against
-a database. There is one base, the snapshot every episode starts at, and an
-episode is a line of snapshots of its own: what one episode does no other
-sees, and going back is free.
+a database. There is one base, the snapshot `env.episode()` starts one at,
+and an episode is a line of snapshots of its own: what one episode does no
+other sees, and going back is free. So is a second episode that starts where
+one is, to try another continuation of the same state.
 
 ```python
 from forklite.env import Environment
@@ -241,6 +242,7 @@ names = episode.sql("SELECT name FROM users WHERE id = ?", (1,))
 before = episode.checkpoint()         # a snapshot, kept for as long as you keep it
 episode.sql("DELETE FROM users WHERE id = ?", (2,))
 changes = episode.diff()              # from the base to where the episode is
+other = episode.branch()              # a second episode, from where this one is
 episode.rewind(before)                # back to the checkpoint
 episode.reset()                       # back to the base
 
@@ -254,7 +256,7 @@ results = env.run(task, episodes=4)   # on threads; the results in order
 | Object | What it is |
 |---|---|
 | `Environment` | A database and a base: `database`, `base`, `episode()` for a new episode, `run`. `Environment(database, base=None)` is of a database you opened; `Environment.load(path)` and `Environment.loads(data)` open one |
-| `Episode` | A line of snapshots from the base: `sql`, `checkpoint`, `rewind`, `reset`, `diff`, and `environment` |
+| `Episode` | A line of snapshots, from the base or from where another episode was: `sql`, `checkpoint`, `branch`, `rewind`, `reset`, `diff`, and `environment` |
 
 **What holds the SQL is the database.** An episode runs its statements under
 the policy, the limits, the deadline and the quota its database was opened
@@ -286,6 +288,24 @@ database raises `ValueError`, and so does a `base` of another database. The
 base is the head of the database when the environment is made, and does not
 follow the head afterwards.
 
+**`branch()` gives a second episode** of the same environment, at the
+snapshot the first is at. From there each moves without the other. It copies
+nothing and makes no version: for a plain `Episode` it is what
+`env.episode()` rewound to `episode.checkpoint()` is, in one call. The base
+is the same for both, so `reset()` puts the second at the base of the
+environment and not at where it was made, and its `diff()` is from the base
+and has what the first did before the call. For the way back to where it was
+made, take a `checkpoint()` of it before it moves, and `rewind` to that. An
+episode of a subclass gives one of that subclass, made by calling the class
+with the environment alone and not by `env.episode()`, so what the subclass
+adds starts anew.
+
+What `branch()` gives is an episode and not a `Fork`: it has no connection of
+its own and nothing to close, and its SQL is held to what the database was
+opened with. `episode.checkpoint().fork()` opens a `Fork` of where an episode
+is. The two are two episodes, and each may be on a thread of its own.
+`branch()` is a use of the first: call it on the thread that has that one.
+
 **`run(task, episodes, workers=None)`** calls `task(episode)` for each of
 `episodes` new episodes on a pool of threads and returns what the calls
 returned, in the order the episodes were made. `workers` is the number of
@@ -306,7 +326,7 @@ With `pool_size=0` every statement opens a connection and reads the schema:
 ## Three things to know
 
 **Connections are reused.** `Snapshot` and `Transaction` run on connections
-from a pool, which is what makes a branch cost microseconds and not a schema
+from a pool, which is what makes a call cost microseconds and not a schema
 load. So no connection object reaches Python on that path, and nothing may be
 left on one. A policy refuses the `PRAGMA` statements that change settings;
 with `policy="trusted"` it is for the program not to run them there. Use a
@@ -368,6 +388,6 @@ snapshot against an independent copy made with the backup API
 and returns for it (`tests/test_values.py`), and every diff by applying it to
 such a copy of the first snapshot, which must then hold what the copy of the
 second holds (`tests/test_diff.py`). Every episode is compared with a copy
-of its own after each step, taken alone, in turns with others and on
-threads (`tests/test_env.py`). `FORKLITE_FIRST_SEED` moves the seeds of
-the first.
+of its own after each step, taken alone, in turns with others, on threads
+and beside those made of it (`tests/test_env.py`). `FORKLITE_FIRST_SEED` moves
+the seeds of the first.
