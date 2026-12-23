@@ -415,101 +415,74 @@ fn an_export_to_a_name_alone_goes_to_the_working_directory() -> Result<(), Error
     Ok(())
 }
 
-/// Writes a file, exports to it and has the export end with an error after
-/// some of its bytes are written, in a way the system has.
-///
-/// On Unix that is a limit on the length of a file, which a process has for
-/// itself: the test runs again in one that has it.
+/// A process on Unix can have a limit on the length of a file, and the test
+/// runs again in one that has it. For Windows, which has none, a test in
+/// `db/replace.rs` fails the write itself.
 #[cfg(unix)]
-fn cut_short(name: &str, directory: &Path, old: &[u8], head: &Snapshot) -> Result<(), Error> {
-    let path = directory.join("out.db");
+#[test]
+fn an_export_that_fails_partway_leaves_the_file_that_was_there() -> Result<(), Error> {
     if is_again() {
-        let Err(Error::Io(error)) = head.export_file(&path) else {
+        let head = Db::import_bytes(&image_of(3 << 20)?, Options::default())?.head();
+        let Err(Error::Io(error)) = head.export_file("out.db") else {
             panic!("a file longer than the limit was exported");
         };
         assert_eq!(error.kind(), ErrorKind::FileTooLarge, "{error}");
         return Ok(());
     }
-    fs::write(&path, old)?;
+    let scratch = ScratchDirectory::new("partway");
+    let (path, old) = (scratch.0.join("out.db"), seeded(50)?.1.export_bytes());
+    fs::write(&path, &old)?;
     // Without the trap the system ends the process that writes too much. A
     // block is 512 bytes, or 1024 in some shells: 1 MiB or 2, of 3 MB.
-    let again = again(name, directory);
+    let again = again("an_export_that_fails_partway_leaves_the_file_that_was_there", &scratch.0);
     let done = Command::new("sh")
         .args(["-c", "trap '' XFSZ && ulimit -f 2048 && exec \"$@\"", "sh"])
         .arg(again.get_program())
         .args(again.get_args())
-        .current_dir(directory)
+        .current_dir(&scratch.0)
         .env(AGAIN, "1")
         .output()?;
     assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
+    let left = fs::read(&path)?;
+    assert!(left == old, "{} bytes are left of a file of {}", left.len(), old.len());
+    assert_eq!(scratch.names(), ["out.db"], "the temporary file is still there");
     Ok(())
 }
 
-/// On Windows a lock on a file keeps every other handle from writing to it.
-/// The file is locked as soon as it is seen that some of it is written,
-/// whichever file of the directory the export writes to. An export that was
-/// faster is tried again.
-#[cfg(windows)]
-fn cut_short(_name: &str, directory: &Path, old: &[u8], head: &Snapshot) -> Result<(), Error> {
-    let path = &directory.join("out.db");
-    let whole = head.page_count() * 4096;
-    for _ in 0..200 {
-        fs::write(path, old)?;
-        let (exporting, held) = (AtomicBool::new(true), AtomicBool::new(false));
-        let exported = thread::scope(|threads| {
-            threads.spawn(|| {
-                while exporting.load(Ordering::Relaxed) {
-                    for entry in fs::read_dir(directory).unwrap() {
-                        let written = entry.unwrap().path();
-                        // The length the directory gives is one of before.
-                        let Ok(file) = fs::File::options().write(true).open(&written) else {
-                            continue;
-                        };
-                        let length = file.metadata().unwrap().len();
-                        let begun = length > 0 && length < whole && length != old.len() as u64;
-                        if begun && file.try_lock().is_ok() {
-                            held.store(true, Ordering::Relaxed);
-                            while exporting.load(Ordering::Relaxed) {
-                                thread::yield_now();
-                            }
-                            return;
-                        }
-                    }
-                }
-            });
-            let exported = head.export_file(path);
-            exporting.store(false, Ordering::Relaxed);
-            exported
-        });
-        match exported {
-            Ok(()) => continue,
-            Err(Error::Io(error)) => {
-                assert!(held.load(Ordering::Relaxed), "{error}");
-                // ERROR_LOCK_VIOLATION
-                assert_eq!(error.raw_os_error(), Some(33), "{error}");
-                return Ok(());
-            }
-            Err(other) => return Err(other),
-        }
-    }
-    panic!("no export was caught while it was writing");
-}
-
-#[cfg(any(unix, windows))]
+/// The first temporary file of a process has the number 0, so a process of
+/// its own can export to that name. Some systems take the same name in
+/// capitals for it.
 #[test]
-fn an_export_that_fails_partway_leaves_the_file_that_was_there() -> Result<(), Error> {
-    let scratch = ScratchDirectory::new("partway");
-    let directory = if is_again() { &std::env::current_dir()? } else { &scratch.0 };
-    let name = "an_export_that_fails_partway_leaves_the_file_that_was_there";
-    let old = seeded(50)?.1.export_bytes();
-    let head = Db::import_bytes(&image_of(3 << 20)?, Options::default())?.head();
-    cut_short(name, directory, &old, &head)?;
-    if is_again() {
+fn an_export_to_the_name_of_its_temporary_file_is_never_found_unfinished() -> Result<(), Error> {
+    if !is_again() {
+        let name = "an_export_to_the_name_of_its_temporary_file_is_never_found_unfinished";
+        for letters in ["small", "capital"] {
+            let scratch = ScratchDirectory::new("own-name");
+            let done = again(name, &scratch.0).env(AGAIN, letters).output()?;
+            assert!(done.status.success(), "{letters}: {}", String::from_utf8_lossy(&done.stderr));
+        }
         return Ok(());
     }
-    let left = fs::read(scratch.0.join("out.db"))?;
-    assert!(left == old, "{} bytes are left of a file of {}", left.len(), old.len());
-    assert_eq!(scratch.names(), ["out.db"], "the temporary file is still there");
+    let mut path = format!("forklite-export-{}-0.tmp", std::process::id());
+    if std::env::var(AGAIN).is_ok_and(|letters| letters == "capital") {
+        path.make_ascii_uppercase();
+    }
+    let image = image_of(16 << 20)?;
+    let head = Db::import_bytes(&image, Options::default())?.head();
+    let exporting = AtomicBool::new(true);
+    thread::scope(|threads| {
+        threads.spawn(|| {
+            while exporting.load(Ordering::Relaxed) {
+                if let Ok(found) = fs::read(&path) {
+                    assert!(found == image, "{} bytes were found", found.len());
+                }
+            }
+        });
+        let exported = head.export_file(&path);
+        exporting.store(false, Ordering::Relaxed);
+        exported
+    })?;
+    assert!(fs::read(&path)? == image);
     Ok(())
 }
 
@@ -656,6 +629,8 @@ fn threads_that_export_to_one_file_leave_one_whole_image() -> Result<(), Error> 
         let left = fs::read(path)?;
         assert!(images.contains(&left), "{} bytes, which are neither image", left.len());
         assert_eq!(scratch.names(), ["out.db"]);
+        // The next round begins where nothing is.
+        fs::remove_file(path)?;
     }
     Ok(())
 }

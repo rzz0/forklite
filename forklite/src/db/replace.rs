@@ -6,6 +6,7 @@
 //! what the new file has of the old one, is said at the functions that see
 //! to it; `Snapshot::export_file` says it to its caller.
 
+use std::ffi::OsStr;
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
@@ -16,9 +17,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// has at the same time.
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
-/// How many names are tried. One is taken when a process that was killed
-/// left its file and this one was given its number, or when a machine or a
-/// container that counts its processes apart writes to the same directory.
+/// How many names are tried, and how often an export begins again. A name is
+/// taken when a process that was killed left its file and this one was given
+/// its number, or when a machine or a container that counts its processes
+/// apart writes to the same directory.
 const TRIES: usize = 100;
 
 /// Puts what `write` writes at `path`. On an error, of `write` or of a step
@@ -31,14 +33,30 @@ pub(super) fn replace(
     // The path is used several times, and the process may change its working
     // directory in between.
     let path = &std::path::absolute(path)?;
-    let old = file_at(path)?;
-    refuse_beside_a_journal(path)?;
-    if old.is_some() {
-        ask_to_write(path)?;
+    for _ in 0..TRIES {
+        let old = file_at(path)?;
+        refuse_beside_a_journal(path)?;
+        if old.is_some() {
+            ask_to_write(path)?;
+        }
+        let directory = path.parent().ok_or_else(|| refusal(path, "does not name a file"))?;
+        if let Some(temporary) = create_beside(path, directory, old.is_some())? {
+            return put(path, directory, temporary, old.as_ref(), write);
+        }
+        // Another export has put its file there since.
     }
-    let directory = path.parent().ok_or_else(|| refusal(path, "does not name a file"))?;
-    let (temporary, file) = create_temporary(directory, old.is_some())?;
-    let placed = fill(file, old.as_ref(), write)
+    Err(refusal(path, "is there and gone again every time an export looks"))
+}
+
+/// Writes the temporary file and puts it in the place of what is at `path`.
+fn put(
+    path: &Path,
+    directory: &Path,
+    (temporary, file): (PathBuf, File),
+    old: Option<&Metadata>,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
+    let placed = fill(file, old, write)
         // Again, because writing took its time. A moment is left in which a
         // journal can still appear.
         .and_then(|()| refuse_beside_a_journal(path))
@@ -46,14 +64,18 @@ pub(super) fn replace(
     if placed.is_ok() {
         sync_directory(directory);
     } else {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "the temporary file of an export that failed, which this call made"
-        )]
         // What went wrong first is the error, whatever becomes of this.
-        fs::remove_file(&temporary).ok();
+        remove(&temporary).ok();
     }
     placed
+}
+
+fn remove(temporary: &Path) -> io::Result<()> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a temporary file that is not put in place, which this call made"
+    )]
+    fs::remove_file(temporary)
 }
 
 fn refusal(path: &Path, why: &str) -> io::Error {
@@ -140,22 +162,65 @@ fn refuse_beside_a_journal(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Makes the temporary file of an export to `path`, or none if a file has
+/// come to be at `path` that was not there before.
+///
+/// Where nothing was, the temporary file could itself be what is at `path`
+/// now, and be found there unfinished: one file can have several names.
+/// [`create_temporary`] keeps clear of those it can tell. The file system
+/// knows them all, such as the short name `FORKLI~1.TMP` that Windows gives
+/// a file with a long one, so it is asked. What is at `path` then is this
+/// file or another's. A second one is made while the first still has its
+/// names, and only another's is still there when the first is gone.
+fn create_beside(
+    path: &Path,
+    directory: &Path,
+    replaces: bool,
+) -> io::Result<Option<(PathBuf, File)>> {
+    let is_free =
+        || matches!(fs::symlink_metadata(path), Err(e) if e.kind() == ErrorKind::NotFound);
+    let first = create_temporary(path, directory, replaces)?;
+    if replaces || is_free() {
+        return Ok(Some(first));
+    }
+    let second = create_temporary(path, directory, replaces);
+    drop(first.1);
+    let removed = remove(&first.0);
+    let second = second?;
+    if removed.is_ok() && is_free() {
+        return Ok(Some(second));
+    }
+    drop(second.1);
+    remove(&second.0).ok();
+    removed.map(|()| None)
+}
+
 /// Makes a file in `directory` that was not there, under a name that says
 /// what it is to whoever finds it after a crash. One that `replaces` a file
 /// is private until it is given the access that file has.
-fn create_temporary(directory: &Path, replaces: bool) -> io::Result<(PathBuf, File)> {
+///
+/// The name has other digits than that of `path`. A file system may take
+/// two names for one that differ in case or in how an accent is written, but
+/// not two that differ in a digit.
+fn create_temporary(path: &Path, directory: &Path, replaces: bool) -> io::Result<(PathBuf, File)> {
+    let digits = |name: &OsStr| -> Vec<u8> {
+        name.as_encoded_bytes().iter().copied().filter(u8::is_ascii_digit).collect()
+    };
+    let taken = path.file_name().map(digits);
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
-    if replaces {
-        private(&mut options);
-    }
+    limit(&mut options, replaces);
     for _ in 0..TRIES {
         let number = NEXT.fetch_add(1, Ordering::Relaxed);
-        let path = directory.join(format!("forklite-export-{}-{number}.tmp", std::process::id()));
+        let name = format!("forklite-export-{}-{number}.tmp", std::process::id());
+        if taken == Some(digits(OsStr::new(&name))) {
+            continue;
+        }
+        let temporary = directory.join(name);
         #[expect(clippy::disallowed_methods, reason = "the file an export is written to")]
-        match options.open(&path) {
+        match options.open(&temporary) {
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
-            made => return Ok((path, made?)),
+            made => return Ok((temporary, made?)),
         }
     }
     Err(io::Error::new(
@@ -180,13 +245,26 @@ fn fill(
     file.sync_all()
 }
 
-/// Has a file made that nobody but its owner can open. Whoever could open it
-/// before it has the right group and mode could read what is written later.
+/// Has a file that `replaces` another made so that nobody but its owner can
+/// open it. Whoever could open it before it has the right group and mode
+/// could read what is written later.
 #[cfg(unix)]
-fn private(options: &mut OpenOptions) {
+fn limit(options: &mut OpenOptions, replaces: bool) {
     use std::os::unix::fs::OpenOptionsExt;
-    options.mode(0o600);
+    if replaces {
+        options.mode(0o600);
+    }
 }
+
+/// Has a file made that nobody else can read or write until it is closed.
+#[cfg(windows)]
+fn limit(options: &mut OpenOptions, _replaces: bool) {
+    use std::os::windows::fs::OpenOptionsExt;
+    options.share_mode(0);
+}
+
+#[cfg(not(any(unix, windows)))]
+fn limit(_options: &mut OpenOptions, _replaces: bool) {}
 
 /// Gives `file` the owner, the group and the mode of the file it replaces.
 ///
@@ -220,9 +298,6 @@ fn take_access(file: &File, old: &Metadata) -> io::Result<()> {
 /// Elsewhere access to a file is a list the standard library neither reads
 /// nor sets, and a new file takes that of its directory.
 #[cfg(not(unix))]
-fn private(_options: &mut OpenOptions) {}
-
-#[cfg(not(unix))]
 fn take_access(_file: &File, _old: &Metadata) -> io::Result<()> {
     Ok(())
 }
@@ -246,6 +321,7 @@ fn sync_directory(_directory: &Path) {}
 mod tests {
     use super::*;
     use std::io::Write;
+    use std::sync::{Mutex, MutexGuard, PoisonError};
 
     /// An empty directory for one test, removed with what is in it.
     struct Scratch(PathBuf);
@@ -314,6 +390,31 @@ mod tests {
         }
     }
 
+    /// Takes the temporary file of an export away while it is written, with
+    /// `file`, which has it open, turned into another.
+    fn take_away(scratch: &Scratch, file: &mut File) -> io::Result<()> {
+        let [temporary] = &scratch.others()[..] else { panic!("no temporary file") };
+        *file = File::create(scratch.0.join("another"))?;
+        fs::remove_file(temporary)
+    }
+
+    /// A disk that is full, say.
+    #[test]
+    #[cfg_attr(miri, ignore = "writes files, which Miri keeps from the system")]
+    fn a_write_that_fails_partway_leaves_the_file_that_was_there() {
+        let scratch = Scratch::new("partway");
+        let path = scratch.0.join("out.db");
+        fs::write(&path, "old").unwrap();
+        let error = replace(&path, |file| {
+            file.write_all(b"new")?;
+            Err(io::Error::other("the write"))
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), "the write");
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+        assert_eq!(scratch.others(), [] as [PathBuf; 0]);
+    }
+
     /// Without the temporary file there is nothing to rename. Nobody has
     /// taken the old one away to make room for it.
     #[test]
@@ -322,12 +423,7 @@ mod tests {
         let scratch = Scratch::new("rename");
         let path = scratch.0.join("out.db");
         fs::write(&path, "old").unwrap();
-        let error = replace(&path, |file| {
-            file.write_all(b"new")?;
-            let [temporary] = &scratch.others()[..] else { panic!("no temporary file") };
-            fs::remove_file(temporary)
-        })
-        .unwrap_err();
+        let error = replace(&path, |file| take_away(&scratch, file)).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::NotFound);
         assert_eq!(fs::read(&path).unwrap(), b"old");
     }
@@ -340,14 +436,98 @@ mod tests {
         let scratch = Scratch::new("first-error");
         let path = scratch.0.join("out.db");
         fs::write(&path, "old").unwrap();
-        let error = replace(&path, |_| {
-            let [temporary] = &scratch.others()[..] else { panic!("no temporary file") };
-            fs::remove_file(temporary)?;
+        let error = replace(&path, |file| {
+            take_away(&scratch, file)?;
             Err(io::Error::other("the write"))
         })
         .unwrap_err();
         assert_eq!(error.to_string(), "the write");
         assert_eq!(fs::read(&path).unwrap(), b"old");
+    }
+
+    /// Held by the tests in which it matters which number is next. The others
+    /// use a few meanwhile.
+    fn numbers() -> MutexGuard<'static, ()> {
+        static NUMBERS: Mutex<()> = Mutex::new(());
+        NUMBERS.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The name the next export of this process would use, unless another
+    /// test uses it first.
+    fn next_name() -> String {
+        format!("forklite-export-{}-{}.tmp", std::process::id(), NEXT.load(Ordering::Relaxed))
+    }
+
+    /// Exports to paths where nothing is and where the temporary file would
+    /// be made, by its name, by that in other letters and by the short one
+    /// Windows gives it. A reader that looks while it is written finds
+    /// nothing there.
+    #[test]
+    #[cfg_attr(miri, ignore = "writes files, which Miri keeps from the system")]
+    fn the_temporary_file_is_never_at_the_destination() {
+        let _numbers = numbers();
+        let names: [fn() -> String; 3] =
+            [next_name, || next_name().to_uppercase(), || "FORKLI~1.TMP".to_owned()];
+        for name in names {
+            for _ in 0..5 {
+                let scratch = Scratch::new("own-name");
+                let path = scratch.0.join(name());
+                replace(&path, |file| {
+                    file.write_all(b"ne")?;
+                    assert!(!path.exists(), "{} is there unfinished", path.display());
+                    file.write_all(b"w")
+                })
+                .unwrap();
+                assert_eq!(fs::read(&path).unwrap(), b"new");
+                assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 1);
+            }
+        }
+    }
+
+    /// The first two are not even there for the moment before the file system
+    /// is asked, when they would be found empty.
+    #[test]
+    #[cfg_attr(miri, ignore = "writes files, which Miri keeps from the system")]
+    fn a_temporary_file_is_not_made_under_the_name_of_the_destination() {
+        let _numbers = numbers();
+        for _ in 0..5 {
+            for name in [next_name(), next_name().to_uppercase()] {
+                let scratch = Scratch::new("own-digits");
+                let path = scratch.0.join(name);
+                let (temporary, _file) = create_temporary(&path, &scratch.0, false).unwrap();
+                assert!(!path.exists(), "{} is {}", path.display(), temporary.display());
+            }
+        }
+    }
+
+    /// Another export was first. Its file is one to replace, with what that
+    /// asks for, and not one to write over unseen.
+    #[test]
+    #[cfg_attr(miri, ignore = "writes files, which Miri keeps from the system")]
+    fn a_file_that_has_come_to_be_at_the_destination_is_seen() {
+        let scratch = Scratch::new("come-to-be");
+        let path = scratch.0.join("out.db");
+        fs::write(&path, "another's").unwrap();
+        assert!(create_beside(&path, &scratch.0, false).unwrap().is_none());
+        assert_eq!(fs::read(&path).unwrap(), b"another's");
+        assert_eq!(scratch.others(), [] as [PathBuf; 0]);
+    }
+
+    /// Not even whoever may read every file in the directory.
+    #[cfg(windows)]
+    #[test]
+    fn nobody_else_opens_the_file_that_is_written() {
+        let scratch = Scratch::new("shared");
+        for _ in 0..2 {
+            replace(&scratch.0.join("out.db"), |file| {
+                let [temporary] = &scratch.others()[..] else { panic!("no temporary file") };
+                file.write_all(b"new")?;
+                // ERROR_SHARING_VIOLATION
+                assert_eq!(File::open(temporary).unwrap_err().raw_os_error(), Some(32));
+                Ok(())
+            })
+            .unwrap();
+        }
     }
 
     /// Files with the names the next exports of this process would use, of
@@ -363,6 +543,7 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "writes files, which Miri keeps from the system")]
     fn a_name_that_is_taken_is_left_alone_and_another_is_tried() {
+        let _numbers = numbers();
         let scratch = Scratch::new("taken");
         let path = scratch.0.join("out.db");
         let taken = take_names(&scratch, 50);
@@ -391,7 +572,7 @@ mod tests {
         let path = scratch.0.join("out.db");
         fs::write(&path, "old").unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
-        let (_, made) = create_temporary(&scratch.0, true).unwrap();
+        let (_, made) = create_temporary(&path, &scratch.0, true).unwrap();
         assert_eq!(made.metadata().unwrap().mode() & 0o777, 0o600, "as it is made");
         replace(&path, |file| {
             assert_eq!(file.metadata()?.mode() & 0o777, 0o640, "as it is written");
