@@ -212,6 +212,39 @@ schema off, nothing attachable (`SQLITE_LIMIT_ATTACHED` 0 and the two attach
 switches off), extension loading off, no worker threads, one value of at most
 64 MiB, and `query_only` under `ReadOnly`.
 
+The authorizer is not asked about everything a schema uses, and the schema
+may be one no statement under a policy could have written: an imported file
+has its own, and a fork writes what it likes. SQLite gives the authorizer the
+name of a virtual table and not that of its module, so a table declared with
+`dbstat`, which reads the pages of the file, is a table like any other to it.
+And SQLite resolves a `CHECK`, a generated column, and the expressions and the
+`WHERE` of an index when it reads the schema, and asks nobody then. (A view, a
+trigger and a `DEFAULT` it compiles with the statement that uses them, and
+asks.) With trusted schema off it lets such an expression call only functions
+marked innocuous, and eight of those are refused to a statement: `changes`,
+`total_changes`, `sqlite_source_id`, `sqlite_compileoption_get`,
+`sqlite_compileoption_used`, `fts5_source_id`, `fts5_locale` and
+`fts5_insttoken`. So when a connection is opened under a policy, after
+`on_connect`, the module and the eight functions are replaced on it by ones
+that fail with `SQLITE_AUTH` and say what was refused (`ffi/conn.rs`):
+
+| In the schema | Under a preset | On a fork |
+|---|---|---|
+| A table declared with `dbstat`, whatever its name | is not read | is read |
+| A `CHECK` or an index that calls one of the eight | the table is read; a write that evaluates the expression fails, as every insert does | is written |
+| A generated column that calls one, which SQLite allows for `fts5_source_id` alone | that column is not read, and the table takes no row; its other columns are read | is read and written |
+
+A function that `on_connect` registered under one of the eight names, with as
+many arguments, is replaced as well: the policy refuses the name to a
+statement whoever registered it, and a schema gets the same answer. Functions
+of other names are left as the hook registered them, and SQLite lets a schema
+call those marked innocuous. A table that the hook used is already open, and
+an open table keeps its module, so after a hook, when the schema names
+`dbstat`, SQLite is made to read the schema again. SQLite replaces no function
+while a statement is running. The statements of a hook borrow the connection
+and end with it; if one was leaked, the call fails with `SQLITE_BUSY` and runs
+nothing.
+
 A policy answers for `main` alone. The SQL of a call can attach nothing and
 make nothing temporary, and the rule for reads counts on there being neither,
 because SQLite does not always say which database a table it asks about is
@@ -390,7 +423,7 @@ Measured on a table of 4,000 rows in 269 pages (`tests/quota.rs`):
 | `tests/cost.rs` | what operations cost, on counters and at two database sizes with the same bounds: a head, a clone and a fork allocate nothing; a read leaves nothing behind; a one-row step costs at most two pages and two paths of the page tree, a ten-row step eleven; a read 300 steps from the base reads the pages a read one step from it does; a thousand steps and reads open no connection, and neither do a thousand transactions that were handed out, committed or abandoned; a schema change opens one; a diff of a snapshot with itself, with a clone or with what a transaction that wrote nothing gave opens no connection and reads no page, and a diff of two snapshots that differ opens one and leaves nothing; a diff of two snapshots with most pages rewritten and no row changed is empty, and looks into the nodes of the page trees on the way to the first page and no other; a thousand live snapshots cost what they changed and nothing once dropped. With connections opened on every call, or left bound while idle, or with an abandoned transaction that is not rolled back, it fails. Needs the cargo feature `probe` |
 | `tests/diff.rs` | `Snapshot::diff` on pairs of snapshots of random trees, a parent and its child and any two, against two things that do not share its code: the diff applied to a stock copy of the first snapshot's twin gives what the second's twin holds, schema and rows and rowids, and back; and the twins compared by `EXCEPT` in stock SQLite give the same rows and keys. The trees start from tables of the three shapes with rows and grow by the SQL of `tests/common/mod.rs`, with `VACUUM` now and then. Cases written by hand for what that SQL does not write: a value that changed type, case under a collation, or to `NULL`; names that need quotes; a column called `rowid`; a table that hides its rowid, which is refused. 64 trees in the long run |
 | `tests/diff_wide.rs` | `Snapshot::diff` on tables as wide as SQLite makes them, where a condition with a term for each column is an expression deeper than SQLite prepares unless its terms are joined half with half: tables of 498 to 1999 columns with a rowid and with a key of one column, and of 496 to 1000 columns that are all in the key, each left alone while another table changes, then with a row inserted, one deleted, and two changed in the last column, in value and in type alone. The rows the diff has to give are written out, and the diff applied to a stock database that ran the statements of the first snapshot gives what one that ran those of the second holds, and back. A wide table that is new is given whole. Then narrow tables of every width up to 33, with a row for each column that differs from another in that column alone, and the same for the columns of a key, so that a condition wrong in one part gives a wrong answer. With the terms joined as a chain it fails from 499 columns and from a key of 497. The two things a diff does not answer are held to an error and to nothing left broken: a table whose key and columns are more than the 2000 values SQLite gives a row, a rowid with 2000 columns or 1001 columns all in the key, fails every diff that compares it with SQLite's `too many columns in result set`, after which the snapshots read and are written to as before and a diff that compares no such table answers; and text that is not UTF-8 fails a diff that has to give it, in a row or in a key, and no other. With such text read as replacement characters, or a query SQLite does not prepare taken for one with no rows, it fails |
-| `tests/sandbox.rs` | the policy against a table of its own: every action code of the bundled `sqlite3.h`, every function and every pragma of the engine has a line, or the test fails; each statement of the table asks stock SQLite about the action its line names; each runs under every preset and is refused exactly where its line says, virtual tables, renames, triggers and tables of SQLite's own included. `apply` and `begin` work under every preset and a statement cannot end their transaction; thirty-odd calls, refused ones among them, open one connection and discard none; the settings behind the authorizer are read back, also after an `on_connect` that unset them. With the authorizer taken away the table fails and the settings still stop a write under `ReadOnly` and an attach under every preset. With a deadline, a statement that never ends is stopped within its budget in `read`, `apply` and `begin`, the call that follows has its own time on the same connection, and two thousand rounds of calls with a budget of nothing lose no connection, which they do if the library's own statements are held to the clock. Every statement of the table runs again through `read`, `apply` and a transaction from `begin` that is committed, rolled back and dropped, beside a stock database that is given what the policy let through: what a call gives equals it, a refusal leaves no trace, the snapshot the calls were made on and the next pooled read of it do not change, and no connection is closed but that of a `read` that changed the schema or left a savepoint open |
+| `tests/sandbox.rs` | the policy against a table of its own: every action code of the bundled `sqlite3.h`, every function and every pragma of the engine has a line, or the test fails; each statement of the table asks stock SQLite about the action its line names; each runs under every preset and is refused exactly where its line says, virtual tables, renames, triggers and tables of SQLite's own included. `apply` and `begin` work under every preset and a statement cannot end their transaction; thirty-odd calls, refused ones among them, open one connection and discard none; the settings behind the authorizer are read back, also after an `on_connect` that unset them. With the authorizer taken away the table fails and the settings still stop a write under `ReadOnly` and an attach under every preset. Files made by stock SQLite, with tables declared with `dbstat` and with each function the policy keeps from a schema in each place that can call one, are refused in every call, on new and on reused connections, and work with no policy and on a fork; full-text search gives what it gives without a policy. With a deadline, a statement that never ends is stopped within its budget in `read`, `apply` and `begin`, the call that follows has its own time on the same connection, and two thousand rounds of calls with a budget of nothing lose no connection, which they do if the library's own statements are held to the clock. Every statement of the table runs again through `read`, `apply` and a transaction from `begin` that is committed, rolled back and dropped, beside a stock database that is given what the policy let through: what a call gives equals it, a refusal leaves no trace, the snapshot the calls were made on and the next pooled read of it do not change, and no connection is closed but that of a `read` that changed the schema or left a savepoint open |
 | `tests/quota.rs` | the page quota beside a stock SQLite database that is given the statements that succeeded and no other: the pages alive in the process, read from another thread while a call runs, never pass what was alive before plus the quota; a call that is refused keeps nothing, the snapshot it began on reads as before and passes the integrity check, and its connection is idle in the pool or was closed and counted; the calls after it read what the stock database holds. A transaction has one quota and the next call its own; four threads each have theirs; a sort on SQLite's worker threads stays within its quota; a sort and a temporary table are counted, and are in files only under a quota; what `on_connect` allocates is within the quota of the call, a hook that moves what is temporary to memory is refused, and a call that does loses its connection; savepoints are refused only under one. Sixteen seeded runs of random calls, quotas and cache sizes, a third of them under `Policy::DmlDdl`. The budget and the VFS of a connection have unit tests that call the callbacks without SQLite, eight threads writing to files of one budget among them, under Miri too |
 | `tests/escape.rs` | a recorder in the place of every VFS of the platform, the default first, that opens, deletes and loads nothing and writes down what it was asked for. On a database with no policy an `ATTACH` or a `VACUUM INTO` through a VFS of the platform and the load of an extension are recorded; under every preset nothing is, for those and for every other way SQL has to a file or to code, on a connection whose `on_connect` turned extension loading on; and with no policy the library's own work, temporary files and `VACUUM` included, leaves the record empty. With the authorizer taken away the record stays empty under every preset as well, which it does not if extension loading is left as `on_connect` set it |
 | `tests/schema_reuse.rs` | trees of branches whose schemas diverge, compared node by node with independent copies: statement results, schema rows, table contents, `PRAGMA integrity_check`; pools of 0, 1 and 16 |
@@ -399,6 +432,7 @@ Measured on a table of 4,000 rows in 269 pages (`tests/quota.rs`):
 | `bench/tests/export_memory.rs` | what an export to a file allocates, counted by the allocator of the benchmarks: 512 KiB at one time at most, for a database of 1.6 MB and for one of 32 MB. With the image built first and then written, it fails |
 | unit tests in `page_table.rs` | the tree against a plain vector model, with every page whose bytes differ between two files among the pages `changed_pages` lists; whether two tables share every page, and how many they do not, against that list; how many nodes each of the three looks into, counted; also run under Miri, the random cases fewer and shorter there |
 | `tests/page_table_model.rs` | the page table against a model that stores only the pages that exist and counts who holds each: offsets up to the 512 GiB limit and past it, the sizes at which the tree gains a level, `live_pages` and `stats` after every operation, the counters falling by what `stats` said when a table is dropped, `ptr_eq`, `changed_pages` of every two tables against the pages the two models do not share, an emptied file that keeps only its root, reads into a buffer that is not zero |
+| unit tests in `ffi/conn.rs` | what a policy replaces on a connection, beside functions that `on_connect` registered: those of other names stay, one of the eight names is the policy's in a database of any encoding, and a connection on which a statement still runs is not handed out |
 | unit tests in `ffi/vfs.rs` | every callback of the VFS called the way SQLite calls it, on a buffer the size of its file handle and with no SQLite: open by name and without one, names nobody published, reads past the end, negative amounts, truncation, lock levels, the forged version read, close twice, the callbacks that forward to the platform's VFS. Run under Miri, whose leak check holds `xClose` to releasing what `xOpen` took |
 | README examples | compiled and run as documentation tests |
 | `examples/candidates.rs`, `examples/fixtures.rs` | the tests inside the two examples: which migration passes and why, wrong migrations of eight kinds rejected, a default that changes what a table accepts, schemas that stay apart, tests that commit in parallel from one preloaded database |
@@ -408,8 +442,9 @@ All of these pass on Linux and Windows in CI; macOS ran them until December
 under AddressSanitizer, the multi-threaded tests under ThreadSanitizer and
 the library's unit tests under Miri: the page table and the callbacks of the
 VFS. Miri cannot run SQLite, so what it sees of the `unsafe` code is those
-callbacks called directly; the two wrappers in `ffi/conn.rs` and the
-registration of the VFS call into SQLite and are left to AddressSanitizer.
+callbacks called directly; the wrappers in `ffi/conn.rs`, with the callbacks
+a policy registers there, and the registration of the VFS call into SQLite and
+are left to AddressSanitizer.
 The sanitizers cover the Rust side only: SQLite is C and is not instrumented. The variant matrix of
 [correctness.md](correctness.md) is compared with its record by the test suite, in CI as
 anywhere else. The benchmarks are not part of CI; they were run on Windows and on Linux.
@@ -432,8 +467,18 @@ one, and what the tests answer to each.
   list says. The ways SQL has to a file or to code are refused by name in
   `read`, fail in `apply` and `begin`, and reach nothing (`escape.rs`).
 - Not held: the statements are written by hand. Nothing generates SQL to
-  look for one that gets past the table. No test registers a function or a
-  module in `on_connect` to see it refused.
+  look for one that gets past the table. No test registers a module in
+  `on_connect` to see it refused.
+- Held, for a schema made elsewhere: a table declared with `dbstat` is
+  refused under every name, preset and pool size, also after an `on_connect`
+  that used it, and each of the eight functions in each place a schema can
+  hold an expression (`sandbox.rs`). A function the hook registered is refused
+  to a statement, and in a `CHECK` it is called as before unless it has one of
+  the eight names (`ffi/conn.rs`). The lists of functions and modules are
+  compared with what the bundled engine has.
+- Not held: an engine built with other options. SQLite's functions of
+  mathematics are innocuous too and are refused to a statement, but they read
+  only their arguments and are left to a schema.
 
 **Is the snapshot the call was made on still what it was?**
 

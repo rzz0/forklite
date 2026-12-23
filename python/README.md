@@ -81,9 +81,9 @@ A `SqliteError` says which error it was: `code` is SQLite's result code and
 `sqlite_errorcode`. The names of the numbers are in that module:
 `sqlite3.SQLITE_CONSTRAINT`, `sqlite3.SQLITE_CONSTRAINT_UNIQUE`. A statement
 a policy refuses has `sqlite3.SQLITE_AUTH`, with one exception that is
-SQLite's own: a function a policy refuses fails with `sqlite3.SQLITE_ERROR`,
-as a misspelt one does, and only its message, `not authorized to use
-function`, tells the two apart. Both codes are `None` for an error SQLite did
+SQLite's own: a statement that calls a function a policy refuses fails with
+`sqlite3.SQLITE_ERROR`, as a misspelt one does, and only its message, `not
+authorized to use function`, tells the two apart. Both codes are `None` for an error SQLite did
 not report, such as text with a second statement in it.
 
 SQL with a NUL character in it raises `ValueError` from every method that
@@ -110,6 +110,15 @@ transaction it runs in. One that tries raises `SqliteError`, with SQLite's
 `not authorized`, and changes nothing. The presets are those of the Rust
 crate, which holds each to a table of every statement, function and pragma
 of SQLite.
+
+A file made elsewhere can hold a schema that such a statement could not have
+written. Two things in it raise `SqliteError` with `sqlite3.SQLITE_AUTH` when
+a statement uses them: a table declared with SQLite's module `dbstat`, which
+reads the pages of the file, and a `CHECK`, a generated column or an index
+that calls a function the policy refuses, such as `total_changes()`. A table
+with such a `CHECK` is read as any other and takes no insert. The message
+names the function or the module; a `Fork` writes to the one and reads the
+other.
 
 What one statement returns to Python is bounded as well:
 

@@ -202,6 +202,64 @@ def test_a_fork_is_under_no_policy(tmp_path):
         assert base.query(NAMES) == BASE
 
 
+def refused(run, words):
+    """Runs a statement a policy refuses, and holds the error to its code."""
+    with pytest.raises(forklite.SqliteError, match=words) as error:
+        run()
+    assert error.value.code == sqlite3.SQLITE_AUTH
+
+
+@pytest.mark.parametrize("pool_size", [0, 16])
+def test_a_table_that_reads_pages_is_refused_whatever_its_name(pool_size):
+    # The standard module may be built without `dbstat`, so the file is made
+    # on a fork, which is under no policy.
+    with forklite.Database().fork() as fork:
+        fork.executescript(SCHEMA + "CREATE VIRTUAL TABLE pages USING dbstat;")
+        data = fork.snapshot().to_bytes()
+    pages = "SELECT name FROM pages"
+    for policy in PRESETS[:-1]:
+        base = forklite.loads(data, policy=policy, pool_size=pool_size).head
+        for _ in range(2):
+            for run in (base.query, base.query_dicts, base.execute, base.executescript):
+                refused(lambda: run(pages), "dbstat")
+            with base.begin() as tx:
+                refused(lambda: tx.query(pages), "dbstat")
+            assert base.query(NAMES) == BASE
+        with base.fork() as fork:
+            assert ("users",) in fork.query(pages)
+    trusted = forklite.loads(data, policy="trusted", pool_size=pool_size).head
+    assert ("users",) in trusted.query(pages)
+
+
+@pytest.mark.parametrize("pool_size", [0, 16])
+def test_a_check_calls_no_function_the_policy_refuses(pool_size):
+    # How many rows a connection has changed is a number that a reused one
+    # carries over, so what this constraint says goes by the calls before.
+    stock = sqlite3.connect(":memory:")
+    stock.executescript(SCHEMA + "CREATE TABLE log(line TEXT CHECK (total_changes() < 3));")
+    data = stock.serialize()
+    stock.close()
+    insert, lines = "INSERT INTO log VALUES ('a')", "SELECT count(*) FROM log"
+    words = "not authorized to use function: total_changes: a CHECK.*a fork has no policy"
+    for policy in PRESETS[:-1]:
+        base = forklite.loads(data, policy=policy, pool_size=pool_size).head
+        for _ in range(4):
+            if policy == "read_only":
+                refused(lambda: base.execute(insert), "not authorized")
+            else:
+                refused(lambda: base.execute(insert), words)
+                with base.begin() as tx:
+                    refused(lambda: tx.execute(insert), words)
+                # The other tables are written, and that is counted.
+                assert base.execute("DELETE FROM users").query(NAMES) == []
+            assert base.query(lines) == [(0,)]
+        with base.fork() as fork:
+            fork.execute(insert)
+            assert fork.snapshot().query(lines) == [(1,)]
+    trusted = forklite.loads(data, policy="trusted", pool_size=pool_size).head
+    assert trusted.execute(insert).query(lines) == [(1,)]
+
+
 # ---------------------------------------------------------------------------
 # How much one statement returns.
 

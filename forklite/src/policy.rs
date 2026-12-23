@@ -9,6 +9,7 @@
 //! from the engine, and fails when one of them has no line in its own copy
 //! of the table.
 
+use std::ffi::{CStr, c_int};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -32,6 +33,20 @@ use crate::ffi::conn as raw;
 /// its own SQL needs and a policy refuses.
 ///
 /// Each preset allows what the one before it allows.
+///
+/// The schema may be one no statement under a policy could have written: an
+/// imported file has its own, and a fork writes what it likes. Two things in
+/// it are refused under every preset, with SQLite's `SQLITE_AUTH` and words
+/// that say what was refused:
+///
+/// - A table declared with the module `dbstat`, under any name. It reads the
+///   pages of the file.
+/// - A `CHECK`, a generated column or an index that calls a function the
+///   policy refuses to a statement, `total_changes()` for one, when a
+///   statement evaluates it. A table with one takes no row and is read as
+///   any other, but for a column that calls the function.
+///
+/// Both work on a fork.
 ///
 /// Not part of the stable API.
 ///
@@ -99,11 +114,15 @@ impl Policy {
     /// connection that will carry this policy. Each setting is a second
     /// line behind an answer of the authorizer, or covers what the
     /// authorizer is not asked about. It runs after the caller's
-    /// `on_connect`, so these are the settings the connection has.
-    pub(crate) fn harden(self, conn: &Connection) -> Result<()> {
+    /// `on_connect`, so these are the settings the connection has. `hooked`
+    /// says whether there was one.
+    pub(crate) fn harden(self, conn: &Connection, hooked: bool) -> Result<()> {
         if !self.asks() {
             return Ok(());
         }
+        // Before trusted schema goes off below: it may have SQLite read the
+        // schema again.
+        refuse_what_a_schema_uses(conn, hooked)?;
         // No write to a shadow table of a virtual table or to the schema
         // table, by a statement that is otherwise an ordinary write, and no
         // `PRAGMA writable_schema`.
@@ -358,7 +377,8 @@ const SYSTEM_TABLES: &[&str] = &[
 const TEMP_SCHEMA: &[&str] = &["sqlite_temp_master", "sqlite_temp_schema"];
 
 /// The virtual tables that exist without being created and that read the
-/// pages of the file and not its rows.
+/// pages of the file and not its rows. One declared with the same module
+/// under a name of its own is refused by [`refuse_what_a_schema_uses`].
 const PAGE_TABLES: &[&str] = &["dbstat"];
 
 /// The pragmas that answer a question about the schema or the content and
@@ -392,6 +412,125 @@ const PRAGMAS_THAT_READ: &[&str] = &[
     "schema_version",
     "user_version",
 ];
+
+/// A function that no preset allows and that SQLite marks innocuous: one a
+/// schema may call with trusted schema off.
+struct Innocuous {
+    name: &'static CStr,
+    arguments: u8,
+    deterministic: bool,
+    /// What a call of it fails with.
+    why: &'static CStr,
+}
+
+/// A string literal and its NUL as a C string.
+const fn c_string(text: &'static str) -> &'static CStr {
+    match CStr::from_bytes_with_nul(text.as_bytes()) {
+        Ok(text) => text,
+        Err(_) => c"not authorized",
+    }
+}
+
+macro_rules! innocuous {
+    ($name:literal, $arguments:literal, deterministic: $deterministic:literal) => {
+        Innocuous {
+            name: c_string(concat!($name, "\0")),
+            arguments: $arguments,
+            deterministic: $deterministic,
+            why: c_string(concat!(
+                "not authorized to use function: ",
+                $name,
+                ": a CHECK, a generated column or an index of the table calls it, and the policy \
+                 of the database refuses it; a fork has no policy\0"
+            )),
+        }
+    };
+}
+
+/// Every such function of the bundled SQLite.
+///
+/// SQLite asks about a function as it compiles the statement that calls it,
+/// and a view, a trigger and a `DEFAULT` are compiled with the statement
+/// that uses them. A `CHECK`, a generated column, and the expressions and
+/// the `WHERE` of an index are resolved when it reads the schema, and then
+/// it asks nobody. A statement under a policy cannot write a schema that
+/// calls a function it refuses, but an imported file and a fork can have
+/// one. SQLite keeps the functions it does not mark innocuous out of every
+/// schema that is not trusted. These it lets in, so on a connection under a
+/// policy they are replaced.
+///
+/// `tests/sandbox.rs` asks the engine which they are.
+const INNOCUOUS: &[Innocuous] = &[
+    innocuous!("changes", 0, deterministic: false),
+    innocuous!("total_changes", 0, deterministic: false),
+    innocuous!("sqlite_source_id", 0, deterministic: false),
+    innocuous!("sqlite_compileoption_get", 1, deterministic: false),
+    innocuous!("sqlite_compileoption_used", 1, deterministic: false),
+    innocuous!("fts5_source_id", 0, deterministic: true),
+    innocuous!("fts5_locale", 2, deterministic: false),
+    innocuous!("fts5_insttoken", 1, deterministic: false),
+];
+
+/// What a table declared with the module `dbstat` fails with.
+const WHY_NOT_PAGES: &CStr = c"not authorized to use module: dbstat: the table reads the pages of \
+    the file and not its rows, and the policy of the database refuses it; a fork has no policy";
+
+/// Puts on `conn` functions and a module that refuse, in the place of those
+/// a schema can use without SQLite asking the authorizer: the functions of
+/// [`INNOCUOUS`], and the module `dbstat`. SQLite gives the authorizer the
+/// name of a virtual table and not that of its module, so a table declared
+/// with `dbstat` under another name is a table like any other to it.
+///
+/// It replaces what the caller's `on_connect` registered under these names
+/// too. The policy refuses the names to a statement whoever registered them,
+/// and a schema gets the same answer.
+fn refuse_what_a_schema_uses(conn: &Connection, hooked: bool) -> Result<()> {
+    for function in INNOCUOUS {
+        let Innocuous { name, arguments, deterministic, why } = function;
+        replaced(raw::refuse_function(conn, name, *arguments, *deterministic, why))?;
+    }
+    replaced(raw::refuse_module(conn, c"dbstat", WHY_NOT_PAGES))?;
+    // SQLite opens a virtual table when a statement first uses it, and an
+    // open one keeps the module it was opened with. The library has used
+    // none by now, and the caller's `on_connect` may have. Reading the
+    // schema again closes them. It costs as much as the first reading did,
+    // so it is for a schema that has such a table.
+    if hooked && names_dbstat(conn)? {
+        // As it was read when the connection was opened: with trusted schema
+        // off SQLite refuses the whole of a schema in which a `CHECK` calls
+        // a function that is not innocuous. The statement after the pragma
+        // is what reads it.
+        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, true)?;
+        conn.execute_batch("PRAGMA writable_schema=RESET; SELECT 1 FROM sqlite_schema LIMIT 1")?;
+    }
+    Ok(())
+}
+
+/// The result of a replacement. SQLite makes none while a statement of the
+/// connection is running, and the statements of `on_connect` end with it: it
+/// borrows the connection for the call alone. One that was leaked still runs.
+fn replaced(rc: c_int) -> Result<()> {
+    if rc == ffi::SQLITE_OK {
+        return Ok(());
+    }
+    let why = (rc == ffi::SQLITE_BUSY).then(|| {
+        "`Options::on_connect` left a statement running, and a policy cannot be put on the \
+         connection while one is"
+            .to_owned()
+    });
+    Err(rusqlite::Error::SqliteFailure(ffi::Error::new(rc), why))
+}
+
+/// Whether the schema of `conn` may have a table declared with the module
+/// `dbstat`: the statement that declares one has the name in it, in any
+/// case. Others may have it too.
+fn names_dbstat(conn: &Connection) -> Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE instr(lower(sql), 'dbstat'))",
+        [],
+        |row| row.get(0),
+    )
+}
 
 /// SQLite says of the names it passes that their case is arbitrary.
 fn among(names: &[&str], name: &str) -> bool {

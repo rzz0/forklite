@@ -30,6 +30,14 @@ moving to a new major version of `rusqlite` counts as a breaking change.
   that runs long, and `quota_pages` bounds the pages their files hold
   beyond the snapshot. The defaults ask nothing, stop nothing and bound
   nothing.
+- A policy also holds for what the schema of an imported file, or one
+  written on a fork, uses without SQLite asking about it. A table declared
+  with the module `dbstat` is refused under any name. So is a `CHECK`, a
+  generated column or an index that calls one of eight functions the policy
+  refuses to a statement, `total_changes` and `changes` among them, when a
+  statement evaluates it: such a table takes no insert under a preset. The
+  error is `SQLITE_AUTH` and names what was refused. A fork, and a database
+  with no policy, read and write both as before.
 - With `Options::quota_pages` set, a write of a pooled call that needs a
   page more than the quota fails with SQLite's `SQLITE_FULL` and the call
   keeps nothing. The pooled connections of such a database keep what is
