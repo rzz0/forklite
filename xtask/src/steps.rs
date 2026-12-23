@@ -100,8 +100,10 @@ pub enum Mode {
     Full,
     /// The library builds with the oldest toolchain the manifest declares.
     Msrv,
-    /// Miri over the page table, which is pure safe Rust. The property test
-    /// is skipped because it is too slow there.
+    /// Miri over the unit tests of the library. Most of them are of safe
+    /// Rust; those of the VFS call its callbacks, the `unsafe` code, directly,
+    /// because Miri cannot run SQLite. The property tests of the page table
+    /// run there too, on a few small cases.
     Miri,
     /// AddressSanitizer over the Rust side of the VFS shim and the tests
     /// that drive SQLite through it.
