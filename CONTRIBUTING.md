@@ -177,7 +177,10 @@ request with the evidence in its description. None of them merges.
 The full run also packs the crate as crates.io receives it, unpacks it outside
 the workspace and runs its tests there. The matrix in `tests/schema_reuse.rs`
 needs the `experimental` feature, which only the repository turns on, so the
-published crate skips that file.
+published crate skips that file. Packing asks the index of crates.io, so the
+step needs the network; when the name of the index does not resolve, the step
+packs again, twice at most and after a pause, and its log says so. No other
+failure is tried twice.
 
 `cargo test` compares every cell of that matrix with its record
 (`variant_matrix_matches_the_record`), the cells that are meant to fail
