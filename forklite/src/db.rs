@@ -408,7 +408,9 @@ pub struct Options {
     /// - The statements the library runs for itself are not asked: a commit
     ///   or a rollback is never what is stopped.
     ///
-    /// `None`, the default, is no deadline. A [`Fork`] has none.
+    /// `None`, the default, is no deadline. A [`Fork`] has none. The time
+    /// is counted in nanoseconds in 64 bits, so a deadline of 2^64
+    /// nanoseconds or more, some 584 years, is no deadline either.
     ///
     /// Not part of the stable API.
     #[doc(hidden)]

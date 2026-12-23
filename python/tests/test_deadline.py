@@ -7,6 +7,7 @@ says so with a code; and what the library says a deadline is not, seen from
 Python, where the time between two statements is the program's own.
 """
 
+import math
 import sqlite3
 import time
 
@@ -31,6 +32,19 @@ TOO_LONG = COUNT_TO.format(60_000_000)
 # It ends, after more than any deadline of this file: the tests that use it
 # measure that it did.
 LONG = COUNT_TO.format(3_000_000)
+# 2^64 nanoseconds, in seconds: some 584 years. The library counts a deadline
+# in nanoseconds in 64 bits and takes this much, or more, for no deadline at
+# all, so the package refuses it. LONGEST is the number just under it.
+UNCOUNTED = 2**64 / 1e9
+LONGEST = math.nextafter(UNCOUNTED, 0)
+TOO_LONG_TO_COUNT = (
+    UNCOUNTED,
+    math.nextafter(UNCOUNTED, math.inf),
+    1.85e10,
+    1e11,
+    1e19,
+    math.nextafter(2.0**64, 0),
+)
 # Far more than a statement needs to be stopped, on any machine.
 MARGIN = 20.0
 
@@ -208,15 +222,22 @@ def test_a_deadline_is_a_number_of_seconds(tmp_path):
         lambda **options: forklite.loads(image(), **options),
     )
     for open_one in open_ways:
-        for wrong in (-1, -0.001, float("nan"), float("inf"), 1e300):
+        for wrong in (-1, -0.001, float("nan"), float("inf"), 1e300, *TOO_LONG_TO_COUNT):
             with pytest.raises(ValueError, match="deadline is a number of seconds, zero or more"):
                 open_one(deadline=wrong)
         for wrong in ("1", b"1", [1]):
             with pytest.raises(TypeError):
                 open_one(deadline=wrong)
-        # A whole number is a number, and a long time is a time.
-        for fine in (1, 30, 30.0, 1e9):
-            assert open_one(deadline=fine).head.query("SELECT 1") == [(1,)]
+        # A whole number is a number, and a long time is a time, up to the
+        # last number of seconds the library counts.
+        for fine in (1, 30, 30.0, 1e9, 1.8e10, LONGEST):
+            db = open_one(deadline=fine)
+            assert db.deadline == fine
+            assert db.head.query("SELECT 1") == [(1,)]
+        # Under the longest of them a statement that takes its time runs to
+        # its end, on a connection that is new and on one that is used again.
+        longest = open_one(deadline=LONGEST).head
+        assert longest.query(LONG) == longest.query(LONG) == [(3_000_000,)]
     # No time at all: a statement that is asked the time is stopped, and one
     # short enough not to be asked runs.
     none = forklite.loads(image(), deadline=0)

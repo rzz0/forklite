@@ -156,16 +156,26 @@ fn opened(
             )));
         }
     };
-    // Seconds, as Python counts time. What is not a length of time is
-    // refused here: a negative number, one that is not a number, and one
-    // too large to count.
+    // Seconds, as Python counts time. What is not a length of time the
+    // library counts is refused here: a negative number, one that is not a
+    // number, and one of 2^64 nanoseconds or more. The library counts a
+    // deadline in nanoseconds and takes one that long for no deadline at
+    // all, so a database opened with it would say it has a deadline and
+    // have none. The last number 64 bits hold is the library's word for
+    // never, and is refused with them.
     let deadline = match deadline {
         None => None,
-        Some(seconds) => Some(Duration::try_from_secs_f64(seconds).map_err(|_| {
-            PyValueError::new_err(format!(
-                "deadline is a number of seconds, zero or more, or None, not {seconds:?}"
-            ))
-        })?),
+        Some(seconds) => Some(
+            Duration::try_from_secs_f64(seconds)
+                .ok()
+                .filter(|length| u64::try_from(length.as_nanos()).is_ok_and(|n| n < u64::MAX))
+                .ok_or_else(|| {
+                    PyValueError::new_err(format!(
+                        "deadline is a number of seconds, zero or more and less than 2^64 \
+                         nanoseconds (some 584 years), or None, not {seconds:?}"
+                    ))
+                })?,
+        ),
     };
     let opts = forklite::Options {
         pool_size,
@@ -210,7 +220,9 @@ fn opened(
 /// up, or is run after it, fails with `SqliteError` and the code
 /// `SQLITE_INTERRUPT`. It stops a statement that runs long, not a call made
 /// of short ones, and a commit is never what is stopped. `None` is no
-/// deadline, and a `Fork` has none.
+/// deadline, and a `Fork` has none. A number of 2^64 nanoseconds or more,
+/// some 584 years, is refused with `ValueError`: the library does not
+/// count that far, and no deadline is said with `None`.
 ///
 /// `quota_pages` is how many pages of 4 KiB the files of one such call, or
 /// of one transaction from its `begin` to its end, may hold at one time
