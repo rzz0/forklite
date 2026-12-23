@@ -126,6 +126,14 @@ const RULESET_RECORD: &[&str] = &[
     "--locked",
     "the_ruleset_on_record_requires_the_gate_and_the_guard",
 ];
+const GUARD_FROM_BASE: &[&str] = &[
+    "cargo",
+    "test",
+    "-p",
+    "xtask",
+    "--locked",
+    "the_guard_runs_from_the_branch_a_pull_request_targets",
+];
 /// Without `--locked`, unlike the step of `cargo xtask deny`: the lock file
 /// of the copy has to follow the planted dependency for the check to see it.
 const DENY_SOURCES: &[&str] = &["cargo", "deny", "check", "sources"];
@@ -383,6 +391,16 @@ pub const CASES: &[Case] = &[
         ),
         LABEL_EVENTS,
         &["a_label_starts_the_guard_and_nothing_else ... FAILED"],
+    ),
+    case(
+        "a guard that runs from the pull request it judges",
+        ".github/workflows/guard.yml",
+        Plant::Replace(
+            "ref: ${{ github.base_ref }}",
+            "ref: ${{ github.event.pull_request.head.sha }}",
+        ),
+        GUARD_FROM_BASE,
+        &["the_guard_runs_from_the_branch_a_pull_request_targets ... FAILED"],
     ),
     case(
         "the guard taken off the checks the ruleset requires",

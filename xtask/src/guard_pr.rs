@@ -12,9 +12,13 @@
 //! plan or the steps of one block, one commit each, so the number of commits
 //! is not checked. No approval lifts this part.
 //!
-//! This runs from the pull request's own checkout, so a pull request that
-//! rewrites this file can make it say anything. It makes a change to the
-//! checks visible; it is the repository's branch rules that make it wait.
+//! In CI this runs from the branch a pull request targets
+//! (`.github/workflows/guard.yml`), on the commits of the pull request: a
+//! pull request that rewrites this file is read by the file as `main` has
+//! it. The workflow itself is read from the pull request, so one that
+//! rewrites the workflow can still make the job say anything; the guard
+//! makes that change visible, and it is the owner who reads it. Run by hand,
+//! this is the guard of the checkout it is run in.
 
 use std::path::Path;
 

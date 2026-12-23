@@ -122,7 +122,10 @@ pull request touches a path listed in `.github/protected-paths.txt` (the
 workflows, `xtask`, the toolchain and lint configuration, the manifests, the
 unsafe code and the oracle tests) until the owner puts the label
 `owner-approved` on it. `cargo xtask guard-pr` shows what a branch touches
-before it is pushed. The job is a workflow of its own
+before it is pushed. In CI the guard is the one `main` has: the job checks
+out `main` and reads the commits of the pull request, so a pull request that
+changes `xtask` is judged by the rules it would replace. The job is a
+workflow of its own
 (`.github/workflows/guard.yml`), because it is the only one that reads a
 label: setting the label runs that job again, in seconds, and no other. The
 jobs of `ci.yml` start when the commits of a pull request change and not when
