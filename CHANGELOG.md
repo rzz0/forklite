@@ -35,8 +35,8 @@ moving to a new major version of `rusqlite` counts as a breaking change.
   with the module `dbstat` is refused under any name. So is a `CHECK`, a
   generated column or an index that calls one of eight functions the policy
   refuses to a statement, `total_changes` and `changes` among them, when a
-  statement evaluates it: such a table takes no insert under a preset. The
-  error is `SQLITE_AUTH` and names what was refused. A fork, and a database
+  statement evaluates it: such a table takes no row under a preset for which
+  the call is made. The error is `SQLITE_AUTH` and names what was refused. A fork, and a database
   with no policy, read and write both as before.
 - With `Options::quota_pages` set, a write of a pooled call that needs a
   page more than the quota fails with SQLite's `SQLITE_FULL` and the call

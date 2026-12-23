@@ -231,8 +231,8 @@ that fail with `SQLITE_AUTH` and say what was refused (`ffi/conn.rs`):
 | In the schema | Under a preset | On a fork |
 |---|---|---|
 | A table declared with `dbstat`, whatever its name | is not read | is read |
-| A `CHECK` or an index that calls one of the eight | the table is read; a write that evaluates the expression fails, as every insert does | is written |
-| A generated column that calls one, which SQLite allows for `fts5_source_id` alone | that column is not read, and the table takes no row; its other columns are read | is read and written |
+| A `CHECK` or an index that calls one of the eight | the table is read; a write that makes the call fails, and one the expression decides without it does not | is written |
+| A generated column that calls one, which SQLite allows for `fts5_source_id` alone | that column is not read, and a write that computes it fails; its other columns are read | is read and written |
 
 A function that `on_connect` registered under one of the eight names, with as
 many arguments, is replaced as well: the policy refuses the name to a
@@ -243,7 +243,9 @@ an open table keeps its module, so after a hook, when the schema names
 `dbstat`, SQLite is made to read the schema again. SQLite replaces no function
 while a statement is running. The statements of a hook borrow the connection
 and end with it; if one was leaked, the call fails with `SQLITE_BUSY` and runs
-nothing.
+nothing. What the library runs to look at the schema calls no function of SQL,
+which the hook may have replaced, and an authorizer the hook set is taken off
+before it, where it was only replaced after.
 
 A policy answers for `main` alone. The SQL of a call can attach nothing and
 make nothing temporary, and the rule for reads counts on there being neither,

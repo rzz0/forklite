@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use parking_lot::Mutex;
+use rusqlite::hooks::{AuthContext, Authorization};
 use rusqlite::{Connection, OpenFlags, TransactionState, ffi};
 
 use crate::deadline::{self, Clock};
@@ -1139,6 +1140,10 @@ impl Shared {
         let own = Own::default();
         let policy = self.opts.policy;
         if policy.asks() {
+            // An authorizer the hook set is replaced below, and until then it
+            // would answer for the statements the library runs here: it
+            // could refuse them, or hide from them what they look for.
+            conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
             refuse_what_the_hook_left(&conn)?;
         }
         policy.harden(&conn, self.opts.on_connect.is_some())?;
