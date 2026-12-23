@@ -1,5 +1,6 @@
 """What the classes and functions of the package do."""
 
+import os
 import sqlite3
 
 import pytest
@@ -206,6 +207,37 @@ def test_an_empty_database_has_no_page_size_and_a_damaged_one_an_error():
     # SQLite says the same of it on the first read.
     with pytest.raises(forklite.SqliteError, match="not a database"):
         damaged.query("SELECT 1 FROM users")
+
+
+def test_save_replaces_a_file_whole_or_not_at_all(db, tmp_path):
+    path, other_name = tmp_path / "out.db", tmp_path / "other-name.db"
+    path.write_bytes(b"what was there before")
+    other_name.hardlink_to(path)
+    db.head.save(path)
+    assert path.read_bytes() == db.head.to_bytes()
+    # Another file has the name now, and the old one was not written to.
+    assert other_name.read_bytes() == b"what was there before"
+
+    # A log that SQLite would apply to the new file.
+    path.write_bytes(b"what was there before")
+    log = tmp_path / "out.db-wal"
+    log.write_bytes(b"\x37\x7f\x06\x82")
+    with pytest.raises(OSError, match="out.db-wal"):
+        db.head.save(path)
+    assert path.read_bytes() == b"what was there before"
+    assert log.read_bytes() == b"\x37\x7f\x06\x82"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["other-name.db", "out.db", "out.db-wal"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="making a link takes a right on Windows")
+def test_save_does_not_write_through_a_link(db, tmp_path):
+    target, link = tmp_path / "target", tmp_path / "link"
+    target.write_bytes(b"what was there before")
+    link.symlink_to(target)
+    with pytest.raises(OSError, match="is a link"):
+        db.head.save(link)
+    assert link.is_symlink()
+    assert target.read_bytes() == b"what was there before"
 
 
 def test_stats_say_what_the_pool_did():

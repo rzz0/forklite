@@ -90,6 +90,61 @@ moving to a new major version of `rusqlite` counts as a breaking change.
 - `Snapshot::export_file` copies the database to the file 256 KiB at a time.
   It built the whole image in memory and then wrote it, so an export took as
   much memory again as the database has. The file is the same.
+- **Breaking:** `Snapshot::export_file` replaces the file at its path whole
+  or not at all. It wrote over the file that was there, so an error or the
+  end of the process part-way left it cut. It now writes a temporary file in
+  the same directory, syncs it and renames it to the path. The signature and
+  the error type are the same. What a caller can notice:
+  - An export takes longer, by the time the disk takes to sync the file. On
+    macOS it fails on a volume without `F_FULLFSYNC`.
+  - The directory must let the process make a file and delete it, and have
+    room for both files. One that lets files be made and not deleted, as a
+    directory for backups can be, worked for a plain write and no longer
+    does. On Windows the export fails there before anything is written and
+    leaves nothing. On Unix it fails at the rename and leaves an empty file.
+  - A file named `fork<four digits>.tmp` can stay in the directory: that one,
+    one of a process that was killed, and on Windows one of an export that
+    failed while another program, such as a scanner, had it open.
+  - In a sticky directory such as `/tmp` a file of another user cannot be
+    exported over, even one the process may write.
+  - A symbolic link is refused, and on Windows a junction. The export used
+    to write to what the link names.
+  - A path that ends in a separator is refused, as a plain write refuses it.
+  - A device or a pipe is refused. To write to `/dev/stdout`, write what
+    `Snapshot::export_bytes` returns.
+  - A single file mounted into a container (`docker -v file:file`) cannot be
+    renamed over, so every export to it fails. Mount its directory, or write
+    what `export_bytes` returns. An alternate stream of a file on Windows,
+    `out.db:stream`, fails too.
+  - A path with a `-wal` file beside it is refused, and one with a
+    `-journal` file that is not empty, because SQLite could apply them to
+    the new file. The export used to succeed, and the next reader could find
+    the old database there, or a corrupt one. The journal that
+    `journal_mode=PERSIST` keeps has to be deleted first.
+  - A second name of the old file, a hard link, keeps the old contents. It
+    used to show the new ones.
+  - On Unix the new file has the mode of the old one, and its owner and
+    group where the process may give them. Where it may not give the group,
+    the group gets no access, and the others no more than the group had.
+  - An access list set on the old file is lost, and nothing says so. On Unix
+    the group of the file may then read what the list kept from it. On
+    Windows the new file has the access its directory gives.
+  - The new file does not have other attributes of the old one, such as the
+    label of SELinux on Unix, or hidden and encrypted on Windows. On Windows
+    a file the process may write but not delete is refused.
+  - Of several exports to one path at the same time, one can fail on Windows
+    with "Access is denied", and succeeds when it is tried again. It was seen
+    3 times in 12,000 exports. Every file was whole, and nothing was left.
+  - Over a file that another program has open, the export used to write. On
+    Windows it now fails unless the file is shared for writing and deletion,
+    which SQLite does not do; if it is, the export replaces it, and a lock on
+    it no longer makes the export fail. On Unix it succeeds, and the other
+    program still has the old file. What an SQLite connection writes there
+    next fails, or with `journal_mode=MEMORY` or `OFF` is lost without an
+    error; in WAL mode its log is beside the new file.
+
+  That the file outlives a loss of power is not promised. `Snapshot.save` of
+  the Python package does the same.
 - `Snapshot::begin` opens a transaction on a pooled connection and hands it
   out as an `OpenTransaction`, for a caller that cannot give `apply` a
   closure. Both are hidden from the documentation and are not part of the

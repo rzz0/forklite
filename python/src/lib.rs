@@ -604,9 +604,18 @@ impl Snapshot {
         PyBytes::new(py, &image)
     }
 
-    /// Writes the database to a SQLite database file, replacing what is
-    /// there. The write is not atomic: write to a new name and rename it
-    /// into place.
+    /// Writes the database to a SQLite database file. A file that is there
+    /// is replaced whole or not at all: the bytes go to a new file beside
+    /// it, which is then renamed, and an exception means that the old file
+    /// is as it was. That the new one outlives a loss of power is not
+    /// promised.
+    ///
+    /// Raises `OSError` for a link, for what is not a regular file, for a
+    /// file this process may not write, and beside a `-wal` file or a
+    /// `-journal` file that is not empty, which SQLite could apply to the
+    /// new file. Do not replace a database that something else has open:
+    /// Windows refuses it, and elsewhere what the other writes next fails,
+    /// is lost without an error, or ends up beside the new file.
     fn save(&self, py: Python<'_>, path: PathBuf) -> PyResult<()> {
         let snapshot = &self.snapshot;
         py.detach(|| snapshot.export_file(path)).map_err(Fail::Lib)?;

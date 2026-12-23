@@ -148,8 +148,24 @@ Nothing ties a `Db` to a file afterwards.
 In the repository, import also refuses an image shorter than its header
 says, one that was cut short or is still being written. And `export_file`
 copies the database to the file 256 KiB at a time, where the release builds
-the whole image in memory and then writes it. The file is the same, and
-writing it is no more atomic.
+the whole image in memory and then writes it. The file is the same. How it
+gets there is not, and three things are told apart:
+
+- **Asked for.** A file is written when `export_file` is called and at no
+  other time, as in the release.
+- **Atomic.** What is at the path is replaced whole or not at all: the image
+  goes to a new file in the same directory, which is then renamed. After an
+  error the old file is as it was, and if the process is killed one of the
+  two is there, whole. A symbolic link, a device, a file the process may not
+  write, and a path with a `-wal` file beside it or a `-journal` file that is
+  not empty are refused. A single file mounted into a container cannot be
+  replaced: mount its directory.
+- **Durable.** Not promised. The image is synced before the rename, but after
+  a loss of power the export may not have happened.
+
+The documentation of the function says what becomes of the permissions of the
+old file, of which an access list is not kept, and what happens when something
+else has it open.
 
 ## Examples
 
@@ -430,7 +446,8 @@ in full.
 - One writer per fork; a fork is not shared between threads.
 - Maximum database size 512 GiB.
 - Import and export bypass SQLite's locking and recovery, and export is a
-  plain, non-atomic write: see [Files](#files-import-and-export).
+  plain, non-atomic write in the release: see
+  [Files](#files-import-and-export).
 - `ATTACH` and `VACUUM INTO` open their file with the VFS of the fork, which
   holds no file of the disk, so a plain path fails with "unable to open
   database". `ATTACH ':memory:'` and `ATTACH ''` work as usual. A file of
