@@ -59,6 +59,7 @@ Read in `sqlite3.c` 3.55.0 (line numbers are of the amalgamation bundled with
 | Parsed schema: tables, columns, indexes with their **root pages**, views, triggers, foreign keys | `Schema` object of the connection | the schema cookie (offset 40) held in memory, compared **inside a statement's `OP_Transaction`**, line 102293, and otherwise only by `schemaIsValid` after certain compile errors (below) | must not be used for a snapshot with another schema | 01 to 15 |
 | Statistics (`sqlite_stat1`, `sqlite_stat4`) | inside the parsed schema | nothing: a repeated `ANALYZE` does not change the cookie | accepted limit (plan only) | X18 |
 | Prepared statements, with root pages compiled in | `Vdbe` objects, here in rusqlite's statement cache | the statement's own cookie and schema generation, line 102293; on mismatch SQLite compiles it again | nothing, given the invariant below | 07-08 |
+| What a virtual table keeps: FTS5 its configuration, the list of its segments and its totals, FTS4 the `automerge` setting, a module of the application anything | the `sqlite3_vtab` object of the module | FTS5: a counter in the file for the configuration, `PRAGMA data_version` for the segments, and `PRAGMA integrity_check` asks neither; FTS4: nothing | must not be used for a snapshot the connection did not make or serve last | `tests/pool.rs` |
 | Open transaction, locks | pager | none | refuse reuse unless autocommit and unlocked | 16 |
 | `last_insert_rowid` | connection | none | reset to 0 | 16 |
 | Temporary tables, attached databases | connection | none | refuse reuse | 16 |
@@ -256,32 +257,48 @@ Severity, in one table:
 
 A snapshot keeps its parent's id unless the transaction that produced it left
 the schema cookie different from the cookie it started with; then it gets an id
-no other snapshot has. A pooled connection remembers the id whose schema it
-parsed and is pointed only at snapshots that carry that id.
+no other snapshot has. When the schema has a virtual table it gets one also if
+the transaction changed the file in any way, and every snapshot of a fork gets
+one, changed or not. A pooled connection remembers the id whose schema it
+parsed, takes the id of a child it made, and is pointed only at snapshots that
+carry the id it has.
 
-Assumptions:
+Assumptions, the last two only for a schema with a virtual table:
 
 - (A1) Every committed transaction that changes the schema leaves the cookie
   different from its starting value.
 - (A2) A connection that commits a schema change holds the new schema in memory
   afterwards (SQLite parses the new rows into it, or resets it).
 - (A3) The page cache is purged on every re-point.
+- (A4) A schema with a virtual table is seen to have one, and a call that
+  changes the file leaves the change counter of its header different from that
+  of the snapshot it began on.
+- (A5) A module is right about a file that moves in one line of versions, by
+  transactions of its own connection, committed or rolled back. That is how
+  stock SQLite uses it. FTS4 has an exception, which changes no answer
+  ([below](#what-was-not-done)).
 
 Then, for a pooled connection with id S: (i) all snapshots with id S have the
 same schema and the same cookie, because a child with a different schema has a
-different cookie (A1) and so a different id; (ii) the connection's in-memory
-schema is that schema (A2); (iii) every statement in its cache was compiled
-either under that schema, or earlier in the connection's life under another
-one. A statement records two things when it is compiled: the in-memory cookie
-(line 129686) and the schema's generation counter (129687). `OP_Transaction`
-lets it run without recompilation only if the first equals the file's cookie and
-the second equals the connection's current generation (102293). A connection's
-id changes only through its own schema-changing commit, which raises the cookie,
-so statements from before it fail the first test. A schema change that was
-rolled back leaves the cookie where it was; the generation counter, incremented
-whenever the in-memory schema is cleared (135951), and SQLite's expiry of
-prepared statements on a schema change are what stop a statement compiled
-inside that transaction from running afterwards.
+different cookie (A1) and so a different id, and with a virtual table they are
+one file, because a child with any difference has a different id (A4); (ii) the
+connection's in-memory schema is that schema (A2), and what the modules of its
+virtual tables keep is about that file (A5), because the connection came to S by
+opening on it or by making it, and a `read` that changed the file closed its
+connection; (iii) every statement in its cache was compiled either under that
+schema, or earlier in the connection's life under another one. A statement
+records two things when it is compiled: the in-memory cookie (line 129686) and
+the schema's generation counter (129687). `OP_Transaction` lets it run without
+recompilation only if the first equals the file's cookie and the second equals
+the connection's current generation (102293). A connection's id changes only
+through its own commit. One that changed the schema raised the cookie, so
+statements from before it fail the first test. One that changed only rows, which
+gives a new id when there is a virtual table, left the schema, the cookie and
+the generation as they were, so statements from before it run, and are right. A
+schema change that was rolled back leaves the cookie where it was; the
+generation counter, incremented whenever the in-memory schema is cleared
+(135951), and SQLite's expiry of prepared statements on a schema change are what
+stop a statement compiled inside that transaction from running afterwards.
 
 This is an argument, not a proof, with three caveats. A2 is read from SQLite's behaviour and tested only indirectly, by every
 scenario in which a connection commits a schema change and is then used on the
@@ -295,14 +312,18 @@ settings (X19).
 A transaction that fails is rolled back, the file's cookie returns to its
 starting value and SQLite resets the in-memory schema if it had changed; the
 library additionally refuses to reuse a connection whose cookie differs from the
-one recorded at checkout. Scenarios 09 and 10 test this.
+one recorded at checkout, and with a virtual table one whose change counter
+does. Scenarios 09 and 10 test the first, `tests/pool.rs` the second.
 
 Where the assumptions break:
 
 | Break | Effect | Classification | Test |
 |---|---|---|---|
-| `PRAGMA schema_version = N` sets the cookie back after a schema change in the same transaction (A1) | the child keeps the parent's id; a connection that parsed the parent's schema is pointed at it | SQLite documents this pragma as able to cause "incorrect answers and/or database corruption" (in its pragma documentation); outside the contract | X17: fails in every variant that keeps a schema, including the content hash, which is only recomputed when the cookie changed |
-| `PRAGMA writable_schema = ON` and direct edits of the schema table (A1) | as above | documented as dangerous; outside the contract | not tested |
+| `PRAGMA schema_version = N` sets the cookie back after a schema change in the same transaction (A1) | without a virtual table, the child keeps the parent's id; a connection that parsed the parent's schema is pointed at it | SQLite documents this pragma as able to cause "incorrect answers and/or database corruption" (in its pragma documentation); outside the contract | X17: fails in every variant that keeps a schema, including the content hash, which is only recomputed when the cookie changed |
+| `PRAGMA writable_schema = ON` and direct edits of the schema table (A1, A4) | as above. A virtual table made by such an edit, with the cookie left as it was, is `no such table` on a pooled connection and there on a new one | documented as dangerous; outside the contract | no test in the repository; tried once with FTS5. With another cookie the siblings answered as they should |
+| A module that `on_connect` registers and SQL uses by its name alone, without `CREATE VIRTUAL TABLE` (A4) | the schema does not show it, so siblings share an id, and what the module keeps of one is there for the other | outside the contract: `Options::on_connect` says that such a module must keep nothing of the database between statements | no test in the repository; a module written to try it gave a pooled `read` the value of a sibling. By their source, those of the bundled SQLite (`pragma_*`, `json_each`, `json_tree`, `dbstat`, `fts3tokenize`) keep nothing of the database |
+| 2^32 transactions in one call (A4) | the change counter is back where it was, and the call counts as one that changed nothing | not reachable in practice | not tested |
+| A module that is wrong after a rollback on its own connection (A5) | the connection serves the same snapshot again with what the module kept of the change | a defect of the module, which stock SQLite has too: FTS4 keeps the `automerge` that was rolled back, which changes how an index is laid out and no answer | not tested; seen on stock SQLite |
 | 2^32 schema changes in one lineage (A1) | cookie repeats | not reachable in practice | not tested |
 | Repeated `ANALYZE` | statistics differ between snapshots with one id; plans differ, results do not | same as two stock connections to one file, where the second keeps old statistics until it reloads | X18: plan differs in every variant that keeps a schema |
 | Settings changed in a closure | they reach the next user of the connection | forbidden by the API documentation of `Snapshot::apply` and `Snapshot::read`; not detected | X19: fails in every pooled variant |
@@ -319,6 +340,43 @@ the program itself, whose closure holds the connection and can call
 `rusqlite` to register a function or set a limit, and a database without a
 policy is as before.
 
+### What 0.1.0 and 0.1.1 did with FTS5
+
+Both versions gave a child a new id only when its schema had changed, so A5 did
+not hold. FTS5 keeps the settings of a table in the connection, and with them
+the format of its index, and reads them again when a counter in the file is not
+the one it knows. Siblings that changed the settings as often have the same
+counter. The first delete under `secure-delete` raises the format from 4 to 5,
+which counts as a change. So `secure-delete` need not differ between the
+branches: it is enough that it was set before they parted, that one of them
+deleted and that the other changed any setting. On the tags of both versions,
+whose library is the same:
+
+| The connection knew | and served | Effect |
+|---|---|---|
+| format 5 and `secure-delete` | a branch of format 4 | a delete writes format 5 into an index that is still marked 4. The index is damaged: `integrity_check` says so, and a walk by descending rowid goes wrong as in the next row |
+| format 4 | a branch of format 5 | a walk by descending rowid goes by the doclist index, which FTS5 does not use in format 5. It gives a row 0, misses rows when terms are combined or under a `LIMIT`, or fails. Other orders are not affected. `integrity_check` on that connection reports damage in a sound index |
+| no `secure-delete` | a branch that set it | a delete marks the row and leaves the word, in the old entry and in the mark. The settings in the file still say `secure-delete`, the index is sound, and no search finds the row |
+| the `rank` of a sibling | a branch with another | a search is sorted by the wrong one |
+
+`DELETE`, `UPDATE`, `INSERT OR REPLACE` and the `'delete'` command damage an
+index in this way; `INSERT`, `'merge'` and `'optimize'` did not. FTS5 also keeps
+the list of the segments, which `integrity_check` does not check against the
+file: it could report damage with no setting changed at all.
+
+The remedies were tried on random trees made with 0.1.1. `'rebuild'` repaired
+each of 1,966 damaged indexes and took the word out of each of 5,527.
+`'optimize'`, which a contentless table allows too, took the word out of each of
+8,292, but left 434 of 2,975 damaged indexes as they were. After either, bytes
+of the word could still be in the free space of an exported file. A `VACUUM`
+took them out in every case; `VACUUM` alone left the word in the index. The
+bytes in free space are not of this defect: a connection of its own leaves them
+as well, unless `PRAGMA secure_delete` is on.
+
+`PRAGMA integrity_check` looks into FTS5 since SQLite 3.44.0, by its release
+notes. Of the same damaged files 3.38.2 says `ok`, and 3.49.1 and 3.53.4 report
+them; the `'integrity-check'` command fails on them in all three.
+
 ## Is there a simpler solution with the same guarantees?
 
 | Alternative | Passes the 16 groups | Guarantees against the lineage id | Cost | Verdict |
@@ -327,8 +385,8 @@ policy is as before.
 | Always reload (G) | yes | stronger: also immune to X17 and X18 | a schema load every time; measured at 0.81 to 1.06 of a new connection's cost ([benchmarks.md](benchmarks.md#where-the-time-of-one-step-goes)) | simple and correct, and removes the benefit |
 | `RESET_CACHE` only (C) | **no** | none once schemas diverge | none | not an alternative |
 | Unique cookie (J) | **no** | no wrong data observed; spurious errors, one of them `SQLITE_CORRUPT` | none | acceptable only to an application that already tolerates stock SQLite's stale-schema errors and never returns a connection to an older schema |
-| Unique cookie + explicit reload (K) | yes | equal | rewrites a header field the user can see (`PRAGMA schema_version`); 32-bit space; one extra reload after each schema-changing commit, because the connection's own cookie no longer matches the snapshot's | equivalent, with visible side effects |
-| Schema content hash (H) | yes | equal, and branches that reach the same schema independently share connections | one pass over the schema table per schema-changing commit | a more precise identity; cost in [benchmarks.md](benchmarks.md#when-the-schema-changes) |
+| Unique cookie + explicit reload (K) | yes | equal for the schema; none for what a virtual table keeps | rewrites a header field the user can see (`PRAGMA schema_version`); 32-bit space; one extra reload after each schema-changing commit, because the connection's own cookie no longer matches the snapshot's | equivalent, with visible side effects |
+| Schema content hash (H) | yes | equal for the schema, and branches that reach the same one independently share connections; none for what a virtual table keeps | one pass over the schema table per schema-changing commit | a more precise identity; cost in [benchmarks.md](benchmarks.md#when-the-schema-changes) |
 | Lineage id + reload on mismatch (L) | yes | equal | none beyond the lineage id | a refinement of the pool policy, not of the identity |
 
 So some explicit schema identity is needed if the parsed schema is to be kept
@@ -337,6 +395,18 @@ validators is unique once history branches, because the change counter and
 the cookie both repeat across siblings. The encoding is a free choice among
 the four that pass; the library uses the lineage id because it costs nothing
 per commit.
+
+That is about the schema. What a virtual table keeps is another question, and an
+identity of the schema does not answer it: siblings with one schema share the
+hash (H) and the cookie (K). Under both, the tests of `tests/pool.rs` on virtual
+tables fail with wrong ranks, wrong rows and damaged indexes. The lineage id (E,
+L) is enough because the library gives a new one to every version of such a
+database. A commit still costs nothing, but for one look at the schema by each
+connection, and a call on a sibling opens a connection
+([architecture.md](architecture.md#connection-reuse)). Discarding the schema on
+every reuse (G) also discards what the modules keep of the tables in it: the
+answers in those tests are right, and the ones that fail count connections or
+set a limit that the reload itself meets.
 
 ## What was not done
 
@@ -358,7 +428,15 @@ per commit.
 - The Go peer was tested with the three minimal programs, not with the 16 groups.
 - No other project that re-points connections was tested. Nothing in this
   document says whether any of them is affected.
-- Virtual tables, `ATTACH`, shared-cache mode, WAL mode and `sqlite3_deserialize`
+- Virtual tables are not part of the matrix. `tests/pool.rs` holds the rule
+  above for FTS5 with single programs, and for FTS5, FTS4 and R-tree with a
+  short random walk over siblings.
+- A change that was rolled back is SQLite's to undo in the memory of a module,
+  and the connection then serves the same snapshot again. FTS5 undoes it.
+  FTS4 keeps the value of an `automerge` that was rolled back, on a connection
+  of stock SQLite too, so the next call may merge segments that a new
+  connection would not. The answers are the same.
+- `ATTACH`, shared-cache mode, WAL mode and `sqlite3_deserialize`
   were not part of the matrix. The library refuses to pool a connection with an
   attached database and does not use WAL.
 - On macOS only the default suite ran (in CI), not the variant matrix.
