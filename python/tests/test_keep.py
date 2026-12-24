@@ -465,25 +465,40 @@ def test_an_exception_that_cuts_a_text_short_is_named_in_it(tmp_path, monkeypatc
     assert "failed with Sent" in outcome.error_message
 
 
-def test_no_module_is_imported_while_a_text_is_made():
+@pytest.mark.parametrize("codec", ["utf-8", "utf-8-sig", "ascii", "latin-1"])
+def test_no_module_is_imported_while_a_text_is_made(codec, tmp_path):
     # In a process of its own, where nothing else has imported it.
+    line = "len('\u00fc') + ''" if codec != "ascii" else "len('u') + ''"
+    raising = [
+        line,
+        "nothing",
+        "''.uper",
+        "from os import pth",
+        "import nothing",
+        "compile('whille True: pass', 'file', 'exec')",
+        "compile('a b', 'file', 'exec')",
+        "raise ExceptionGroup('of', [ValueError(1), KeyError(2)])",
+        "b'\\xff'.decode()",
+    ]
+    calls = "".join(f"def call_{at}():\n    {code}\n" for at, code in enumerate(raising))
+    text = f"# coding: {codec}\n{calls}CALLS = [{', '.join(f'call_{at}' for at in range(9))}]\n"
+    (tmp_path / "raising.py").write_text(text, encoding=codec)
     body = """
     import sys
     import forklite.env
+    from raising import CALLS
 
     before = set(sys.modules)
-    try:
-        len(1, [][0] + 2)
-    except Exception as error:
+    for call in CALLS:
         try:
-            raise ValueError("again") from error
-        except ValueError as again:
-            forklite.env._text(again)
-    new = [sys.modules[name] for name in set(sys.modules) - before]
-    print([module.__name__ for module in new if hasattr(module, "__file__")])
+            call()
+        except Exception as error:
+            assert "raising.py" in forklite.env._text(error)
+    print(sorted(set(sys.modules) - before))
     """
+    (tmp_path / "main.py").write_text(textwrap.dedent(body))
     done = subprocess.run(
-        [sys.executable, "-c", textwrap.dedent(body)], capture_output=True, text=True, timeout=60
+        [sys.executable, tmp_path / "main.py"], capture_output=True, text=True, timeout=60
     )
     assert (done.returncode, done.stdout) == (0, "[]\n"), done.stderr
 
@@ -687,6 +702,34 @@ def test_a_write_that_is_under_way_is_waited_for(by, tmp_path):
     (outcome,) = within(call)
     assert early == [False] and outcome.error_type is Boom
     assert files(tmp_path) == [outcome.kept] == list(options["keep"].written)
+
+
+def test_a_when_may_raise_from_the_exception_another_outcome_holds(tmp_path):
+    seen = []
+
+    def task(_episode, item):
+        try:
+            raise KeyError(item)
+        except KeyError as error:
+            raise Boom(item) from error
+
+    def when(outcome):
+        seen.append((outcome.exception, links(outcome.exception)))
+        if len(seen) == 2:
+            raise ValueError("again") from seen[0][0]
+        if len(seen) == 3:
+            raise seen[0][0]
+
+    keep = Keep(tmp_path, when)
+    env = Environment.loads(IMAGE)
+    outcomes = env.map(task, range(2), 1, keep=keep, keep_exceptions=True)
+    assert "Boom: 0" in outcomes[1].keep_error and "ValueError: again" in outcomes[1].keep_error
+    for outcome, (error, was) in zip(outcomes, seen, strict=True):
+        assert outcome.exception is error and links(error) == was
+    # The exception itself is another matter, and what it came from is not.
+    env.map(task, range(1), 1, keep=keep, keep_exceptions=True)
+    first, was = seen[0]
+    assert first.__traceback__ is None and links(first)[2:] == was[2:]
 
 
 @pytest.mark.parametrize("keep_exceptions", [False, True])
