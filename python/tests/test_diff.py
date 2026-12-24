@@ -25,6 +25,7 @@ import struct
 import subprocess
 import sys
 import textwrap
+from importlib import resources
 
 import pytest
 from hypothesis import given, settings
@@ -195,7 +196,35 @@ def check(first, first_twin, second, second_twin):
         assert all(len(key) == len(table.key) for key in table.deleted), table
         for row in rows:
             assert (len(row.key), len(row.values)) == (len(table.key), len(table.columns))
+    counted(first, first_twin, second, second_twin, diff)
     copy.close()
+
+
+def counted(first, first_twin, second, second_twin, diff):
+    """The summary has the lengths of the lists of `diff`, and the coverage
+    says which tables it compared, as the statements on the twins have it."""
+    summary, coverage = first.diff_summary(second), first.diff_coverage(second)
+    schema = (len(diff.schema_removed), len(diff.schema_added))
+    assert (summary.schema_removed, summary.schema_added) == schema
+    assert summary.same_image == coverage.same_image
+    if summary.same_image:
+        assert first.to_bytes() == second.to_bytes() and summary.is_empty and diff.is_empty
+        assert (summary.tables, coverage.tables, coverage.outside) == ((), (), ())
+        return
+    tables = "SELECT name, sql FROM sqlite_schema WHERE type = 'table'"
+    was, now = dict(first_twin.execute(tables)), dict(second_twin.execute(tables))
+    lengths = {t.name: (len(t.deleted), len(t.inserted), len(t.updated)) for t in diff.tables}
+    expected = []
+    for name in sorted(was.keys() | now.keys(), key=str.encode):
+        why = "removed" if name not in now else None
+        if name in was and name in now and was[name] != now[name]:
+            why = "replaced"
+        counts = (None, None, None) if why else lengths.get(name, (0, 0, 0))
+        expected.append((name, why, counts))
+    told = [(t.name, t.not_compared, (t.deleted, t.inserted, t.updated)) for t in summary.tables]
+    assert told == expected
+    assert [(t.name, t.not_compared) for t in coverage.tables] == [each[:2] for each in expected]
+    assert summary.is_empty == (diff.is_empty and all(why is None for _, why, _ in expected))
 
 
 # ---------------------------------------------------------------------------
@@ -900,6 +929,169 @@ def test_the_answer_does_not_change_and_says_what_it_holds():
         with pytest.raises(TypeError):
             type(thing)()
     assert type(diff.is_empty) is bool and type(first.diff(first).is_empty) is bool
+
+
+# ---------------------------------------------------------------------------
+# How much differs, and what a diff looks at.
+
+
+def two_on_a_fork(setup, change):
+    """As `two`, for SQL a policy refuses: it makes virtual tables."""
+    with forklite.Database().fork() as fork:
+        fork.executescript(setup)
+        first = fork.snapshot()
+        fork.executescript(change)
+        return first, fork.snapshot()
+
+
+def told(answer):
+    return {table.name: table.not_compared for table in answer.tables}
+
+
+def test_a_table_that_was_not_compared_is_told_with_the_reason():
+    wide = ", ".join(f"c{i}" for i in range(2000))
+    first, second = two_on_a_fork(
+        f"""CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT, v ANY) STRICT;
+            INSERT INTO t(v) VALUES (1), (2);
+            CREATE TABLE wider(v); INSERT INTO wider VALUES (1);
+            CREATE TABLE gone(v); INSERT INTO gone VALUES (1);
+            CREATE TABLE hidden(rowid, _rowid_, oid);
+            CREATE TABLE wide({wide});
+            CREATE VIRTUAL TABLE docs USING fts5(body);
+            CREATE TABLE lost_data(v);""",
+        """UPDATE t SET v = 1.0 WHERE id = 1;
+           DELETE FROM t WHERE id = 2;
+           ALTER TABLE wider ADD COLUMN w;
+           DROP TABLE gone;
+           INSERT INTO docs VALUES ('one');""",
+    )
+    # A virtual table whose module nobody has: its shadow tables cannot be
+    # told from others.
+    with sqlite3.connect(":memory:", isolation_level=None) as conn:
+        conn.deserialize(second.to_bytes())
+        conn.execute("PRAGMA writable_schema=ON")
+        sql = "CREATE VIRTUAL TABLE lost USING no_such(x)"
+        conn.execute("INSERT INTO sqlite_schema VALUES ('table', 'lost', 'lost', 0, ?)", (sql,))
+        second = forklite.loads(conn.serialize()).head
+    conn.close()
+
+    shadows = [f"docs_{word}" for word in ("config", "content", "data", "docsize", "idx")]
+    by_diff = {
+        "docs": "virtual",
+        **dict.fromkeys(shadows),
+        "gone": "removed",
+        "hidden": "no_key",
+        "lost": "virtual",
+        "lost_data": "unknown",
+        "sqlite_sequence": None,
+        "t": None,
+        "wide": "refused",
+        "wider": "replaced",
+    }
+    coverage = first.diff_coverage(second)
+    assert told(coverage) == by_diff
+    classes = {table.name: (table.table_class, table.virtual_table) for table in coverage.tables}
+    application = dict.fromkeys(("gone", "hidden", "t", "wide", "wider"), ("application", None))
+    assert classes == {
+        **application,
+        "docs": ("virtual", None),
+        **dict.fromkeys(shadows, ("shadow", "docs")),
+        "lost": ("virtual", None),
+        "lost_data": ("unknown", None),
+        "sqlite_sequence": ("sqlite", None),
+    }
+    assert [table.name for table in coverage.tables if table.statement_changed] == ["wider"]
+    assert coverage.outside and all(type(said) is str for said in coverage.outside)
+
+    summary = first.diff_summary(second)
+    reasons = {**by_diff, **dict.fromkeys(shadows, "shadow")}
+    assert told(summary) == reasons
+    counts = {t.name: (t.deleted, t.inserted, t.updated) for t in summary.tables}
+    assert counts == {
+        **dict.fromkeys(reasons, (None, None, None)),
+        "t": (1, 0, 1),
+        "sqlite_sequence": (0, 0, 0),
+    }
+    assert (summary.schema_removed, summary.schema_added, summary.is_empty) == (2, 2, False)
+    # The words are those of the stub.
+    text = (resources.files("forklite") / "__init__.pyi").read_text(encoding="utf-8")
+    words = {
+        node.targets[0].id: set(ast.literal_eval(node.value.slice))
+        for node in ast.parse(text).body
+        if isinstance(node, ast.Assign) and node.targets[0].id in ("TableClass", "NotCompared")
+    }
+    assert words["TableClass"] == {word for word, _ in classes.values()}
+    assert words["NotCompared"] == set(reasons.values()) - {None}
+
+
+def test_a_summary_and_a_coverage_do_not_change_and_say_what_they_hold():
+    first, second = two_on_a_fork(
+        "CREATE TABLE t(v); CREATE TABLE u(v); CREATE VIRTUAL TABLE r USING rtree(id, a, b);",
+        "INSERT INTO t VALUES (1), (2); ALTER TABLE u ADD COLUMN w;",
+    )
+    summary, coverage = first.diff_summary(second), first.diff_coverage(second)
+    assert repr(summary) == (
+        "<forklite.DiffSummary, schema rows removed: 1, added: 1, tables: 6, not compared: 5>"
+    )
+    assert [repr(table) for table in summary.tables[-2:]] == [
+        '<forklite.TableSummary, table "t": 0 deleted, 2 inserted, 0 updated>',
+        '<forklite.TableSummary, table "u": not compared, replaced>',
+    ]
+    assert repr(coverage) == "<forklite.DiffCoverage, tables: 6>"
+    assert [repr(table) for table in coverage.tables[-2:]] == [
+        '<forklite.TableCoverage, application table "t": compared>',
+        '<forklite.TableCoverage, application table "u": not compared, replaced>',
+    ]
+    # Only a virtual table is in the way, and nothing says that all is equal.
+    renumbered = first.fork()
+    renumbered.execute("PRAGMA user_version = 1")
+    unsure = first.diff_summary(renumbered.snapshot())
+    assert not unsure.is_empty and "empty" not in repr(unsure)
+    assert repr(first.diff_summary(first)) == "<forklite.DiffSummary, empty>"
+    assert repr(first.diff_coverage(first)) == "<forklite.DiffCoverage, one image>"
+
+    objects = {
+        summary: ("same_image", "schema_removed", "schema_added", "tables", "is_empty"),
+        summary.tables[0]: ("name", "deleted", "inserted", "updated", "not_compared"),
+        coverage: ("same_image", "tables", "outside"),
+        coverage.tables[0]: (
+            "name",
+            "table_class",
+            "virtual_table",
+            "statement_changed",
+            "not_compared",
+        ),
+    }
+    for thing, fields in objects.items():
+        for field in fields:
+            with pytest.raises(AttributeError):
+                setattr(thing, field, ())
+        with pytest.raises(TypeError):
+            type(thing)()
+    assert all(type(each) is tuple for each in (summary.tables, coverage.tables, coverage.outside))
+    for ask in (first.diff_summary, first.diff_coverage):
+        with pytest.raises(TypeError):
+            ask(None)
+
+
+def test_a_summary_has_the_deadline_of_a_diff_and_no_limit_of_rows():
+    first, second = two(
+        "CREATE TABLE t(v)",
+        "WITH c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 1000)"
+        "INSERT INTO t SELECT x FROM c",
+    )
+    limits = {"max_rows": 1, "max_bytes": 1}
+    few = forklite.loads(first.to_bytes(), **limits).head
+    with pytest.raises(forklite.LimitError):
+        few.diff(second)
+    assert few.diff_summary(second).tables[0].inserted == 1000
+    assert told(few.diff_coverage(second)) == {"t": None}
+    late = forklite.loads(first.to_bytes(), deadline=1e-9).head
+    for ask in (late.diff_summary, late.diff_coverage):
+        with pytest.raises(forklite.SqliteError) as stopped:
+            ask(second)
+        assert stopped.value.code == sqlite3.SQLITE_INTERRUPT
+    assert late.diff_summary(late).is_empty and late.diff_coverage(late).same_image
 
 
 # ---------------------------------------------------------------------------

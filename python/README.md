@@ -36,7 +36,7 @@ has it.
 | Object | What it is | Its SQL methods return |
 |---|---|---|
 | `Database` | A pointer to the head snapshot: `head`, `fork`, `promote`, `compare_and_promote`, `stats`; and what it was opened with: `pool_size`, `policy`, `deadline`, `quota_pages` | |
-| `Snapshot` | A version that never changes: `query`, `query_dicts`, `execute`, `executemany`, `executescript`, `begin`, `fork`, `diff`, `to_bytes`, `save`, `page_count`, `size_bytes`, `sqlite_page_size`, `same_as`, `is_of` | rows, or a **new snapshot** |
+| `Snapshot` | A version that never changes: `query`, `query_dicts`, `execute`, `executemany`, `executescript`, `begin`, `fork`, `diff`, `diff_summary`, `diff_coverage`, `to_bytes`, `save`, `page_count`, `size_bytes`, `sqlite_page_size`, `same_as`, `is_of` | rows, or a **new snapshot** |
 | `Transaction` | A transaction in progress on a branch, from `snapshot.begin()`. It commits at the end of its `with` block and rolls back on an exception; `snapshot` is what it committed | rows, or the number of rows changed |
 | `Fork` | A branch with a connection of its own, from `snapshot.fork()`. Statements commit one by one, `snapshot()` gives what is committed, `close()` discards the rest | rows, or the number of rows changed |
 
@@ -288,6 +288,66 @@ Two snapshots that share every page are found equal before any of this is
 asked. So a snapshot compared with itself gives an empty `Diff` with no time
 left, and also in a database of which every other diff is refused, such as
 one with a table of 2000 columns.
+
+### How much differs, and what a diff looks at
+
+`first.diff_summary(second)` counts what `diff` would list and keeps no row.
+`first.diff_coverage(second)` says which tables `diff` compares, and reads no
+row of a table for it.
+
+| Object | What it holds |
+|---|---|
+| `DiffSummary` | `schema_removed` and `schema_added`, how many rows of `sqlite_schema` only the first and only the second has; `tables`, one `TableSummary` for each table of either; `same_image`; `is_empty` |
+| `TableSummary` | The `name` of a table and how many rows were `deleted`, `inserted` and `updated`; or `not_compared`, the reason, and `None` for each count |
+| `DiffCoverage` | `tables`, one `TableCoverage` for each table of either; `outside`, what no diff looks at, in words for people; `same_image` |
+| `TableCoverage` | The `name` of a table; `table_class`, what it is; `virtual_table`, the one a shadow table belongs to; `statement_changed`; and `not_compared`, the reason, or `None` when it counts as compared by `diff` |
+
+`table_class` is `"application"`, `"sqlite"` for a table SQLite keeps for
+itself, `"virtual"`, `"shadow"` for a table in which a virtual table stores
+what it holds, or `"unknown"`. SQLite tells a shadow table by its name, with
+the help of the module of its virtual table. Where the module is not there
+the class is `"unknown"`, and so it is where the tables SQLite lists and the
+rows of `sqlite_schema` do not agree, one to one, which only a file whose schema
+was written to by hand brings about. Where the names of two virtual tables fit,
+`virtual_table` is `None`.
+
+`not_compared` is one of these words:
+
+| Reason | The table | `diff` | `diff_summary` |
+|---|---|---|---|
+| `"virtual"` | is a virtual table | passes over it | does not count it |
+| `"shadow"` | is a shadow table | compares it, and never gives this reason | does not count it |
+| `"unknown"` | may be a shadow table, or is not one table for one row of the schema, in one of the two | see below | does not count it |
+| `"replaced"` | has another `CREATE TABLE` statement | gives it whole in `inserted` | does not count it |
+| `"removed"` | is only in the first snapshot | has it in `schema_removed` alone | does not count it |
+| `"no_key"` | has a column for each name of its rowid | raises | does not count it |
+| `"refused"` | is one SQLite does not compare, such as one of 2000 columns | raises | does not count it |
+
+`diff_coverage` does not vouch for what `diff` does with an `"unknown"` table.
+`diff` gives the rows of one that may be a shadow table. Where the schema and
+SQLite do not agree, it can pass over the table, compare it by another statement
+than SQLite reads it by, or raise. Where the coverage sees that `diff` raises at
+a table, it has `"no_key"` or `"refused"` instead.
+
+A table that is new is compared: each of its rows was inserted. More reasons
+and classes can come, so take a word you do not know for a table that was not
+compared.
+
+`DiffSummary.is_empty` is true when every table was compared and nothing
+differs. With a table that was not compared it is false, whatever the counts
+say. The one exception is `same_image`: two snapshots of one size that share
+every page are one image, byte for byte, with their virtual tables and the
+header. Both calls then answer at once and list nothing: `tables` is empty
+because everything is covered, and not because nothing was compared. It says
+nothing about what is not in the image, such as the settings of a connection.
+
+Both calls have the `deadline`, as `diff` has it, and like `diff` they can be
+late where there are thousands of views: SQLite is not stopped while it lists
+the tables, which took 0.1 s with 5,000 views and two seconds with 20,000.
+They return no rows, so `max_rows` and `max_bytes` do not hold them. A
+coverage does not look into the rows, so it does not foresee a diff that
+raises for what is in one, such as text that is not UTF-8. The Rust crate
+counts neither as part of its stable API yet.
 
 ## Episodes: `forklite.env`
 

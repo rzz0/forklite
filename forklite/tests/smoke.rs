@@ -1,5 +1,9 @@
 //! End-to-end checks that SQLite works on top of the copy-on-write VFS.
 
+#[expect(dead_code, reason = "the random SQL is used here, and the comparison with a twin is not")]
+mod common;
+
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -11,7 +15,9 @@ use std::time::{Duration, Instant};
 
 use forklite::rusqlite::limits::Limit;
 use forklite::rusqlite::{self, Connection};
-use forklite::{ConnectHook, Db, Error, Options, Snapshot};
+use forklite::{
+    ConnectHook, Db, DiffCoverage, Error, NotCompared, Options, Snapshot, TableClass, TableSummary,
+};
 
 fn integrity_ok(conn: &Connection) -> rusqlite::Result<()> {
     let verdict: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
@@ -1981,5 +1987,707 @@ fn a_limit_that_on_connect_sets_is_no_more_in_the_way_of_a_diff_for_its_statisti
         )
     };
     assert_eq!(under(&first)?.diff(&under(&second)?)?, whole);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------
+// `Snapshot::diff_summary` and `Snapshot::diff_coverage`.
+
+/// What `setup` makes, and what `change` makes of it.
+fn two(setup: &str, change: &str) -> Result<(Snapshot, Snapshot), Error> {
+    let fork = Db::new(Options::default())?.fork()?;
+    fork.conn().execute_batch(setup)?;
+    let first = fork.snapshot()?;
+    fork.conn().execute_batch(change)?;
+    Ok((first, fork.into_snapshot()?))
+}
+
+/// The tables of a snapshot, by name, and the statement of each.
+fn statements(of: &Snapshot) -> Result<BTreeMap<String, String>, Error> {
+    of.read(|conn| {
+        conn.prepare("SELECT name, sql FROM sqlite_schema WHERE type = 'table'")?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect()
+    })
+}
+
+fn counts(of: &TableSummary) -> [Option<u64>; 3] {
+    [of.deleted, of.inserted, of.updated]
+}
+
+/// The name of a table, and its counts or why it has none.
+type Told = (String, Result<[u64; 3], NotCompared>);
+
+/// Each table of a summary.
+fn told(first: &Snapshot, second: &Snapshot) -> Result<Vec<Told>, Error> {
+    let summary = first.diff_summary(second)?;
+    Ok(summary
+        .tables
+        .iter()
+        .map(|table| match (counts(table), table.not_compared) {
+            ([Some(deleted), Some(inserted), Some(updated)], None) => {
+                (table.name.clone(), Ok([deleted, inserted, updated]))
+            }
+            ([None, None, None], Some(why)) => (table.name.clone(), Err(why)),
+            other => panic!("{}: {other:?}", table.name),
+        })
+        .collect())
+}
+
+/// Each table of a coverage, as words: its name, its class with its virtual
+/// table, whether its statement changed, and why it is not compared.
+fn covered(coverage: &DiffCoverage) -> Vec<String> {
+    let word = |table: &forklite::TableCoverage| {
+        let of = table.virtual_table.as_ref().map_or(String::new(), |of| format!(" of {of}"));
+        let changed = if table.statement_changed { ", changed" } else { "" };
+        let not = table.not_compared.map_or(String::new(), |why| format!(", not compared: {why}"));
+        format!("{}: {}{of}{changed}{not}", table.name, table.class)
+    };
+    coverage.tables.iter().map(word).collect()
+}
+
+/// Holds a summary and a coverage of two snapshots to their diff, and to
+/// what the statements of their tables say. Gives the reasons it met, and
+/// whether a table that was compared had rows of each kind.
+fn agrees(first: &Snapshot, second: &Snapshot, what: &str) -> Result<BTreeSet<String>, Error> {
+    let (diff, summary) = (first.diff(second)?, first.diff_summary(second)?);
+    let coverage = first.diff_coverage(second)?;
+    let schema = (diff.schema_removed.len() as u64, diff.schema_added.len() as u64);
+    assert_eq!((summary.schema_removed, summary.schema_added), schema, "{what}");
+    assert_eq!(summary.same_image, coverage.same_image, "{what}");
+    if summary.same_image {
+        assert!(first.export_bytes() == second.export_bytes(), "{what}");
+        assert!(diff.is_empty() && summary.is_empty(), "{what}");
+        assert!(summary.tables.is_empty() && coverage.tables.is_empty(), "{what}");
+        assert!(coverage.outside.is_empty(), "{what}");
+        return Ok(BTreeSet::from(["one image".to_owned()]));
+    }
+    assert!(!coverage.outside.is_empty(), "{what}");
+
+    let (was, is) = (statements(first)?, statements(second)?);
+    let names: BTreeSet<&String> = was.keys().chain(is.keys()).collect();
+    let listed: Vec<&String> = summary.tables.iter().map(|table| &table.name).collect();
+    assert_eq!(listed, names.iter().copied().collect::<Vec<_>>(), "{what}");
+    let listed: Vec<&String> = coverage.tables.iter().map(|table| &table.name).collect();
+    assert_eq!(listed, names.iter().copied().collect::<Vec<_>>(), "{what}");
+
+    let mut met = BTreeSet::new();
+    for (ours, by_diff) in summary.tables.iter().zip(&coverage.tables) {
+        let what = format!("{what}, table {}", ours.name);
+        let of_docs = ours.name.starts_with("docs");
+        let replaced = match (was.get(&ours.name), is.get(&ours.name)) {
+            (Some(was), Some(is)) => was != is,
+            _ => false,
+        };
+        let ordinary = if replaced {
+            Some(NotCompared::Replaced)
+        } else if is.contains_key(&ours.name) {
+            None
+        } else {
+            Some(NotCompared::Removed)
+        };
+        let (reason, reason_of_diff) = match ours.name.as_str() {
+            "docs" => (Some(NotCompared::Virtual), Some(NotCompared::Virtual)),
+            _ if of_docs => (Some(NotCompared::Shadow), ordinary),
+            _ => (ordinary, ordinary),
+        };
+        assert_eq!(ours.not_compared, reason, "{what}");
+        assert_eq!(by_diff.not_compared, reason_of_diff, "{what}");
+        assert_eq!(by_diff.statement_changed, replaced, "{what}");
+        assert_eq!(by_diff.virtual_table.is_some(), of_docs && ours.name != "docs", "{what}");
+        let in_the_diff = diff.tables.iter().find(|table| table.name == ours.name);
+        let lengths = in_the_diff.map_or([0; 3], |table| {
+            [table.deleted.len(), table.inserted.len(), table.updated.len()].map(|n| n as u64)
+        });
+        if reason.is_none() {
+            assert_eq!(counts(ours), lengths.map(Some), "{what}");
+            for (kind, n) in ["deleted", "inserted", "updated"].iter().zip(lengths) {
+                if n > 0 {
+                    met.insert((*kind).to_owned());
+                }
+            }
+        } else {
+            assert_eq!(counts(ours), [None; 3], "{what}");
+        }
+        if matches!(reason_of_diff, Some(NotCompared::Virtual | NotCompared::Removed)) {
+            assert!(in_the_diff.is_none(), "{what}");
+        }
+        met.extend(reason.map(|why| why.to_string()));
+    }
+    let all_compared = summary.tables.iter().all(|table| table.not_compared.is_none());
+    assert_eq!(summary.is_empty(), all_compared && diff.is_empty(), "{what}");
+    if summary.is_empty() {
+        met.insert("empty".to_owned());
+    }
+    Ok(met)
+}
+
+/// Trees of snapshots that grow by the random SQL of the oracle tests, half
+/// of them with a virtual table, tables of more shapes, and statistics that
+/// were true once.
+#[test]
+fn a_summary_counts_the_rows_a_diff_lists_and_says_what_it_did_not_count() -> Result<(), Error> {
+    let mut met = BTreeSet::new();
+    for seed in 1..=10 {
+        let mut rng = common::Rng(seed);
+        let fork = Db::new(Options::default())?.fork()?;
+        for n in 0..4 {
+            fork.conn().execute_batch(&common::create_table(n))?;
+            fork.conn().execute_batch(&format!(
+                "WITH c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 60)
+                 INSERT INTO t{n} SELECT x, x % 50, x, x, '' FROM c"
+            ))?;
+        }
+        fork.conn().execute_batch(
+            "CREATE TABLE m(a, b COLLATE NOCASE, v, PRIMARY KEY (a DESC, b)) WITHOUT ROWID;
+             CREATE TABLE s(id INTEGER PRIMARY KEY AUTOINCREMENT, r REAL, a ANY) STRICT;",
+        )?;
+        if seed % 2 == 0 {
+            fork.conn().execute_batch("CREATE VIRTUAL TABLE docs USING fts5(body)")?;
+        }
+        let mut nodes = vec![fork.into_snapshot()?];
+        for step in 0..20 {
+            let parent = rng.below(nodes.len() as u64) as usize;
+            let fork = nodes[parent].fork()?;
+            common::run(fork.conn(), &common::script(&mut rng));
+            let n = rng.below(30);
+            let more = [
+                format!("REPLACE INTO m VALUES ({}, 'k{n}', {n})", n % 3),
+                format!("DELETE FROM m WHERE a = {}", n % 3),
+                format!("INSERT INTO s(r, a) VALUES ({n}, '{n}'), (0.5, {n})"),
+                format!("UPDATE s SET a = CAST(a AS TEXT) WHERE id % 3 = {}", n % 3),
+                format!("INSERT INTO docs VALUES ('word{n} and more')"),
+                "ANALYZE".to_owned(),
+                "VACUUM".to_owned(),
+                "PRAGMA user_version = 7".to_owned(),
+            ];
+            let picked: Vec<String> = more.into_iter().filter(|_| rng.chance(25)).collect();
+            common::run(fork.conn(), &picked);
+            nodes.push(fork.into_snapshot()?);
+            let child = nodes.len() - 1;
+            let other = rng.below(nodes.len() as u64) as usize;
+            for (from, to) in [(parent, child), (child, parent), (other, child)] {
+                let what = format!("seed {seed}, step {step}, from {from} to {to}");
+                met.extend(agrees(&nodes[from], &nodes[to], &what)?);
+            }
+        }
+    }
+    let every = [
+        "deleted",
+        "empty",
+        "inserted",
+        "one image",
+        "removed",
+        "replaced",
+        "shadow",
+        "updated",
+        "virtual",
+    ];
+    assert_eq!(met.iter().map(String::as_str).collect::<Vec<_>>(), every);
+    Ok(())
+}
+
+#[test]
+fn a_coverage_says_what_each_table_is_and_whether_a_diff_compares_it() -> Result<(), Error> {
+    let (first, second) = two(
+        "CREATE TABLE kept(id INTEGER PRIMARY KEY AUTOINCREMENT, v);
+         INSERT INTO kept(v) VALUES ('a');
+         CREATE TABLE wider(v); INSERT INTO wider VALUES (1), (2);
+         CREATE TABLE gone(v); INSERT INTO gone VALUES (1);
+         CREATE TABLE strict(i INTEGER, a ANY) STRICT; INSERT INTO strict VALUES (1, 1);
+         CREATE VIRTUAL TABLE docs USING fts5(body);
+         INSERT INTO docs VALUES ('one');
+         CREATE VIRTUAL TABLE old USING rtree(id, a, b);
+         CREATE TABLE docs_of_mine(v);",
+        "UPDATE strict SET a = 1.0;
+         ALTER TABLE wider ADD COLUMN w;
+         DROP TABLE gone;
+         DROP TABLE old;
+         INSERT INTO docs VALUES ('two');
+         CREATE TABLE made(v); INSERT INTO made VALUES (1), (2), (3);",
+    )?;
+    let coverage = first.diff_coverage(&second)?;
+    assert_eq!(
+        covered(&coverage),
+        [
+            "docs: virtual, not compared: virtual",
+            "docs_config: shadow of docs",
+            "docs_content: shadow of docs",
+            "docs_data: shadow of docs",
+            "docs_docsize: shadow of docs",
+            "docs_idx: shadow of docs",
+            "docs_of_mine: application",
+            "gone: application, not compared: removed",
+            "kept: application",
+            "made: application",
+            "old: virtual, not compared: virtual",
+            "old_node: shadow of old, not compared: removed",
+            "old_parent: shadow of old, not compared: removed",
+            "old_rowid: shadow of old, not compared: removed",
+            "sqlite_sequence: sqlite",
+            "strict: application",
+            "wider: application, changed, not compared: replaced",
+        ]
+    );
+    use NotCompared::{Removed, Replaced, Shadow, Virtual};
+    let summary = first.diff_summary(&second)?;
+    // `wider` is in both counts. `gone` and the four tables of `old` are in the
+    // first, and `made` in the second.
+    assert_eq!((summary.schema_removed, summary.schema_added), (6, 2));
+    assert!(!summary.is_empty());
+    let of_docs = ["config", "content", "data", "docsize", "idx"];
+    let of_old = ["node", "parent", "rowid"];
+    let shadows = |of: &str, words: &[&str]| -> Vec<_> {
+        words.iter().map(|word| (format!("{of}_{word}"), Err(Shadow))).collect()
+    };
+    let mut expected = vec![("docs".to_owned(), Err(Virtual))];
+    expected.extend(shadows("docs", &of_docs));
+    expected.extend(
+        [
+            ("docs_of_mine", Ok([0, 0, 0])),
+            ("gone", Err(Removed)),
+            ("kept", Ok([0, 0, 0])),
+            ("made", Ok([0, 3, 0])),
+            ("old", Err(Virtual)),
+        ]
+        .map(|(name, told)| (name.to_owned(), told)),
+    );
+    expected.extend(shadows("old", &of_old));
+    expected.extend(
+        [
+            ("sqlite_sequence", Ok([0, 0, 0])),
+            // 1 became 1.0 in a column of any type.
+            ("strict", Ok([0, 0, 1])),
+            ("wider", Err(Replaced)),
+        ]
+        .map(|(name, told)| (name.to_owned(), told)),
+    );
+    assert_eq!(told(&first, &second)?, expected);
+
+    // A change that only a virtual table saw is not in the counts, and the
+    // answer does not say that there is none.
+    let (_, third) = second.apply(|tx| tx.execute("DELETE FROM docs WHERE rowid = 1", []))?;
+    let summary = second.diff_summary(&third)?;
+    assert!(summary.tables.iter().all(|table| counts(table).iter().all(|n| n.unwrap_or(0) == 0)));
+    assert!(!summary.is_empty());
+    // One image is equal, virtual tables and all, and nothing is listed.
+    let (summary, coverage) = (third.diff_summary(&third)?, third.diff_coverage(&third.clone())?);
+    assert!(summary.same_image && summary.is_empty() && summary.tables.is_empty());
+    assert!(coverage.same_image && coverage.tables.is_empty() && coverage.outside.is_empty());
+    Ok(())
+}
+
+/// A name SQLite did not ask the module about is no name of the
+/// application's, and one that fits two virtual tables has no owner.
+#[test]
+fn a_table_that_may_be_a_shadow_table_is_not_counted_as_one_of_the_application() -> Result<(), Error>
+{
+    let filled = "CREATE TABLE lost_data(v); INSERT INTO lost_data VALUES (1);
+                  CREATE TABLE lostdata(v);
+                  PRAGMA writable_schema=ON;
+                  INSERT INTO sqlite_schema VALUES
+                      ('table', 'Lost', 'Lost', 0, 'CREATE VIRTUAL TABLE Lost USING no_such(x)');
+                  PRAGMA writable_schema=RESET;";
+    for (setup, change) in [(filled, "INSERT INTO lost_data VALUES (2)"), ("", filled)] {
+        let (first, second) = two(&format!("CREATE TABLE t(v); {setup}"), change)?;
+        let coverage = first.diff_coverage(&second)?;
+        assert_eq!(
+            covered(&coverage),
+            [
+                "Lost: virtual, not compared: virtual",
+                "lost_data: unknown, not compared: unknown",
+                "lostdata: application",
+                "t: application",
+            ]
+        );
+        assert_eq!(first.diff(&second)?.tables[0].name, "lost_data");
+        let summary = first.diff_summary(&second)?;
+        let lost = summary.tables.iter().find(|table| table.name == "lost_data").unwrap();
+        assert_eq!((counts(lost), lost.not_compared), ([None; 3], Some(NotCompared::Unknown)));
+        assert!(!summary.is_empty());
+    }
+    // One that is not known in one of the two does not count as compared,
+    // whatever it is in the other. Where a diff fails that is said instead.
+    let missing = |name: &str| {
+        format!(
+            "PRAGMA writable_schema=ON;
+             DELETE FROM sqlite_schema WHERE name = 'lost';
+             INSERT INTO sqlite_schema VALUES
+                 ('table', '{name}', '{name}', 0, 'CREATE VIRTUAL TABLE {name} USING no_such(x)');
+             PRAGMA writable_schema=RESET;"
+        )
+    };
+    let wide = (0..2000).map(|i| format!("c{i}")).collect::<Vec<_>>().join(", ");
+    let (first, second) = two(
+        &format!(
+            "CREATE TABLE lost_changed(v); CREATE TABLE lost_gone(v); CREATE TABLE lost_same(v);
+             CREATE TABLE lost_hidden(rowid, _rowid_, oid); CREATE TABLE lost_wide({wide});
+             CREATE TABLE lost_x(v); {}",
+            missing("lost")
+        ),
+        &format!(
+            "DROP TABLE lost_x; {} DROP TABLE lost_gone;
+             ALTER TABLE lost_changed ADD COLUMN w;",
+            missing("lost_x")
+        ),
+    )?;
+    for (from, to, class, x) in [
+        (&first, &second, "application", "virtual, changed, not compared: virtual"),
+        (&second, &first, "unknown", "unknown, changed, not compared: unknown"),
+    ] {
+        assert_eq!(
+            covered(&from.diff_coverage(to)?),
+            [
+                "lost: virtual, not compared: virtual".to_owned(),
+                format!("lost_changed: {class}, changed, not compared: unknown"),
+                "lost_gone: unknown, not compared: unknown".to_owned(),
+                format!("lost_hidden: {class}, not compared: no_key"),
+                format!("lost_same: {class}, not compared: unknown"),
+                format!("lost_wide: {class}, not compared: refused"),
+                format!("lost_x: {x}"),
+            ]
+        );
+    }
+    // `a_b_data` is of `a_b`, and SQLite does not say that it is not of `a`.
+    let (first, second) = two(
+        "CREATE VIRTUAL TABLE a USING fts5(x); CREATE VIRTUAL TABLE a_b USING fts5(x)",
+        "PRAGMA user_version = 1",
+    )?;
+    let coverage = first.diff_coverage(&second)?;
+    let of = |name: &str| coverage.tables.iter().find(|table| table.name == name).unwrap();
+    assert_eq!(
+        (of("a_data").class, of("a_b_data").class),
+        (TableClass::Shadow, TableClass::Shadow)
+    );
+    assert_eq!(of("a_data").virtual_table.as_deref(), Some("a"));
+    assert_eq!(of("a_b_data").virtual_table, None);
+    // Each snapshot is asked about its own virtual tables.
+    let (first, second) = two(
+        "CREATE VIRTUAL TABLE y USING rtree(id, a, b); CREATE TABLE y_mine(v)",
+        "DROP TABLE y",
+    )?;
+    for (from, to) in [(&first, &second), (&second, &first)] {
+        assert!(covered(&from.diff_coverage(to)?).contains(&"y_mine: application".to_owned()));
+    }
+    // A table can be the application's in one snapshot and a shadow table in
+    // the other, under one statement. It is told as the second has it, and a
+    // summary does not count what is a shadow table in either.
+    let (first, second) = two(
+        "CREATE TABLE x_content(v)",
+        "CREATE VIRTUAL TABLE x USING fts5(b, content=''); INSERT INTO x_content VALUES (1)",
+    )?;
+    for (from, to, class) in [(&first, &second, "shadow of x"), (&second, &first, "application")] {
+        let of_x = format!("x_content: {class}");
+        assert!(covered(&from.diff_coverage(to)?).contains(&of_x), "{class}");
+        let of_x = ("x_content".to_owned(), Err(NotCompared::Shadow));
+        assert!(told(from, to)?.contains(&of_x), "{class}");
+    }
+    Ok(())
+}
+
+/// Where a diff fails, the other two say at which table and for what.
+#[test]
+fn a_table_no_diff_can_compare_is_told_and_the_others_are_counted() -> Result<(), Error> {
+    let wide = (0..2000).map(|i| format!("c{i}")).collect::<Vec<_>>().join(", ");
+    let (first, second) = two(
+        &format!(
+            "CREATE TABLE hidden(rowid, _rowid_, oid); CREATE TABLE t(v); CREATE TABLE w({wide});"
+        ),
+        "INSERT INTO t VALUES (1), (2)",
+    )?;
+    assert!(first.diff(&second).is_err());
+    assert_eq!(
+        covered(&first.diff_coverage(&second)?),
+        [
+            "hidden: application, not compared: no_key",
+            "t: application",
+            "w: application, not compared: refused",
+        ]
+    );
+    assert_eq!(
+        told(&first, &second)?,
+        [
+            ("hidden".to_owned(), Err(NotCompared::NoKey)),
+            ("t".to_owned(), Ok([0, 2, 0])),
+            ("w".to_owned(), Err(NotCompared::Refused)),
+        ]
+    );
+    // Text that is no UTF-8 cannot be given, and can be counted.
+    let (first, second) = two("CREATE TABLE t(v)", "INSERT INTO t VALUES (CAST(x'ff' AS TEXT))")?;
+    assert!(first.diff(&second).is_err());
+    assert_eq!(told(&first, &second)?, [("t".to_owned(), Ok([0, 1, 0]))]);
+    Ok(())
+}
+
+/// Two images whose schemas were written to by hand, from the SQL that makes
+/// each and an edit of its `sqlite_schema`.
+fn edited(images: [(&str, &str); 2]) -> Result<[Snapshot; 2], Error> {
+    let [first, second] = images.map(|(sql, edit)| {
+        let fork = Db::new(Options::default())?.fork()?;
+        fork.conn().execute_batch(&format!("{sql}; PRAGMA writable_schema=ON; {edit}"))?;
+        fork.into_snapshot()
+    });
+    Ok([first?, second?])
+}
+
+/// What is done with a name between two looks at the clock follows its
+/// length. Any SQL that may make a table can make one with this name, and
+/// copying for each `_` all that comes before it takes a minute here. There is
+/// no deadline, because where one would stop the call is not certain.
+#[test]
+fn a_long_name_takes_no_longer_than_its_length() -> Result<(), Error> {
+    let table = format!("CREATE TABLE \"{}\"(v);", "_".repeat(60_000));
+    let and_virtual =
+        format!("{table} CREATE VIRTUAL TABLE \"{}\" USING rtree(id, a, b)", "_".repeat(24_000));
+    for (sql, tables) in [(&table, 1), (&and_virtual, 5)] {
+        let (first, second) = two("", sql)?;
+        let started = Instant::now();
+        assert_eq!(first.diff_coverage(&second)?.tables.len(), tables);
+        assert_eq!(first.diff_summary(&second)?.tables.len(), tables);
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(10), "{tables} tables took {took:?}");
+    }
+    Ok(())
+}
+
+/// SQLite takes a row of the schema for a table's in more cases than a diff
+/// does, which misses such a table or reads it by the statement of another.
+/// What SQLite lists and what the rows of the schema say then do not agree,
+/// and neither call says that such a table was compared.
+#[test]
+fn a_table_on_which_sqlite_and_the_schema_do_not_agree_is_not_known() -> Result<(), Error> {
+    let of_t = |change: &str| {
+        format!("CREATE TABLE t(v); INSERT INTO t VALUES (1); CREATE TABLE u(v); {change}")
+    };
+    // Two rows for one table, of which SQLite takes the one it reads first.
+    let twice = |a: &str, b: &str| {
+        format!(
+            "CREATE TABLE a{a}; CREATE TABLE b{b}; CREATE TABLE u(v);
+             INSERT INTO a(v) VALUES (1); INSERT INTO b(v) VALUES (1)"
+        )
+    };
+    let as_one = "UPDATE sqlite_schema SET name = 't', tbl_name = 't',
+                      sql = 'CREATE TABLE IF NOT EXISTS t' || substr(sql, 15)
+                  WHERE name IN ('a', 'b');";
+    let (one, two) = (of_t(""), of_t("UPDATE t SET v = 2"));
+    let (longer, shorter) = (twice("(v, w DEFAULT 7)", "(v)"), twice("(v)", "(v, w DEFAULT 7)"));
+    let in_capitals = "UPDATE sqlite_schema SET type = 'TABLE' WHERE name = 't';";
+    let to_a_zero = "UPDATE sqlite_schema SET type = 'table' || char(0) WHERE name = 't';";
+    let named_t = "UPDATE sqlite_schema SET name = 'T', tbl_name = 'T' WHERE name = 't';";
+    let longer_name =
+        "UPDATE sqlite_schema SET sql = 'CREATE TABLE IF NOT EXISTS t(v)' WHERE name = 't';";
+    // The row a diff goes by is the one SQLite does not.
+    let beside = "UPDATE sqlite_schema SET type = 'TABLE' WHERE name = 't' AND rowid = 1;";
+    let beside = &format!("{as_one} {beside}");
+    let zero_beside = &beside.replace("'TABLE'", "'table' || char(0)");
+    let other_name = &format!("{as_one} UPDATE sqlite_schema SET name = 'T' WHERE rowid = 1;");
+    let unknown = |name: &str| format!("{name}: unknown, not compared: unknown");
+    let changed = |name: &str| format!("{name}: unknown, changed, not compared: unknown");
+    let u = "u: application".to_owned();
+    // The last says whether a diff finds nothing, where it does not fail.
+    for (images, tables, empty) in [
+        ([(&one, in_capitals), (&two, in_capitals)], vec![unknown("t"), u.clone()], Some(true)),
+        ([(&one, to_a_zero), (&two, to_a_zero)], vec![unknown("t"), u.clone()], Some(true)),
+        // In one of the two alone. The class is as the second has it.
+        (
+            [(&one, in_capitals), (&two, "")],
+            vec!["t: application, changed, not compared: unknown".to_owned(), u.clone()],
+            Some(false),
+        ),
+        ([(&one, ""), (&two, in_capitals)], vec![changed("t"), u.clone()], Some(false)),
+        ([(&longer, as_one), (&shorter, as_one)], vec![unknown("t"), u.clone()], Some(true)),
+        // The first has a row more than the second, which has one like the
+        // other.
+        (
+            [(&longer, as_one), (&one, longer_name)],
+            vec!["t: application, changed, not compared: unknown".to_owned(), u.clone()],
+            Some(false),
+        ),
+        ([(&longer, beside), (&shorter, beside)], vec![changed("t"), u.clone()], Some(false)),
+        (
+            [(&longer, zero_beside), (&shorter, zero_beside)],
+            vec![changed("t"), u.clone()],
+            Some(false),
+        ),
+        ([(&one, named_t), (&two, named_t)], vec![unknown("T"), unknown("t"), u.clone()], None),
+        (
+            [(&longer, other_name), (&longer, other_name)],
+            vec![unknown("T"), unknown("t"), u.clone()],
+            None,
+        ),
+    ] {
+        let what = format!("{images:?}");
+        let [first, second] = edited(images.map(|(sql, edit)| (sql.as_str(), edit)))?;
+        // Two images made alike share no page, so nothing says they are one.
+        assert_eq!(covered(&first.diff_coverage(&second)?), tables, "{what}");
+        let unknown = tables[..tables.len() - 1]
+            .iter()
+            .map(|table| (table.split(':').next().unwrap().to_owned(), Err(NotCompared::Unknown)));
+        let expected: Vec<Told> = unknown.chain([("u".to_owned(), Ok([0; 3]))]).collect();
+        assert_eq!(told(&first, &second)?, expected, "{what}");
+        assert!(!first.diff_summary(&second)?.is_empty(), "{what}");
+        assert_eq!(first.diff(&second).ok().map(|diff| diff.is_empty()), empty, "{what}");
+    }
+    // What differs in the first of these is what a query of `t` reads.
+    let [first, second] = edited([(&one, in_capitals), (&two, in_capitals)])?;
+    let v = |of: &Snapshot| of.read(|conn| conn.query_row("SELECT v FROM t", [], |r| r.get(0)));
+    assert_eq!((v(&first)?, v(&second)?), (1, 2));
+    // A view that comes first is what the name means, and SQLite lists it.
+    let both = "CREATE TABLE a(v); CREATE VIEW b AS SELECT 1 AS v; CREATE TABLE u(v)";
+    let table_first = "UPDATE sqlite_schema SET name = 't', tbl_name = 't',
+                           sql = CASE type WHEN 'view' THEN 'CREATE VIEW IF NOT EXISTS t AS SELECT 1'
+                                           ELSE 'CREATE TABLE IF NOT EXISTS t(v)' END
+                       WHERE name IN ('a', 'b');";
+    let view_first =
+        &format!("{table_first} UPDATE sqlite_schema SET rowid = -1 WHERE type = 'view';");
+    let [first, second] = edited([(both, table_first), (both, view_first)])?;
+    assert_eq!(covered(&first.diff_coverage(&second)?), [unknown("t"), u]);
+    assert!(!first.diff_summary(&second)?.is_empty());
+    Ok(())
+}
+
+/// Without the order a diff asks for, SQLite can read a table by an index
+/// that has all its columns. In a damaged database that index can lack a
+/// row. A count is the length of the list a diff gives, whichever that read.
+#[test]
+fn a_count_is_the_length_of_the_list_in_a_damaged_database_too() -> Result<(), Error> {
+    let by_hand =
+        |sql: &str| format!("PRAGMA writable_schema=ON; {sql}; PRAGMA writable_schema=RESET;");
+    let damage = by_hand("UPDATE sqlite_schema SET sql = sql || ' WHERE v < 3' WHERE name = 'i'")
+        + "REINDEX i;"
+        + &by_hand("UPDATE sqlite_schema SET sql = 'CREATE INDEX i ON t(v)' WHERE name = 'i'");
+    let more = "INSERT INTO t VALUES (2, 2), (3, 3)";
+    for (table, listed) in [
+        // A diff reads the table by its key. The index is the shorter one: it
+        // is without the generated column, which no diff asks for.
+        (
+            format!(
+                "CREATE TABLE t(k INTEGER PRIMARY KEY, v, g AS (hex(v) || '{}') STORED);
+                 CREATE INDEX i ON t(v);
+                 INSERT INTO t VALUES (1, 1); {more};",
+                "x".repeat(40)
+            ),
+            3,
+        ),
+        // By these statistics a diff reads the index, and sorts.
+        (
+            format!(
+                "CREATE TABLE t(k INTEGER PRIMARY KEY, v) WITHOUT ROWID; CREATE INDEX i ON t(v);
+                 INSERT INTO t VALUES (1, 1); ANALYZE; {more};
+                 ANALYZE sqlite_autoindex_t_1;"
+            ),
+            2,
+        ),
+    ] {
+        let (first, second) = two("", &format!("{table} {damage}"))?;
+        let diff = first.diff(&second)?;
+        let of_t = diff.tables.iter().find(|table| table.name == "t").unwrap();
+        assert_eq!(of_t.inserted.len(), listed, "{table}");
+        let told = told(&first, &second)?;
+        assert!(told.contains(&("t".to_owned(), Ok([0, listed as u64, 0]))), "{table}: {told:?}");
+    }
+    Ok(())
+}
+
+/// Each thing a coverage lists as outside every diff is one two snapshots
+/// can differ in and have an empty diff.
+#[test]
+fn what_is_outside_every_diff_is_in_none() -> Result<(), Error> {
+    let setup = "CREATE TABLE t(id INTEGER PRIMARY KEY, v, g AS (v + 1) STORED);
+                 INSERT INTO t VALUES (1, 0.0), (2, 5);
+                 CREATE INDEX i ON t(v);";
+    let by_hand =
+        |sql: &str| format!("PRAGMA writable_schema=ON; {sql}; PRAGMA writable_schema=RESET;");
+    // The word that finds each in the list, and a change of nothing else.
+    let cases = [
+        ("header", "PRAGMA user_version = 7; PRAGMA application_id = 8;".to_owned()),
+        // A row of the index is taken out behind the back of the table.
+        (
+            "indexes",
+            by_hand(
+                "UPDATE sqlite_schema SET sql = 'CREATE INDEX i ON t(v) WHERE v < 3' WHERE name = 'i'",
+            ) + "REINDEX i;"
+                + &by_hand(
+                    "UPDATE sqlite_schema SET sql = 'CREATE INDEX i ON t(v)' WHERE name = 'i'",
+                ),
+        ),
+        // The values stay as they were stored under the other expression.
+        (
+            "generated",
+            by_hand(
+                "UPDATE sqlite_schema SET sql = replace(sql, 'v + 1', 'v + 2') WHERE name = 't'",
+            ) + "UPDATE t SET v = v;"
+                + &by_hand(
+                    "UPDATE sqlite_schema SET sql = replace(sql, 'v + 2', 'v + 1') WHERE name = 't'",
+                ),
+        ),
+        ("zero", "UPDATE t SET v = -0.0 WHERE id = 1".to_owned()),
+        (
+            "free pages",
+            "CREATE TABLE u(v); INSERT INTO u VALUES (zeroblob(9000)); DROP TABLE u;".to_owned(),
+        ),
+    ];
+    for (word, change) in &cases {
+        let (first, second) = two(setup, change)?;
+        assert!(first.export_bytes() != second.export_bytes(), "{word}: nothing changed");
+        let diff = first.diff(&second)?;
+        assert!(diff.is_empty(), "{word}: {diff:?}");
+        let (summary, coverage) = (first.diff_summary(&second)?, first.diff_coverage(&second)?);
+        assert!(summary.is_empty() && !summary.same_image && !coverage.same_image, "{word}");
+        assert_eq!(coverage.outside.iter().filter(|said| said.contains(word)).count(), 1, "{word}");
+        assert_eq!(coverage.outside.len(), cases.len());
+    }
+    // What the changes were for is there to be seen without a diff.
+    let read = |change: &str, sql: &str| {
+        two(setup, change)?.1.read(|conn| conn.query_row(sql, [], |row| row.get::<_, String>(0)))
+    };
+    let damaged = "SELECT group_concat(integrity_check) FROM pragma_integrity_check";
+    assert!(read(&cases[1].1, damaged)?.contains("missing from index i"));
+    assert_eq!(read(&cases[2].1, "SELECT group_concat(g) FROM t")?, "2.0,7");
+    let zero: f64 = two(setup, &cases[3].1)?
+        .1
+        .read(|conn| conn.query_row("SELECT v FROM t", [], |r| r.get(0)))?;
+    assert!(zero == 0.0 && zero.is_sign_negative());
+    Ok(())
+}
+
+#[test]
+fn a_summary_and_a_coverage_have_the_deadline_of_a_diff() -> Result<(), Error> {
+    let image = image_from(&filled(200_000, "'the same'"))?;
+    let short = Some(Duration::from_millis(5));
+    let (first, second) = (within(&image, short)?, within(&image, None)?);
+    for (a, b) in [(&first, &second), (&second, &first)] {
+        let stopped = a.diff_summary(b);
+        assert!(is_interrupt(&stopped), "{stopped:?}");
+    }
+    assert!(within(&image, HOUR)?.diff_summary(&second)?.is_empty());
+
+    let none_left = within(&image, Some(Duration::ZERO))?;
+    assert!(is_interrupt(&none_left.diff_coverage(&second)));
+    assert!(is_interrupt(&second.diff_coverage(&none_left)));
+    // One image is one image however little time there is.
+    assert!(none_left.diff_summary(&none_left)?.is_empty());
+    assert!(none_left.diff_coverage(&none_left)?.same_image);
+    // Wherever the time runs out the answer is whole or there is none: a
+    // table that was not reached is not told as one SQLite refused.
+    let tables: String = (0..60).map(|i| format!("CREATE TABLE t{i}(a, b);")).collect();
+    let (first, second) = (image_from(&tables)?, image_from(&(tables + "DELETE FROM t1"))?);
+    let (first, second) = (within(&first, None)?, within(&second, None)?);
+    let started = Instant::now();
+    let whole = first.diff_coverage(&second)?;
+    let took = started.elapsed();
+    assert!(whole.tables.len() == 60 && whole.tables.iter().all(|t| t.not_compared.is_none()));
+    let mut stopped = 0;
+    for part in 0..20 {
+        let first = within(&first.export_bytes(), Some(took * part / 20))?;
+        match first.diff_coverage(&second) {
+            Ok(coverage) => assert_eq!(coverage, whole, "after {part}/20 of its time"),
+            late => {
+                assert!(is_interrupt(&late), "{part}/20: {late:?}");
+                stopped += 1;
+            }
+        }
+    }
+    assert!(stopped > 0);
     Ok(())
 }

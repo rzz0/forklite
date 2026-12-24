@@ -14,7 +14,7 @@ use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags, TransactionState, ffi};
 
 use crate::deadline::{self, Clock};
-use crate::diff::{self, Count, Diff, Held};
+use crate::diff::{self, Count, Diff, DiffCoverage, DiffSummary, Held};
 use crate::ffi::conn as raw;
 use crate::ffi::vfs::{self, ForkFile};
 use crate::page_table::{self, PAGE_SIZE, PageTable};
@@ -1726,7 +1726,8 @@ impl Snapshot {
     ///
     /// [`Options::on_connect`] runs on that connection too, and what it
     /// leaves there holds for the comparison. An authorizer that refuses
-    /// every pragma, or the function `typeof`, refuses the diff.
+    /// every pragma, or the function `typeof`, refuses the diff. One that
+    /// answers `Ignore` can hide a difference, which is not detected.
     ///
     /// What the first version does not do:
     ///
@@ -1771,7 +1772,9 @@ impl Snapshot {
     /// - finding out which pages the two share, which reads no page: some
     ///   milliseconds for a database of gigabytes;
     /// - compiling a statement, which takes longer the more columns a table
-    ///   has: tens of milliseconds for one of 1,900;
+    ///   has, tens of milliseconds for one of 1,900, and the longer their
+    ///   names are; and the question what a table is, for which SQLite lists
+    ///   them all and compiles the views, two seconds for 20,000 views;
     /// - one step of SQLite, such as the comparison of two long values, or
     ///   the sort of the rows one table has in the answer. SQLite sorts them
     ///   for a table `WITHOUT ROWID` whose primary key has columns of both
@@ -1830,8 +1833,83 @@ impl Snapshot {
         clock: &Clock,
         count: Option<Count<'_>>,
     ) -> Result<Diff, Error> {
+        let compare =
+            |conn: &Connection| diff::compare(conn, &mut Held { clock: clock.clone(), count });
+        Ok(self.beside(other, clock, compare)?.unwrap_or_default())
+    }
+
+    /// How much differs between this snapshot and `other`: for each table how
+    /// many rows [`Snapshot::diff`] would list as deleted, inserted and
+    /// updated, and how many rows of the schema. No row is kept, so the
+    /// memory of the call does not follow what changed, unless SQLite has to
+    /// sort the rows to read what a diff reads. It can have to for a table
+    /// that is new, by the statistics `ANALYZE` left, and for any table where
+    /// an authorizer or a limit keeps it from giving its plan. It reads the
+    /// tables as `diff` does, on a connection of its own.
+    ///
+    /// The answer lists every table of either snapshot, and says of each that
+    /// was not compared why. A virtual table is not, and neither are its
+    /// shadow tables, which `diff` does compare. A table whose statement
+    /// changed is `Replaced` and has no counts, where `diff` lists all of its
+    /// rows as inserted. A table whose rows cannot be told apart, or which
+    /// SQLite refuses to compare, is listed with that reason, where `diff`
+    /// fails. With any such table [`DiffSummary::is_empty`] is false.
+    ///
+    /// The deadline is that of a diff, and the call can be late by what a
+    /// diff can. One more thing is compiled first, a question for the list of
+    /// all tables. With views in the schema, or a virtual table that does not
+    /// open, its time can grow with the square of the number of tables and
+    /// views, and SQLite is not stopped: that took 0.1 s for 5,000 views and
+    /// two seconds for 20,000. A diff asks it too, for its first table.
+    ///
+    /// Two snapshots of one size that share every page are one image, and the
+    /// answer says so at once, with nothing counted.
+    ///
+    /// Not part of the stable API.
+    #[doc(hidden)]
+    pub fn diff_summary(&self, other: &Snapshot) -> Result<DiffSummary, Error> {
+        let clock = self.clock_with(other);
+        let summary = self.beside(other, &clock, |conn| diff::summarize(conn, &clock))?;
+        Ok(summary.unwrap_or_else(|| DiffSummary { same_image: true, ..DiffSummary::default() }))
+    }
+
+    /// What [`Snapshot::diff`] with `other` looks at and what it does not:
+    /// for each table of either snapshot whether its rows are compared and
+    /// why not, what the table is, and whether its statement changed; and
+    /// what no diff looks at. An empty diff is about the tables listed here
+    /// as compared, and this vouches for no other. A table is `Unknown`, and
+    /// not said to be compared, when SQLite does not say what it is or when
+    /// SQLite and the rows of the schema do not agree on it, whatever `diff`
+    /// does with it.
+    ///
+    /// It asks SQLite to describe the tables and to compile the queries of
+    /// the diff, and runs none of them: the cost follows the number of tables
+    /// and not their size. It cannot say that a diff will not fail for what
+    /// is in a row, such as text that is not UTF-8. The deadline is that of a
+    /// diff, and the call can be late as [`Snapshot::diff_summary`] can.
+    ///
+    /// Two snapshots of one size that share every page are one image, and the
+    /// answer says so at once and lists nothing: that is full coverage.
+    ///
+    /// Not part of the stable API.
+    #[doc(hidden)]
+    pub fn diff_coverage(&self, other: &Snapshot) -> Result<DiffCoverage, Error> {
+        let clock = self.clock_with(other);
+        let coverage = self.beside(other, &clock, |conn| diff::cover(conn, &clock))?;
+        Ok(coverage.unwrap_or_else(|| DiffCoverage { same_image: true, ..DiffCoverage::default() }))
+    }
+
+    /// What `ask` answers on a connection of its own that has this snapshot
+    /// and `other` attached, until `clock` is up. `None` when the two are one
+    /// image: nothing is opened then.
+    fn beside<T>(
+        &self,
+        other: &Snapshot,
+        clock: &Clock,
+        ask: impl FnOnce(&Connection) -> rusqlite::Result<T>,
+    ) -> Result<Option<T>, Error> {
         if self.table.size() == other.table.size() && self.table.shares_every_page(&other.table) {
-            return Ok(Diff::default());
+            return Ok(None);
         }
         // The walk of the two trees is not stopped, and its time counts.
         clock.check()?;
@@ -1842,17 +1920,17 @@ impl Snapshot {
             None,
             Some(clock),
         )?;
-        other.compared_on(&conn, clock, count)
+        other.compared_on(&conn, clock, ask).map(Some)
     }
 
     /// The part of a diff that comes after the caller's `on_connect`, on
     /// `conn`, which is open on the first snapshot. This one is the second.
-    fn compared_on(
+    fn compared_on<T>(
         &self,
         conn: &Connection,
         clock: &Clock,
-        count: Option<Count<'_>>,
-    ) -> Result<Diff, Error> {
+        ask: impl FnOnce(&Connection) -> rusqlite::Result<T>,
+    ) -> Result<T, Error> {
         // The second snapshot is a file of its own under a name that the
         // attach takes, as the open of a connection takes its name.
         let (id, name) = vfs::publish(ForkFile::new(self.table.clone()));
@@ -1861,10 +1939,10 @@ impl Snapshot {
         attached?;
         // Nothing here writes; this makes it a property of the connection.
         conn.execute_batch("PRAGMA query_only=ON")?;
-        let diff = diff::compare(conn, &mut Held { clock: clock.clone(), count })?;
+        let answer = ask(conn)?;
         // After the last row, or where there was none to ask before.
         clock.check()?;
-        Ok(diff)
+        Ok(answer)
     }
 
     /// True when both snapshots are the same version.
@@ -2466,7 +2544,7 @@ mod tests {
         (before, after, clock)
     }
 
-    fn is_interrupted(result: &Result<diff::Diff, Error>) -> bool {
+    fn is_interrupted<T>(result: &Result<T, Error>) -> bool {
         matches!(result, Err(Error::Sqlite(why))
             if why.sqlite_error_code() == Some(ffi::ErrorCode::OperationInterrupted))
     }
@@ -2507,20 +2585,33 @@ mod tests {
         assert!(!clock.is_up(), "a connection was opened");
         let late = first.held_diff(&second, &clock, None);
         assert!(is_interrupted(&late), "{late:?}");
+        clock.set(Duration::from_secs(3600));
+        let late = first.beside(&second, &clock, |conn| diff::summarize(conn, &Clock::new()));
+        assert!(is_interrupted(&late), "{late:?}");
         assert!(first.held_diff(&second, &Clock::started(None), None).unwrap().is_empty());
     }
 
     /// The diff of two snapshots on a connection to which `leaves` did what
     /// a hook can do with the raw handle.
     fn diff_after(
-        (first, second): &(Snapshot, Snapshot),
+        both: &(Snapshot, Snapshot),
         leaves: impl FnOnce(&mut Connection) -> rusqlite::Result<()>,
     ) -> Result<diff::Diff, Error> {
+        let mut held = Held { clock: Clock::started(None), count: None };
+        asked_after(both, leaves, |conn| diff::compare(conn, &mut held))
+    }
+
+    /// What `ask` answers of them there.
+    fn asked_after<T>(
+        (first, second): &(Snapshot, Snapshot),
+        leaves: impl FnOnce(&mut Connection) -> rusqlite::Result<()>,
+        ask: impl FnOnce(&Connection) -> rusqlite::Result<T>,
+    ) -> Result<T, Error> {
         let table = first.table.clone();
         let (mut conn, _file, _) =
             open_connection(table, &first.shared.opts, Policy::Trusted, None, None)?;
         leaves(&mut conn)?;
-        second.compared_on(&conn, &Clock::started(None), None)
+        second.compared_on(&conn, &Clock::started(None), ask)
     }
 
     fn snapshot_of(sql: &str) -> Snapshot {
@@ -2532,7 +2623,8 @@ mod tests {
     /// SQLite goes by what `ANALYZE` found in a table, and a table that had
     /// one row then it reads whole to find a row in. With the first snapshot
     /// analyzed too early, or the second, or both, a diff still reads each
-    /// of its tables a few times, and not once for each row of the other.
+    /// of its tables a few times, and not once for each row of the other. So
+    /// does a summary, whose queries are not all those of a diff.
     #[test]
     #[cfg_attr(miri, ignore = "calls into SQLite, which Miri cannot run")]
     fn a_diff_reads_a_table_no_more_often_for_what_its_statistics_say() {
@@ -2565,29 +2657,73 @@ mod tests {
             };
             let instructions = |first, second| {
                 let both = (filled(first, "a"), filled(second, "b"));
-                let ran = Arc::new(AtomicUsize::new(0));
-                let one_more = ran.clone();
-                let diff = diff_after(&both, |conn| {
-                    let count = move || {
-                        one_more.fetch_add(1, Ordering::Relaxed);
-                        false
-                    };
-                    conn.progress_handler(1, Some(count))
-                });
-                let of_t = diff.unwrap().tables.into_iter().find(|table| table.name == "t");
-                let of_t = of_t.unwrap();
+                let ((diff, by_diff), (summary, by_summary)) = (
+                    instructions_of(&both, |conn| {
+                        let mut held = Held { clock: Clock::started(None), count: None };
+                        diff::compare(conn, &mut held)
+                    }),
+                    instructions_of(&both, |conn| diff::summarize(conn, &Clock::started(None))),
+                );
+                let of_t = diff.tables.into_iter().find(|table| table.name == "t").unwrap();
                 let rows = (of_t.deleted.len(), of_t.inserted.len(), of_t.updated.len());
                 assert_eq!(rows, (0, 0, 1));
-                ran.load(Ordering::Relaxed)
+                let of_t = summary.tables.into_iter().find(|table| table.name == "t").unwrap();
+                let rows = [of_t.deleted, of_t.inserted, of_t.updated];
+                assert_eq!(rows, [Some(0), Some(0), Some(1)]);
+                [by_diff, by_summary]
             };
-            let most = instructions(("", ""), ("", "")).checked_mul(2).unwrap();
+            let most = instructions(("", ""), ("", "")).map(|ran| ran.checked_mul(2).unwrap());
             for first in analyzed {
                 for second in analyzed {
                     let ran = instructions(first, second);
-                    assert!(ran < most, "{ran} of {most}: {table}, {first:?} and {second:?}");
+                    assert!(
+                        ran[0] < most[0] && ran[1] < most[1],
+                        "{ran:?} of {most:?}: {table}, {first:?} and {second:?}"
+                    );
                 }
             }
         }
+    }
+
+    /// What `ask` answers of two snapshots, and how many instructions SQLite
+    /// ran for it.
+    fn instructions_of<T>(
+        both: &(Snapshot, Snapshot),
+        ask: impl FnOnce(&Connection) -> rusqlite::Result<T>,
+    ) -> (T, usize) {
+        let ran = Arc::new(AtomicUsize::new(0));
+        let one_more = ran.clone();
+        let count = move || {
+            one_more.fetch_add(1, Ordering::Relaxed);
+            false
+        };
+        let answer = asked_after(both, |conn| conn.progress_handler(1, Some(count)), ask);
+        (answer.unwrap(), ran.load(Ordering::Relaxed))
+    }
+
+    /// Tables a thousand times as long cost a coverage not one instruction
+    /// more, so it goes through none of them.
+    #[test]
+    #[cfg_attr(miri, ignore = "calls into SQLite, which Miri cannot run")]
+    fn a_coverage_reads_no_row_of_a_table() {
+        let instructions = |rows: u32| {
+            let filled = |v: &str| {
+                snapshot_of(&format!(
+                    "CREATE TABLE r(id INTEGER PRIMARY KEY, v);
+                     CREATE TABLE k(a, b, v, PRIMARY KEY (a DESC, b)) WITHOUT ROWID;
+                     WITH c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < {rows})
+                     INSERT INTO r SELECT x, '{v}' FROM c;
+                     INSERT INTO k SELECT id, id, v FROM r;"
+                ))
+            };
+            let both = (filled("a"), filled("b"));
+            let (coverage, ran) =
+                instructions_of(&both, |conn| diff::cover(conn, &Clock::started(None)));
+            assert_eq!(coverage.tables.len(), 2);
+            assert!(coverage.tables.iter().all(|table| table.not_compared.is_none()));
+            ran
+        };
+        assert_eq!(instructions(5_000), instructions(5));
     }
 
     /// What `on_connect` sets on a connection stays while a diff compares on
@@ -2652,6 +2788,38 @@ mod tests {
             }
             let refused = under(both, no_pragma).unwrap_err();
             assert!(refused.contains("not authorized"), "{refused}");
+        }
+        // The other two need no more. A table they cannot compare is one they
+        // say so of, and a count is no function of SQL.
+        let asked_under = |both, answers: fn(&AuthAction<'_>) -> Authorization| {
+            let leaves = |conn: &mut Connection| {
+                conn.authorizer(Some(move |asked: AuthContext<'_>| answers(&asked.action)))
+            };
+            let clock = Clock::started(None);
+            asked_after(both, leaves, |conn| {
+                Ok((diff::summarize(conn, &clock)?, diff::cover(conn, &clock)?))
+            })
+            .map_err(|why| why.to_string())
+        };
+        for both in [&compared, &all_new] {
+            let whole = (both.0.diff_summary(&both.1), both.0.diff_coverage(&both.1));
+            let whole = (whole.0.unwrap(), whole.1.unwrap());
+            for answers in [no_other_pragma, no_rowid_of_a_schema, null_for_it] {
+                assert_eq!(asked_under(both, answers).as_ref(), Ok(&whole));
+            }
+            assert!(asked_under(both, no_pragma).unwrap_err().contains("not authorized"));
+            let (summary, coverage) = asked_under(both, no_function).unwrap();
+            let refused = Some(diff::NotCompared::Refused);
+            for (at, name) in summary.tables.iter().map(|table| table.name.as_str()).enumerate() {
+                let both_have_it = ["k", "r"].contains(&name) && std::ptr::eq(both, &compared);
+                let is = [summary.tables[at].not_compared, coverage.tables[at].not_compared];
+                if both_have_it {
+                    assert_eq!(is, [refused; 2], "{name}");
+                } else {
+                    assert_eq!(summary.tables[at], whole.0.tables[at]);
+                    assert_eq!(coverage.tables[at], whole.1.tables[at]);
+                }
+            }
         }
         // The types of two values are compared with a function.
         let refused = under(&compared, no_function).unwrap_err();
