@@ -34,12 +34,26 @@ moving to a new major version of `rusqlite` counts as a breaking change.
   stayed or a wrong answer that was given.
 
   *What do you do?* On a fork of each snapshot you keep, run
-  `INSERT INTO ft(ft) VALUES('rebuild')` and then `VACUUM`. The first repairs
-  the index and takes the deleted words out of it, the second takes them out
-  of the file. Replace what you exported. A contentless table cannot be
-  rebuilt: `'optimize'` in place of `'rebuild'` takes the words out, and a
-  damaged one has to be emptied with `'delete-all'` and filled again. What a
-  program wrote from a wrong answer stays as it is.
+  `INSERT INTO ft(ft) VALUES('rebuild')` for each such table. It builds the
+  index again from the rows of the table, or of its external content, which
+  repairs it and takes the deleted words out of it. A contentless table cannot
+  be rebuilt: there `'optimize'` takes the words out, and a damaged one has to
+  be emptied with `'delete-all'` and filled again.
+
+  *Must the words be gone from the bytes of the file too?* They can still be
+  in its free space, where no query finds them. `VACUUM` takes them out, but
+  it can break a sound database: it may give new rowids to any table without
+  an `INTEGER PRIMARY KEY`, and `PRAGMA integrity_check` still says `ok`. So
+  look first at what goes by the rowids of such a table:
+  - Anything but FTS5 tables with external content, such as a contentless
+    table, an ordinary FTS5 table you join by rowid, a column or your program:
+    do not run `VACUUM`.
+  - Only FTS5 tables with external content: run `VACUUM`, and then `'rebuild'`
+    on every one of them, also on those you had rebuilt.
+  - Nothing: run `VACUUM`.
+
+  Then take the snapshot, and replace what you exported. What a program wrote
+  from a wrong answer stays as it is.
 - With a virtual table of any module in the schema, a pooled connection now
   goes from a snapshot only to the child it made, and a `read` that wrote
   closes its connection. Many calls on siblings of one base therefore open a
