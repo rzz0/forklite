@@ -1899,6 +1899,13 @@ impl Snapshot {
     /// - what [`Options::on_connect`] does between its statements;
     /// - giving back the memory of the rows that were read.
     ///
+    /// An interrupt through a handle that [`Options::on_connect`] kept
+    /// ([`Connection::get_interrupt_handle`]) ends the call with the same
+    /// code, between two statements too. Where it stops SQLite as it opens a
+    /// virtual table the text can be that of a module that failed. One that
+    /// comes before the hook has returned is forgotten by SQLite if no
+    /// statement runs then.
+    ///
     /// Two snapshots that share every page are equal before any of this is
     /// looked at. So a snapshot compared with itself gives an empty answer
     /// with no time left, and also where any other diff of that database is
@@ -2121,18 +2128,35 @@ impl Snapshot {
         clock: &Clock,
         ask: impl FnOnce(&Connection) -> rusqlite::Result<T>,
     ) -> Result<T, Error> {
+        // SQLite forgets an interrupt that comes while no statement runs, as
+        // between two of the many here. This one runs until the answer is
+        // there, and reads nothing. The next statement then ends at once, and
+        // after the last of them this one does.
+        let mut running = conn.prepare("SELECT 1")?;
+        let mut running = running.query([])?;
+        running.next()?;
         // The second snapshot is a file of its own under a name that the
         // attach takes, as the open of a connection takes its name.
         let (id, name) = vfs::publish(ForkFile::new(self.table.clone()));
         let attached = conn.execute(&format!("ATTACH DATABASE ?1 AS {}", diff::SECOND), [&name]);
         vfs::unpublish(id);
-        attached?;
+        // An attach that was stopped says it was unable to open the database,
+        // and gives a name nobody outside knows.
+        attached.map_err(|why| match why.sqlite_error_code() {
+            Some(ffi::ErrorCode::OperationInterrupted) => deadline::interrupted(),
+            _ => why,
+        })?;
         // Nothing here writes; this makes it a property of the connection.
         conn.execute_batch("PRAGMA query_only=ON")?;
-        let answer = ask(conn)?;
-        // After the last row, or where there was none to ask before.
-        clock.check()?;
-        Ok(answer)
+        let answer = ask(conn);
+        // After the last row, or where there was none to ask before. Also
+        // after a refusal: a pragma that is asked as a table runs a statement
+        // of its own, and one that was stopped there comes as SQLITE_ERROR.
+        if answer.as_ref().err().is_none_or(diff::refuses) {
+            running.next()?;
+            clock.check()?;
+        }
+        Ok(answer?)
     }
 
     /// True when both snapshots are the same version, whichever [`Db`] each
@@ -2817,6 +2841,8 @@ mod tests {
         let alone = (first.table.stats(), second.table.stats());
         let stopped = first.held_diff(&second, &clock, None);
         assert!(is_interrupted(&stopped), "{stopped:?}");
+        // And not that a database could not be opened.
+        assert_eq!(stopped.unwrap_err().to_string(), "sqlite: interrupted");
         assert_eq!((first.table.stats(), second.table.stats()), alone, "something holds the pages");
         let damaged = first.held_diff(&second, &Clock::started(None), None).unwrap_err();
         assert!(damaged.to_string().contains("malformed database schema"), "{damaged}");
@@ -2910,6 +2936,54 @@ mod tests {
             let ask = |conn: &Connection| diff::cover(conn, &Clock::started(None), true);
             let coverage = asked_after(&both, hides, ask).unwrap();
             assert_eq!(coverage.tables[0].not_compared, Some(diff::NotCompared::Unknown));
+        }
+    }
+
+    /// SQLite asks the authorizer while it compiles, where most often no
+    /// statement runs, and so forgets an interrupt that comes there.
+    #[test]
+    #[cfg_attr(miri, ignore = "calls into SQLite, which Miri cannot run")]
+    fn an_interrupt_ends_a_diff_whenever_it_comes() {
+        type Ask = fn(&Connection) -> rusqlite::Result<()>;
+        let calls: [Ask; 4] = [
+            |conn| {
+                let mut held = Held { clock: Clock::started(None), count: None };
+                diff::compare(conn, &mut held).map(drop)
+            },
+            |conn| diff::summarize(conn, &Clock::started(None)).map(drop),
+            |conn| diff::preview(conn, &Clock::started(None), &PreviewLimits::default()).map(drop),
+            |conn| diff::cover(conn, &Clock::started(None), true).map(drop),
+        ];
+        let both = (
+            snapshot_of("CREATE TABLE r(v); INSERT INTO r VALUES (1); CREATE TABLE gone(x)"),
+            snapshot_of("CREATE TABLE r(v); INSERT INTO r VALUES (2); CREATE VIEW w AS SELECT 1"),
+        );
+        for (at, ask) in calls.into_iter().enumerate() {
+            // The first question is that of the statement that runs while the
+            // others do, and it does not run yet.
+            for place in 2.. {
+                let asked = Arc::new(AtomicUsize::new(0));
+                let seen = Arc::clone(&asked);
+                let result = asked_after(
+                    &both,
+                    |conn| {
+                        let handle = conn.get_interrupt_handle();
+                        conn.authorizer(Some(move |_: AuthContext<'_>| {
+                            if seen.fetch_add(1, Ordering::Relaxed) + 1 == place {
+                                handle.interrupt();
+                            }
+                            Authorization::Allow
+                        }))
+                    },
+                    ask,
+                );
+                if asked.load(Ordering::Relaxed) < place {
+                    result.unwrap();
+                    assert!(place > 50, "call {at}: {place}");
+                    break;
+                }
+                assert!(is_interrupted(&result), "call {at}, question {place}: {result:?}");
+            }
         }
     }
 

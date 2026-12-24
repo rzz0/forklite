@@ -1951,6 +1951,50 @@ fn is_interrupt<T>(result: &Result<T, Error>) -> bool {
         if why.sqlite_error_code() == Some(rusqlite::ErrorCode::OperationInterrupted))
 }
 
+/// The hook of a database is given each connection of it, and can keep what
+/// interrupts it. A caller then ends a diff from another thread, or as here
+/// from the function that counts the rows of the answer. That one is called
+/// between two statements as well as within one.
+#[test]
+fn an_interrupt_at_any_row_of_the_answer_ends_the_diff() -> Result<(), Error> {
+    let handle = Arc::new(Mutex::new(None));
+    let kept = Arc::clone(&handle);
+    let on_connect: ConnectHook = Arc::new(move |conn| {
+        *kept.lock().unwrap() = Some(conn.get_interrupt_handle());
+        Ok(())
+    });
+    let db = Db::new(Options { on_connect: Some(on_connect), ..Options::default() })?;
+    let fork = db.fork()?;
+    fork.conn().execute_batch(
+        "CREATE TABLE gone(x); CREATE TABLE r(v); INSERT INTO r VALUES (1), (2), (3)",
+    )?;
+    let first = fork.snapshot()?;
+    fork.conn().execute_batch(
+        "DROP TABLE gone; CREATE TABLE new(y); DELETE FROM r WHERE v = 1;
+         UPDATE r SET v = 'x' WHERE v = 2; INSERT INTO r VALUES (4)",
+    )?;
+    let second = fork.into_snapshot()?;
+    let interrupted_at = |last: usize| {
+        let mut rows = 0;
+        let result = first.diff_counting(&second, |_, _| {
+            rows += 1;
+            if rows == last {
+                handle.lock().unwrap().as_ref().unwrap().interrupt();
+            }
+            Ok(())
+        });
+        (result, rows)
+    };
+    let (whole, rows) = interrupted_at(0);
+    assert_eq!((whole?, rows), (first.diff(&second)?, 5));
+    for last in 1..=rows {
+        let (result, _) = interrupted_at(last);
+        assert!(is_interrupt(&result), "row {last}: {result:?}");
+        assert_eq!(result.unwrap_err().to_string(), "sqlite: interrupted", "row {last}");
+    }
+    Ok(())
+}
+
 /// The two hold the same rows and share no page, so the diff reads all of
 /// both and never has a row of an answer to stop at: it is SQLite that has
 /// to be stopped.

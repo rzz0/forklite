@@ -44,6 +44,7 @@ use std::fmt;
 use std::hash::{BuildHasher, RandomState};
 
 use rusqlite::config::DbConfig;
+use rusqlite::limits::Limit;
 use rusqlite::types::{Value, ValueRef};
 use rusqlite::{Connection, Row, Rows, Statement, ffi};
 
@@ -221,10 +222,11 @@ pub enum NotCompared {
     /// more values than SQLite gives one, or an authorizer or a limit that
     /// `on_connect` left is in the way.
     /// [`Snapshot::diff`](crate::Snapshot::diff) then fails with the reason.
-    /// A lack of memory as SQLite compiles a query is told as this too: it
-    /// does not tell that from a limit on instructions. Where such a limit is
-    /// too low to list the columns of a table, no table is told as this, and
-    /// all four calls fail.
+    /// SQLite reports a query with more instructions than a limit allows as a
+    /// lack of memory. So where `on_connect` lowered that limit a real lack
+    /// of memory as SQLite compiles a query is told as this too, and nowhere
+    /// else. Where such a limit is too low to list the columns of a table, no
+    /// table is told as this, and all four calls fail.
     ///
     /// An authorizer that answers `Ignore` refuses nothing: SQLite reads NULL
     /// in the place of a column or of a type, and the difference that hides
@@ -705,12 +707,14 @@ fn matched(conn: &Connection) -> rusqlite::Result<Matched> {
         let (in_first, in_second) = unchanged(conn, &before, &after)?;
         Ok(Matched { before, after, in_first, in_second, copied: None })
     });
-    if let Ok(matched) = by_rowid {
-        return Ok(matched);
-    }
     // The caller's `on_connect` can leave an authorizer that lets a schema
     // be read but for its rowids, which no diff needs. The statements are
-    // then copied to be compared.
+    // then copied to be compared. Where it has a rowid read as NULL, what
+    // fails is no call of SQLite, but the reading of a value.
+    match by_rowid {
+        Err(why) if code_of(&why).is_none() || refused(conn, &why)? => {}
+        matched => return matched,
+    }
     let (before, after) = (whole(conn, "main")?, whole(conn, SECOND)?);
     let (was, is): (BTreeSet<_>, BTreeSet<_>) = (before.iter().collect(), after.iter().collect());
     let placed = |rows: &[SchemaRow]| {
@@ -915,13 +919,11 @@ fn prepared<'c>(conn: &'c Connection, clock: &Clock, sql: &str) -> rusqlite::Res
 /// The steps SQLite says it takes to run `sql`, and none where it does not
 /// say. The question is a little longer than the statement, so a limit set
 /// by the caller's `on_connect` can refuse the one and take the other.
-fn plan(conn: &Connection, clock: &Clock, sql: &str) -> Vec<Vec<u8>> {
-    prepared(conn, clock, &format!("EXPLAIN QUERY PLAN {sql}"))
-        .and_then(|mut stmt| {
-            // As bytes: an index is named there, and its name may be no text.
-            stmt.query_map([], |step| Ok(step.get_ref("detail")?.as_bytes()?.to_vec()))?.collect()
-        })
-        .unwrap_or_default()
+fn plan(conn: &Connection, clock: &Clock, sql: &str) -> rusqlite::Result<Vec<Vec<u8>>> {
+    let stmt = prepared(conn, clock, &format!("EXPLAIN QUERY PLAN {sql}"));
+    let Some(mut stmt) = taken(conn, stmt)? else { return Ok(Vec::new()) };
+    // As bytes: an index is named there, and its name may be no text.
+    stmt.query_map([], |step| Ok(step.get_ref("detail")?.as_bytes()?.to_vec()))?.collect()
 }
 
 /// Whether SQLite gives the rows of a statement as it reads them, by its
@@ -955,16 +957,18 @@ fn chosen<'a>(
     clock: &Clock,
     query: &'a Query,
     wanted: bool,
-) -> (&'a Query, Vec<Vec<u8>>) {
+) -> rusqlite::Result<(&'a Query, Vec<Vec<u8>>)> {
     let of = |query: &Query| plan(conn, clock, &query.in_order());
     let Some(joined) = &query.joined else {
-        return (query, if wanted { of(query) } else { Vec::new() });
+        return Ok((query, if wanted { of(query)? } else { Vec::new() }));
     };
-    let steps = of(query);
+    let steps = of(query)?;
     // The other query is the deeper expression, and the caller's
     // `on_connect` can have set how deep one may be.
-    if joined.is_run_by(&steps) || prepared(conn, clock, &joined.otherwise.in_order()).is_err() {
-        return (query, steps);
+    if joined.is_run_by(&steps)
+        || taken(conn, prepared(conn, clock, &joined.otherwise.in_order()))?.is_none()
+    {
+        return Ok((query, steps));
     }
     chosen(conn, clock, &joined.otherwise, wanted)
 }
@@ -990,7 +994,7 @@ fn rows(
     held: &mut Held<'_>,
 ) -> rusqlite::Result<Vec<DiffRow>> {
     let clock = held.clock.clone();
-    let (query, plan) = chosen(conn, &clock, query, held.count.is_some());
+    let (query, plan) = chosen(conn, &clock, query, held.count.is_some())?;
     // A sort has read every row before it gives the first, and holds them
     // in memory. So the rows are counted without it first, and kept by
     // nobody. No statement writes here: the ones that come sorted are the
@@ -1353,7 +1357,7 @@ fn agreed<'a>(
 
 /// Whether SQLite would not take a statement, as against having failed at
 /// it: an interrupt, a damaged file and a lack of memory are no refusal.
-fn refuses(why: &rusqlite::Error) -> bool {
+pub(crate) fn refuses(why: &rusqlite::Error) -> bool {
     use ffi::ErrorCode::{AuthorizationForStatementDenied, TooBig, Unknown};
     // `Unknown` is what `SQLITE_ERROR` is called.
     matches!(code_of(why), Some(Unknown | AuthorizationForStatementDenied | TooBig))
@@ -1367,13 +1371,40 @@ fn code_of(why: &rusqlite::Error) -> Option<ffi::ErrorCode> {
     }
 }
 
+/// Whether a failure is one of the whole call, and not of the statement that
+/// met it.
+fn ends_the_call(why: &rusqlite::Error) -> bool {
+    use ffi::ErrorCode::{DiskFull, OperationInterrupted, OutOfMemory};
+    matches!(code_of(why), Some(OperationInterrupted | OutOfMemory | DiskFull))
+}
+
+/// The most instructions a statement may have where nobody set
+/// `SQLITE_LIMIT_VDBE_OP`.
+const MOST_INSTRUCTIONS: i32 = 250_000_000;
+
+/// Whether `why` a statement was not compiled is that SQLite would not take
+/// it, so that there is a reason to ask in another way. Every other failure
+/// ends the call: an interrupt that was passed over would be lost, and a
+/// quota that is full is so for the next statement too.
+///
+/// SQLite gives a lack of memory as the reason for a statement with more
+/// instructions than the limit on them. No statement of a diff comes near the
+/// limit SQLite begins with, so that is the reason only where `on_connect` set
+/// a lower one.
+fn refused(conn: &Connection, why: &rusqlite::Error) -> rusqlite::Result<bool> {
+    Ok(refuses(why)
+        || code_of(why) == Some(ffi::ErrorCode::OutOfMemory)
+            && conn.limit(Limit::SQLITE_LIMIT_VDBE_OP)? < MOST_INSTRUCTIONS)
+}
+
 /// What [`prepared`] gave, or nothing where SQLite would not take the
-/// statement. One with more instructions than `SQLITE_LIMIT_VDBE_OP` allows
-/// it refuses as a lack of memory. A real one cannot be told from that here,
-/// and it can where a statement runs, which this is not asked about.
-fn taken(stmt: rusqlite::Result<Statement<'_>>) -> rusqlite::Result<Option<Statement<'_>>> {
+/// statement.
+fn taken<'c>(
+    conn: &Connection,
+    stmt: rusqlite::Result<Statement<'c>>,
+) -> rusqlite::Result<Option<Statement<'c>>> {
     match stmt {
-        Err(why) if refuses(&why) || code_of(&why) == Some(ffi::ErrorCode::OutOfMemory) => Ok(None),
+        Err(why) if refused(conn, &why)? => Ok(None),
         stmt => stmt.map(Some),
     }
 }
@@ -1408,13 +1439,13 @@ fn compiled<'c>(
     let queries = [asked.deleted.as_ref(), Some(&asked.inserted), asked.updated.as_ref()];
     for (out, query) in out.iter_mut().zip(queries) {
         let Some(query) = query else { continue };
-        let (query, plan) = chosen(conn, clock, query, false);
+        let (query, plan) = chosen(conn, clock, query, false)?;
         let mut stmt = prepared(conn, clock, &query.in_order());
         let unsorted = match (reading, &query.joined) {
             (Reading::InOrder, _) => None,
             (Reading::All, Some(joined)) if joined.is_run_by(&plan) => None,
             (Reading::First, Some(joined))
-                if prepared(conn, clock, &joined.otherwise.unsorted()).is_ok() =>
+                if taken(conn, prepared(conn, clock, &joined.otherwise.unsorted()))?.is_some() =>
             {
                 Some(&joined.otherwise)
             }
@@ -1423,7 +1454,7 @@ fn compiled<'c>(
         if let Some(query) = unsorted {
             stmt = stmt.and_then(|_| prepared(conn, clock, &query.unsorted()));
         }
-        let Some(stmt) = taken(stmt)? else { return Ok(Err(NotCompared::Refused)) };
+        let Some(stmt) = taken(conn, stmt)? else { return Ok(Err(NotCompared::Refused)) };
         *out = Some(stmt);
     }
     Ok(Ok(out))
@@ -1450,7 +1481,14 @@ fn classed(
     let mut virtuals: Vec<(String, bool)> = Vec::new();
     for (name, _) in listed.iter().filter(|(_, listed)| listed.kind == "virtual") {
         let sql = format!("SELECT 1 FROM {of}.{}", quoted(name));
-        virtuals.push((name.clone(), prepared(conn, clock, &sql).is_ok()));
+        let opened = match prepared(conn, clock, &sql) {
+            Ok(_) => true,
+            // What a module fails with is its own affair, but for what ends
+            // the call wherever it comes from.
+            Err(why) if ends_the_call(&why) && !refused(conn, &why)? => return Err(why),
+            Err(_) => false,
+        };
+        virtuals.push((name.clone(), opened));
     }
     let mut out = BTreeMap::new();
     for (name, listed) in listed {
@@ -1788,7 +1826,7 @@ fn sought(
     most: u64,
 ) -> rusqlite::Result<[u64; 3]> {
     let Some(sides) = &asked.sides else { return Ok([most; 3]) };
-    let [was, is] = sides.each_ref().map(|sql| taken(prepared(conn, clock, sql)));
+    let [was, is] = sides.each_ref().map(|sql| taken(conn, prepared(conn, clock, sql)));
     // A limit that `on_connect` set can take the queries and not these. The
     // lists are then read one after the other.
     let (Some(mut was), Some(mut is)) = (was?, is?) else { return Ok([most; 3]) };
@@ -1916,11 +1954,11 @@ pub(crate) fn cover(
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
     use rusqlite::StatementStatus;
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
-    use rusqlite::limits::Limit;
 
     use super::*;
     use crate::{ConnectHook, Db, Error, Options, Snapshot};
@@ -2290,6 +2328,116 @@ mod tests {
         assert!(stopped.is_err() && seen == 1, "{seen}");
     }
 
+    /// SQLite calls a lack of memory what is one, and what is a limit on the
+    /// instructions of a statement. Only the second is a refusal.
+    #[test]
+    #[cfg_attr(miri, ignore = "calls into SQLite, which Miri cannot run")]
+    fn what_ends_a_call_is_not_taken_for_a_refusal() {
+        let fork = Db::new(Options::default()).unwrap().fork().unwrap();
+        let conn = fork.conn();
+        let is_refused = |code| {
+            let why = rusqlite::Error::SqliteFailure(ffi::Error::new(code), None);
+            let refused = refused(conn, &why).unwrap();
+            assert_eq!(taken(conn, Err(why)).is_ok_and(|stmt| stmt.is_none()), refused);
+            refused
+        };
+        for code in [ffi::SQLITE_ERROR, ffi::SQLITE_AUTH, ffi::SQLITE_TOOBIG] {
+            assert!(is_refused(code), "{code}");
+        }
+        for code in [
+            ffi::SQLITE_INTERRUPT,
+            ffi::SQLITE_NOMEM,
+            ffi::SQLITE_FULL,
+            ffi::SQLITE_CORRUPT,
+            ffi::SQLITE_IOERR,
+        ] {
+            assert!(!is_refused(code), "{code}");
+        }
+        assert_eq!(conn.limit(Limit::SQLITE_LIMIT_VDBE_OP).unwrap(), MOST_INSTRUCTIONS);
+        conn.set_limit(Limit::SQLITE_LIMIT_VDBE_OP, MOST_INSTRUCTIONS - 1).unwrap();
+        assert!(is_refused(ffi::SQLITE_NOMEM) && !is_refused(ffi::SQLITE_INTERRUPT));
+    }
+
+    /// Runs `call` again and again with one statement of it stopped: in each
+    /// run at the next place where SQLite asks its progress handler, and
+    /// never again in that run. What went on another way would then be an
+    /// answer. Gives how many places there were.
+    fn stopped_everywhere<T>(
+        conn: &mut Connection,
+        call: impl Fn(&Connection) -> rusqlite::Result<T>,
+    ) -> usize {
+        for place in 0..usize::MAX {
+            let (mut asked, stopped) = (0..usize::MAX, Arc::new(AtomicBool::new(false)));
+            let stops = Arc::clone(&stopped);
+            let handler = move || {
+                let stop = asked.next() == Some(place);
+                stops.fetch_or(stop, Ordering::Relaxed);
+                stop
+            };
+            conn.progress_handler(1, Some(handler)).unwrap();
+            let code = call(conn).err().map(|why| code_of(&why));
+            if !stopped.load(Ordering::Relaxed) {
+                assert_eq!(code, None, "nothing was stopped");
+                return place;
+            }
+            let expected = Some(Some(ffi::ErrorCode::OperationInterrupted));
+            assert_eq!(code, expected, "stopped at place {place}");
+        }
+        unreachable!()
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "calls into SQLite, which Miri cannot run")]
+    fn a_statement_that_was_stopped_ends_the_call_wherever_it_was() {
+        let mut fork = Db::new(Options::default()).unwrap().fork().unwrap();
+        fork.conn()
+            .execute_batch(&format!(
+                "ATTACH ':memory:' AS {SECOND};
+                 CREATE TABLE k(a, b, PRIMARY KEY (a, b DESC)) WITHOUT ROWID;
+                 CREATE TABLE of_5(a, b, c, d, e, PRIMARY KEY (a, b, c, d, e)) WITHOUT ROWID;
+                 CREATE TABLE r(v); INSERT INTO r VALUES (1), (2);
+                 CREATE TABLE {SECOND}.k(a, b, PRIMARY KEY (a, b DESC)) WITHOUT ROWID;
+                 CREATE TABLE {SECOND}.of_5(a, b, c, d, e, PRIMARY KEY (a, b, c, d, e)) \
+                     WITHOUT ROWID;
+                 CREATE TABLE {SECOND}.r(v); INSERT INTO {SECOND}.r VALUES (1), ('two');"
+            ))
+            .unwrap();
+        let conn = fork.conn_mut();
+        // For a key of five columns SQLite asks while it compiles, too.
+        // With a count, a diff asks for the plan of each query.
+        let whole = |conn: &Connection| {
+            let mut count = |_, _| Ok(());
+            compare(conn, &mut Held { clock: Clock::new(), count: Some(&mut count) })
+        };
+        let limits = PreviewLimits::default();
+        let places = [
+            stopped_everywhere(conn, whole),
+            stopped_everywhere(conn, |conn| summarize(conn, &Clock::new())),
+            stopped_everywhere(conn, |conn| preview(conn, &Clock::new(), &limits)),
+            stopped_everywhere(conn, |conn| cover(conn, &Clock::new(), true)),
+        ];
+        assert!(places.iter().all(|places| *places > 50), "{places:?}");
+    }
+
+    /// A module may fail to open its table for a reason of its own, and it
+    /// is then not known what its tables are. That it was stopped is no such
+    /// reason.
+    #[test]
+    #[cfg_attr(miri, ignore = "calls into SQLite, which Miri cannot run")]
+    fn a_module_that_was_stopped_is_not_taken_for_one_that_does_not_open_its_table() {
+        // On another connection than made it, so that it is not open yet.
+        let made = two(Options::default(), "CREATE VIRTUAL TABLE v USING fts5(x)", "").0;
+        let mut fork = made.fork().unwrap();
+        let classes = |conn: &Connection| {
+            let listed = |kind: &str| Listed { kind: kind.to_owned(), without_rowid: false };
+            let tables = [("v", "virtual"), ("v_other", "table")];
+            let tables = tables.map(|(name, kind)| (name.to_owned(), listed(kind)));
+            classed(conn, &Clock::new(), "main", BTreeMap::from(tables))
+        };
+        assert!(stopped_everywhere(fork.conn_mut(), classes) > 0);
+        assert_eq!(classes(fork.conn()).unwrap()["v_other"].class, TableClass::Application);
+    }
+
     /// The time is up at the first instruction SQLite runs, which goes on
     /// all the same: so what stops is the look at the clock between two rows.
     #[test]
@@ -2608,7 +2756,7 @@ mod tests {
                 let queries =
                     [queries.all(), queries.deleted(), queries.inserted(), queries.updated()];
                 for (at, query) in queries.iter().enumerate() {
-                    let (query, plan) = chosen(conn, &Clock::started(None), query, true);
+                    let (query, plan) = chosen(conn, &Clock::started(None), query, true).unwrap();
                     let sql = query.in_order();
                     let what = format!("{table}, {first:?} and {second:?}: {sql}");
                     let done = work(conn, &sql);
@@ -2649,7 +2797,10 @@ mod tests {
                     let what = format!("{table}, {first:?} and {second:?}: {sql}");
                     assert!(done.scanned <= 40 && !done.sorts && !done.indexed, "{what}");
                     // The rows of the other are looked up by its key alone.
-                    assert!(holds_no_rows(&plan(conn, &Clock::started(None), sql)), "{what}");
+                    assert!(
+                        holds_no_rows(&plan(conn, &Clock::started(None), sql).unwrap()),
+                        "{what}"
+                    );
                     let most = plain[at].checked_mul(3).unwrap();
                     assert!(done.instructions <= most, "{} of {most}, {what}", done.instructions);
                 }

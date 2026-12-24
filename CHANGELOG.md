@@ -143,6 +143,14 @@ moving to a new major version of `rusqlite` counts as a breaking change.
   each. With 2,000 tables a diff took some thirty times as long. The rows of two
   schemas are matched in one pass as well, also where a schema written to by hand
   has thousands of rows under one name. The answers are the same.
+- An interrupt ends a `Snapshot::diff` whenever it comes, through a handle that
+  `on_connect` kept. One that came between two statements of the diff, or while
+  it compared the two schemas, was lost, and the diff went on to its answer. A
+  lack of memory and a full quota are no longer taken for a refusal there
+  either, for which a diff asks in another way. A diff that is stopped while it
+  attaches the second snapshot says `interrupted`, with the code it had, and no
+  longer that SQLite was unable to open a database. The same holds for the
+  summary, the coverage and the preview.
 - `Snapshot::diff` leaves no table out in silence for what its schema says. In
   an image whose schema was written to by hand a row can have the type `TABLE`,
   which SQLite takes: that table is compared, where its differences were not in
