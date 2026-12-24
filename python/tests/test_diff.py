@@ -1169,6 +1169,23 @@ def test_a_summary_and_a_coverage_do_not_change_and_say_what_they_hold():
             ask(None)
 
 
+def test_a_comparison_that_is_out_of_time_says_so_wherever_it_was():
+    """To attach the second snapshot SQLite reads all of its schema, and says
+    of an attach that was stopped that it could not open a database."""
+    first, second = two(
+        "".join(f"CREATE TABLE t{i}(a, b);" for i in range(400)), "INSERT INTO t1 VALUES (1, 2)"
+    )
+    image, said = first.to_bytes(), []
+    for microseconds in (1, *range(200, 6000, 200)):
+        late = forklite.loads(image, deadline=microseconds / 1e6).head
+        for ask in (late.diff, late.diff_coverage):
+            try:
+                ask(second)
+            except forklite.SqliteError as stopped:
+                said.append((stopped.code, str(stopped)))
+    assert set(said) == {(sqlite3.SQLITE_INTERRUPT, "interrupted")}
+
+
 def test_a_summary_has_the_deadline_of_a_diff_and_no_limit_of_rows():
     first, second = two(
         "CREATE TABLE t(v)",

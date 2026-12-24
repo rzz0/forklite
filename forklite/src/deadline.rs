@@ -99,7 +99,7 @@ impl Clock {
 }
 
 /// What SQLite reports of a statement that was stopped.
-fn interrupted() -> rusqlite::Error {
+pub(crate) fn interrupted() -> rusqlite::Error {
     rusqlite::Error::SqliteFailure(
         ffi::Error::new(ffi::SQLITE_INTERRUPT),
         Some("interrupted".to_owned()),
