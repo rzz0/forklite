@@ -14,9 +14,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use forklite::rusqlite::limits::Limit;
+use forklite::rusqlite::types::Value;
 use forklite::rusqlite::{self, Connection};
 use forklite::{
-    ConnectHook, Db, DiffCoverage, Error, NotCompared, Options, Snapshot, TableClass, TableSummary,
+    ConnectHook, Db, Diff, DiffCoverage, DiffPreview, DiffRow, Error, NotCompared, Options,
+    PreviewLimits, SchemaRow, Snapshot, TableClass, TableSummary,
 };
 
 fn integrity_ok(conn: &Connection) -> rusqlite::Result<()> {
@@ -1991,7 +1993,8 @@ fn a_limit_that_on_connect_sets_is_no_more_in_the_way_of_a_diff_for_its_statisti
 }
 
 // ---------------------------------------------------------------------
-// `Snapshot::diff_summary` and `Snapshot::diff_coverage`.
+// `Snapshot::diff_summary`, `Snapshot::diff_coverage` and
+// `Snapshot::diff_preview`.
 
 /// What `setup` makes, and what `change` makes of it.
 fn two(setup: &str, change: &str) -> Result<(Snapshot, Snapshot), Error> {
@@ -2046,9 +2049,134 @@ fn covered(coverage: &DiffCoverage) -> Vec<String> {
     coverage.tables.iter().map(word).collect()
 }
 
+/// A row of a preview: the values of its key, and of its columns.
+type Cells = Vec<Option<Value>>;
+
+fn limited(max_rows: u64, max_rows_per_table: u64, max_bytes: u64) -> PreviewLimits {
+    let mut limits = PreviewLimits::default();
+    limits.max_rows = max_rows;
+    limits.max_rows_per_table = max_rows_per_table;
+    limits.max_bytes = max_bytes;
+    limits
+}
+
+fn in_one((key, columns): &(Cells, Cells)) -> Cells {
+    key.iter().chain(columns).cloned().collect()
+}
+
+fn of_schema(rows: &[SchemaRow]) -> Vec<Vec<Value>> {
+    let text = |text: &String| Value::Text(text.clone());
+    let sql = |row: &SchemaRow| row.sql.as_ref().map_or(Value::Null, text);
+    rows.iter()
+        .map(|row| vec![text(&row.kind), text(&row.name), text(&row.table), sql(row)])
+        .collect()
+}
+
+fn of_table(rows: &[DiffRow]) -> Vec<Vec<Value>> {
+    rows.iter().map(|row| row.key.iter().chain(&row.values).cloned().collect()).collect()
+}
+
+/// The bytes of a text or a blob.
+fn length(value: &Value) -> usize {
+    match value {
+        Value::Text(text) => text.len(),
+        Value::Blob(blob) => blob.len(),
+        _ => 0,
+    }
+}
+
+/// What a preview has used of its limits so far.
+struct Used {
+    limits: PreviewLimits,
+    rows: u64,
+    bytes: u64,
+}
+
+impl Used {
+    /// Holds the lists of one table to those of a diff, where they are
+    /// `in_order` the beginnings of them. Gives whether nothing is missing.
+    fn part_of(
+        &mut self,
+        lists: [Vec<Cells>; 3],
+        whole: [Vec<Vec<Value>>; 3],
+        in_order: bool,
+    ) -> bool {
+        let room = self.limits.max_rows_per_table.min(self.limits.max_rows - self.rows);
+        let (mut given, mut all, mut cut) = (0, 0, false);
+        for (list, whole) in lists.iter().zip(&whole) {
+            let is = |row: &Cells, of: &Vec<Value>| {
+                row.len() == of.len()
+                    && row.iter().zip(of).all(|(ours, of)| match ours {
+                        Some(ours) => ours == of,
+                        None => length(of) > 0,
+                    })
+            };
+            assert!(list.len() <= whole.len());
+            for (at, row) in list.iter().enumerate() {
+                let found = whole.iter().position(|of| is(row, of));
+                assert!(found.is_some() && (!in_order || is(row, &whole[at])), "{row:?}");
+                self.bytes += 8 * row.len() as u64;
+                self.bytes += row.iter().flatten().map(length).sum::<usize>() as u64;
+                cut |= row.contains(&None);
+            }
+            // None twice, where they can be told apart.
+            let twice = (1..list.len()).any(|at| list[..at].contains(&list[at]));
+            assert!(!twice || cut);
+            given += list.len() as u64;
+            all += whole.len() as u64;
+        }
+        self.rows += given;
+        assert!(given <= room && self.bytes <= self.limits.max_bytes);
+        // It ends early for a reason and for no other.
+        let widest = whole.iter().flatten().map(Vec::len).max().unwrap_or(0) as u64;
+        let is_full = given == room || self.limits.max_bytes - self.bytes < 8 * widest;
+        assert!(given == all || is_full, "{given} of {all} rows");
+        given == all && given < room && !cut
+    }
+}
+
+/// Holds a preview to the diff and the summary of the same two snapshots.
+fn is_part(
+    preview: &DiffPreview,
+    limits: PreviewLimits,
+    diff: &Diff,
+    summary: &forklite::DiffSummary,
+) {
+    let mut used = Used { limits, rows: 0, bytes: 0 };
+    let schema = [preview.schema_removed.clone(), preview.schema_added.clone(), vec![]];
+    let whole = [of_schema(&diff.schema_removed), of_schema(&diff.schema_added), vec![]];
+    let mut finished = used.part_of(schema, whole, true);
+    assert_eq!(preview.tables.len(), summary.tables.len());
+    for (table, counted) in preview.tables.iter().zip(&summary.tables) {
+        assert_eq!((&table.name, table.not_compared), (&counted.name, counted.not_compared));
+        let mut lists = [table.deleted.clone(), vec![], vec![]];
+        lists[1] = table.inserted.iter().map(in_one).collect();
+        lists[2] = table.updated.iter().map(in_one).collect();
+        let nothing = lists.iter().all(Vec::is_empty);
+        assert_eq!((table.key.is_empty(), table.columns.is_empty()), (nothing, nothing));
+        if table.not_compared.is_some() {
+            assert!(nothing && !table.finished);
+            finished = false;
+            continue;
+        }
+        let by_diff = diff.tables.iter().find(|of| of.name == table.name);
+        let whole = by_diff.map_or_else(Default::default, |of| {
+            assert!(nothing || (&table.key, &table.columns) == (&of.key, &of.columns));
+            [of.deleted.clone(), of_table(&of.inserted), of_table(&of.updated)]
+        });
+        // The key of `m` goes both ways, and a diff sorts its rows.
+        let is_whole = used.part_of(lists, whole, table.name != "m");
+        assert_eq!(table.finished, is_whole, "{}", table.name);
+        finished &= is_whole;
+    }
+    assert_eq!(preview.finished, finished);
+    assert_eq!(preview.is_empty(), finished && summary.is_empty());
+}
+
 /// Holds a summary and a coverage of two snapshots to their diff, and to
-/// what the statements of their tables say. Gives the reasons it met, and
-/// whether a table that was compared had rows of each kind.
+/// what the statements of their tables say, and previews to the diff and the
+/// summary. Gives the reasons it met, and whether a table that was compared
+/// had rows of each kind.
 fn agrees(first: &Snapshot, second: &Snapshot, what: &str) -> Result<BTreeSet<String>, Error> {
     let (diff, summary) = (first.diff(second)?, first.diff_summary(second)?);
     let coverage = first.diff_coverage(second)?;
@@ -2060,6 +2188,9 @@ fn agrees(first: &Snapshot, second: &Snapshot, what: &str) -> Result<BTreeSet<St
         assert!(diff.is_empty() && summary.is_empty(), "{what}");
         assert!(summary.tables.is_empty() && coverage.tables.is_empty(), "{what}");
         assert!(coverage.outside.is_empty(), "{what}");
+        let preview = first.diff_preview(second, &limited(0, 0, 0))?;
+        assert!(preview.same_image && preview.finished && preview.is_empty(), "{what}");
+        assert!(preview.tables.is_empty(), "{what}");
         return Ok(BTreeSet::from(["one image".to_owned()]));
     }
     assert!(!coverage.outside.is_empty(), "{what}");
@@ -2119,6 +2250,17 @@ fn agrees(first: &Snapshot, second: &Snapshot, what: &str) -> Result<BTreeSet<St
     if summary.is_empty() {
         met.insert("empty".to_owned());
     }
+    let all = limited(u64::MAX, u64::MAX, u64::MAX);
+    for limits in [all, PreviewLimits::default(), limited(9, 3, 300), limited(40, 40, 90)] {
+        let preview = first.diff_preview(second, &limits)?;
+        is_part(&preview, limits, &diff, &summary);
+        assert_eq!(first.diff_preview(second, &limits)?, preview, "{what}");
+        if limits == all {
+            assert_eq!(preview.finished, all_compared, "{what}");
+        } else if preview.finished && !preview.is_empty() {
+            met.insert("finished".to_owned());
+        }
+    }
     Ok(met)
 }
 
@@ -2126,7 +2268,7 @@ fn agrees(first: &Snapshot, second: &Snapshot, what: &str) -> Result<BTreeSet<St
 /// of them with a virtual table, tables of more shapes, and statistics that
 /// were true once.
 #[test]
-fn a_summary_counts_the_rows_a_diff_lists_and_says_what_it_did_not_count() -> Result<(), Error> {
+fn a_summary_counts_the_rows_a_diff_lists_and_a_preview_begins_them() -> Result<(), Error> {
     let mut met = BTreeSet::new();
     for seed in 1..=10 {
         let mut rng = common::Rng(seed);
@@ -2175,6 +2317,7 @@ fn a_summary_counts_the_rows_a_diff_lists_and_says_what_it_did_not_count() -> Re
     let every = [
         "deleted",
         "empty",
+        "finished",
         "inserted",
         "one image",
         "removed",
@@ -2385,7 +2528,188 @@ fn a_table_that_may_be_a_shadow_table_is_not_counted_as_one_of_the_application()
     Ok(())
 }
 
-/// Where a diff fails, the other two say at which table and for what.
+fn text(of: &str) -> Option<Value> {
+    Some(Value::Text(of.to_owned()))
+}
+
+fn int(of: i64) -> Option<Value> {
+    Some(Value::Integer(of))
+}
+
+/// What does not fit is told apart from every value there is, NULL among them,
+/// and the rows after it are given.
+#[test]
+fn a_value_a_preview_has_no_room_for_is_cut_and_told() -> Result<(), Error> {
+    let (first, second) = two(
+        "CREATE TABLE a(k INTEGER PRIMARY KEY, v, w); CREATE TABLE b(v);
+         INSERT INTO a VALUES (1, 1, 1);",
+        "INSERT INTO a VALUES (2, zeroblob(1000), NULL), (3, 'abc', '');
+         UPDATE a SET v = printf('%1001d', 7) WHERE k = 1;
+         INSERT INTO b VALUES ('defg');",
+    )?;
+    let summary = first.diff_summary(&second)?;
+    let diff = first.diff(&second)?;
+    // Four rows: three of four values and one of two, which are 112 bytes.
+    let of = |max_bytes| {
+        let limits = limited(100, 20, max_bytes);
+        let preview = first.diff_preview(&second, &limits)?;
+        is_part(&preview, limits, &diff, &summary);
+        Ok::<_, Error>(preview)
+    };
+    let whole = of(112 + 1000 + 3 + 1001 + 4)?;
+    assert!(whole.finished && whole.tables.iter().all(|table| table.finished));
+    // One byte less, and the last text is not there.
+    let short = of(112 + 1000 + 3 + 1001 + 3)?;
+    assert_eq!(short.tables[0], whole.tables[0]);
+    assert_eq!(short.tables[1].inserted, [(vec![int(1)], vec![None])]);
+    assert!(!short.finished && !short.tables[1].finished);
+    // The two long values are over this limit, each by itself.
+    let cut = of(999)?;
+    assert_eq!(
+        cut.tables[0].inserted,
+        [
+            (vec![int(2)], vec![int(2), None, Some(Value::Null)]),
+            (vec![int(3)], vec![int(3), text("abc"), text("")]),
+        ]
+    );
+    assert_eq!(cut.tables[0].updated, [(vec![int(1)], vec![int(1), None, int(1)])]);
+    assert!(!cut.tables[0].finished && cut.tables[1].finished && !cut.finished);
+    // No room for the values of one more row, and room for a shorter one.
+    let narrow = of(32 + 16)?;
+    assert_eq!(narrow.tables[0].inserted.len(), 1);
+    assert_eq!(narrow.tables[1].inserted, [(vec![int(1)], vec![None])]);
+
+    // A statement of the schema is cut in the same way.
+    let (first, second) = two("", &format!("CREATE TABLE t(v); -- {}", "x".repeat(50)))?;
+    let row = |sql| vec![vec![text("table"), text("t"), text("t"), sql]];
+    let sql = "CREATE TABLE t(v)";
+    for (max_bytes, sql) in [(32 + 7 + 17, text(sql)), (32 + 7 + 16, None)] {
+        let preview = first.diff_preview(&second, &limited(100, 20, max_bytes))?;
+        assert_eq!(preview.finished, sql.is_some());
+        assert!(preview.tables[0].finished);
+        assert_eq!(preview.schema_added, row(sql));
+    }
+    Ok(())
+}
+
+/// Neither the schema nor the first table takes what the others have, and a
+/// limit that is reached is told as one also where nothing was left.
+#[test]
+fn each_table_of_a_preview_has_a_limit_of_its_own() -> Result<(), Error> {
+    let tables: String = (0..4)
+        .map(|n| {
+            format!(
+                "CREATE TABLE t{n}(v); WITH c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c \
+                 WHERE x < 5) INSERT INTO t{n} SELECT x FROM c;"
+            )
+        })
+        .collect();
+    let (first, second) = two("", &(tables + "CREATE TABLE u(v)"))?;
+    let given = |max_rows, max_rows_per_table| {
+        let preview =
+            first.diff_preview(&second, &limited(max_rows, max_rows_per_table, 1 << 20))?;
+        let tables = preview.tables.iter().map(|table| (table.inserted.len(), table.finished));
+        Ok::<_, Error>((preview.schema_added.len(), tables.collect::<Vec<_>>(), preview.finished))
+    };
+    let (some, all) = ((3, false), (5, true));
+    assert_eq!(given(100, 3)?, (3, vec![some, some, some, some, (0, true)], false));
+    assert_eq!(given(10, 3)?, (3, vec![some, some, (1, false), (0, false), (0, false)], false));
+    assert_eq!(given(100, 6)?, (5, vec![all, all, all, all, (0, true)], true));
+    // Five rows of five, and nobody looked for a sixth.
+    let full = (5, false);
+    assert_eq!(given(100, 5)?, (5, vec![full, full, full, full, (0, true)], false));
+    assert_eq!(given(0, 0)?, (0, vec![(0, false); 5], false));
+    // A limit for a table above that of the whole is held to it.
+    let none = (0, false);
+    assert_eq!(given(3, 4)?, (3, vec![none; 5], false));
+    let mut limits = PreviewLimits::default();
+    assert_eq!(
+        (limits.max_rows, limits.max_rows_per_table, limits.max_bytes),
+        (100, 20, 1_048_576)
+    );
+    limits.max_rows = 8;
+    let few = first.diff_preview(&second, &limits)?;
+    let rows = few.tables.iter().map(|table| table.inserted.len()).collect::<Vec<_>>();
+    assert_eq!((few.schema_added.len(), rows, few.finished), (5, vec![3, 0, 0, 0, 0], false));
+    Ok(())
+}
+
+/// How deep an expression may be is a limit SQLite recommends to set. At each
+/// a preview gives what a diff does or says that the table was refused, also
+/// where the question it goes through the table by is the one too deep.
+#[test]
+fn a_preview_under_a_limit_of_on_connect_answers_where_a_diff_does() -> Result<(), Error> {
+    let of = |table: &str| {
+        two(
+            &format!(
+                "CREATE TABLE {table};
+                 INSERT INTO t(a, b, c) VALUES (1, 1, 1), (2, 2, 2), (3, 3, 3), (4, 4, 4);"
+            ),
+            "DELETE FROM t WHERE a = 2; UPDATE t SET c = 'c' WHERE a = 3;
+             INSERT INTO t(a, b, c) VALUES (5, 5, 5)",
+        )
+    };
+    let by_key = of("t(a, b, c, PRIMARY KEY (a, b DESC)) WITHOUT ROWID")?;
+    let by_rowid = of("t(a INTEGER PRIMARY KEY, b, c, d, e, f)")?;
+    let mut answered = BTreeSet::new();
+    // A statement of too many instructions SQLite refuses as it does one it
+    // has no memory for.
+    let deepest = (3..20).map(|most| (Limit::SQLITE_LIMIT_EXPR_DEPTH, most));
+    let longest = (10..200).step_by(10).map(|most| (Limit::SQLITE_LIMIT_VDBE_OP, most));
+    let limits = deepest.chain(longest);
+    for ((limit, most), (first, second)) in
+        limits.flat_map(|limit| [&by_key, &by_rowid].map(|both| (limit, both)))
+    {
+        let held = |snapshot: &Snapshot| {
+            let on_connect: ConnectHook =
+                Arc::new(move |conn| conn.set_limit(limit, most).map(|_| ()));
+            let opts = Options { on_connect: Some(on_connect), ..Options::default() };
+            Ok::<_, Error>(Db::import_bytes(&snapshot.export_bytes(), opts)?.head())
+        };
+        let (first, second) = (held(first)?, held(second)?);
+        let limits = PreviewLimits::default();
+        let preview = first.diff_preview(&second, &limits);
+        match first.diff(&second) {
+            Ok(diff) => {
+                let preview = preview?;
+                assert!(preview.finished, "{limit:?} {most}");
+                is_part(&preview, limits, &diff, &first.diff_summary(&second)?);
+                answered.insert((limit as i32, true));
+            }
+            // At some no question about a table can be asked.
+            Err(_) => {
+                let Ok(preview) = preview else { continue };
+                answered.insert((limit as i32, false));
+                let refused = Some(NotCompared::Refused);
+                assert_eq!(preview.tables[0].not_compared, refused);
+                assert!(!preview.finished && !preview.is_empty());
+                assert_eq!(first.diff_summary(&second)?.tables[0].not_compared, refused);
+                assert_eq!(first.diff_coverage(&second)?.tables[0].not_compared, refused);
+            }
+        }
+    }
+    assert_eq!(answered.len(), 4);
+    Ok(())
+}
+
+#[test]
+fn a_preview_has_the_deadline_of_a_diff() -> Result<(), Error> {
+    let image = image_from(&filled(200_000, "'the same'"))?;
+    let short = Some(Duration::from_millis(5));
+    let (first, second) = (within(&image, short)?, within(&image, None)?);
+    let limits = PreviewLimits::default();
+    for (a, b) in [(&first, &second), (&second, &first)] {
+        let stopped = a.diff_preview(b, &limits);
+        assert!(is_interrupt(&stopped), "{stopped:?}");
+    }
+    assert!(within(&image, HOUR)?.diff_preview(&second, &limits)?.is_empty());
+    let none_left = within(&image, Some(Duration::ZERO))?;
+    assert!(is_interrupt(&none_left.diff_preview(&second, &limits)));
+    assert!(none_left.diff_preview(&none_left, &limits)?.is_empty());
+    Ok(())
+}
+
+/// Where a diff fails, the others say at which table and for what.
 #[test]
 fn a_table_no_diff_can_compare_is_told_and_the_others_are_counted() -> Result<(), Error> {
     let wide = (0..2000).map(|i| format!("c{i}")).collect::<Vec<_>>().join(", ");
@@ -2412,10 +2736,20 @@ fn a_table_no_diff_can_compare_is_told_and_the_others_are_counted() -> Result<()
             ("w".to_owned(), Err(NotCompared::Refused)),
         ]
     );
-    // Text that is no UTF-8 cannot be given, and can be counted.
-    let (first, second) = two("CREATE TABLE t(v)", "INSERT INTO t VALUES (CAST(x'ff' AS TEXT))")?;
+    let preview = first.diff_preview(&second, &PreviewLimits::default())?;
+    let rows = |table: &forklite::TablePreview| (table.inserted.len(), table.finished);
+    let t = preview.tables.iter().map(rows).collect::<Vec<_>>();
+    assert_eq!(t, [(0, false), (2, true), (0, false)]);
+    // Text that is no UTF-8 cannot be given, and can be counted. Where it is
+    // not reached, or cut, it is not in the way.
+    let (first, second) =
+        two("CREATE TABLE t(v)", "INSERT INTO t VALUES (1), (CAST(x'ff' AS TEXT))")?;
     assert!(first.diff(&second).is_err());
-    assert_eq!(told(&first, &second)?, [("t".to_owned(), Ok([0, 1, 0]))]);
+    assert_eq!(told(&first, &second)?, [("t".to_owned(), Ok([0, 2, 0]))]);
+    let failed = first.diff_preview(&second, &PreviewLimits::default()).unwrap_err().to_string();
+    assert!(failed.contains("invalid utf-8"), "{failed}");
+    assert_eq!(first.diff_preview(&second, &limited(1, 1, 99))?.tables[0].inserted.len(), 1);
+    assert_eq!(first.diff_preview(&second, &limited(9, 9, 32))?.tables[0].inserted.len(), 2);
     Ok(())
 }
 

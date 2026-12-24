@@ -225,6 +225,52 @@ def counted(first, first_twin, second, second_twin, diff):
     assert told == expected
     assert [(t.name, t.not_compared) for t in coverage.tables] == [each[:2] for each in expected]
     assert summary.is_empty == (diff.is_empty and all(why is None for _, why, _ in expected))
+    for limits in ({}, {"max_rows": 5, "max_rows_per_table": 2, "max_bytes": 120}):
+        previewed(first.diff_preview(second, **limits), diff, summary, bool(limits))
+
+
+def begins(rows, whole):
+    """Whether `rows` are the first of `whole`, but for values that were cut."""
+    return len(rows) <= len(whole) and all(
+        len(row) == len(of)
+        and all(
+            type(of[at]) in (str, bytes) if value is ... else exactly((value,)) == exactly((of[at],))
+            for at, value in enumerate(row)
+        )
+        for row, of in zip(rows, whole)
+    )
+
+
+def previewed(preview, diff, summary, is_short):
+    """A preview has the first rows of `diff`, all of them where it says it is
+    finished, and the reasons of the summary."""
+    _, _, tables = plain(diff)
+    lists = {name: (gone, new, now) for name, _, _, gone, new, now in tables}
+    schema = [
+        [(row.kind, row.name, row.table, row.sql) for row in rows]
+        for rows in (diff.schema_removed, diff.schema_added)
+    ]
+    assert begins(preview.schema_removed, schema[0]) and begins(preview.schema_added, schema[1])
+    if preview.finished:
+        assert (list(preview.schema_removed), list(preview.schema_added)) == tuple(schema)
+    assert told(preview) == told(summary)
+    given = len(preview.schema_removed) + len(preview.schema_added)
+    for table in preview.tables:
+        assert table.finished <= (table.not_compared is None)
+        whole = lists.get(table.name, ((), (), ())) if table.not_compared is None else ((), (), ())
+        ours = (table.deleted, table.inserted, table.updated)
+        flat = [[(*key, *values) for key, values in rows] for rows in ours[1:]]
+        flat_whole = [[(*key, *values) for key, values in rows] for rows in whole[1:]]
+        assert begins(ours[0], whole[0]), table
+        assert all(begins(rows, of) for rows, of in zip(flat, flat_whole)), table
+        lengths = [len(rows) for rows in ours]
+        given += sum(lengths)
+        assert sum(lengths) <= (2 if is_short else 20)
+        if table.finished:
+            assert lengths == [len(rows) for rows in whole]
+            assert not any(value is ... for rows in (ours[0], *flat) for row in rows for value in row)
+    assert given <= (5 if is_short else 100)
+    assert preview.is_empty == (preview.finished and summary.is_empty)
 
 
 # ---------------------------------------------------------------------------
@@ -1092,6 +1138,83 @@ def test_a_summary_has_the_deadline_of_a_diff_and_no_limit_of_rows():
             ask(second)
         assert stopped.value.code == sqlite3.SQLITE_INTERRUPT
     assert late.diff_summary(late).is_empty and late.diff_coverage(late).same_image
+
+
+def test_a_preview_shows_the_first_rows_and_does_not_change():
+    first, second = two(
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, v); CREATE TABLE u(v); CREATE TABLE w(v);"
+        "INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd')",
+        "DELETE FROM t WHERE id = 1; UPDATE t SET v = NULL WHERE id > 1;"
+        "INSERT INTO t VALUES (9, zeroblob(3000)); ALTER TABLE u ADD COLUMN x",
+    )
+    preview = first.diff_preview(second)
+    t, u, w = preview.tables
+    assert (t.name, t.key, t.columns) == ("t", ("rowid",), ("id", "v"))
+    assert (t.deleted, t.inserted) == (((1,),), (((9,), (9, bytes(3000))),))
+    assert t.updated == tuple(((n,), (n, None)) for n in (2, 3, 4))
+    assert (t.finished, t.not_compared) == (True, None)
+    # Its statement changed, so nobody compared it and nothing is finished.
+    assert (u.finished, u.not_compared, u.key, u.inserted) == (False, "replaced", (), ())
+    assert (w.finished, w.key, w.columns) == (True, (), ())
+    assert (preview.finished, preview.is_empty, preview.same_image) == (False, False, False)
+    assert preview.schema_removed == (("table", "u", "u", "CREATE TABLE u(v)"),)
+
+    # What was cut is the one value of Python SQLite has none for.
+    cut = first.diff_preview(second, max_bytes=2000).tables[0]
+    assert (cut.inserted, cut.finished) == ((((9,), (9, ...)),), False)
+    with pytest.raises(TypeError):
+        second.query("SELECT ?", cut.inserted[0][1][1:])
+    few = first.diff_preview(second, max_rows=4, max_rows_per_table=2)
+    assert (len(few.schema_added), few.tables[0].finished, few.tables[2].finished) == (1, False, False)
+
+    assert repr(preview) == (
+        "<forklite.DiffPreview, schema rows removed: 1, added: 1, tables: 3, not finished>"
+    )
+    assert [repr(table) for table in (t, cut, u)] == [
+        '<forklite.TablePreview, table "t": 1 deleted, 1 inserted, 3 updated, finished>',
+        '<forklite.TablePreview, table "t": 1 deleted, 1 inserted, 3 updated, not finished>',
+        '<forklite.TablePreview, table "u": not compared, replaced>',
+    ]
+    same = first.diff_preview(first, max_rows=0, max_rows_per_table=0, max_bytes=0)
+    assert same.same_image and same.finished and same.is_empty
+    assert repr(same) == "<forklite.DiffPreview, empty>"
+    for thing in (preview, t):
+        for field in [name for name in dir(thing) if not name.startswith("_")]:
+            with pytest.raises(AttributeError):
+                setattr(thing, field, ())
+        with pytest.raises(TypeError):
+            type(thing)()
+    with pytest.raises(TypeError):
+        first.diff_preview(None)
+
+
+def test_the_limits_of_a_preview_are_within_those_of_its_databases():
+    first, second = two(
+        "CREATE TABLE t(v)",
+        "WITH c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 200)"
+        "INSERT INTO t SELECT x FROM c",
+    )
+
+    def rows(first, **limits):
+        (table,) = first.diff_preview(second, **limits).tables
+        assert table.finished == (len(table.inserted) == 200)
+        return len(table.inserted)
+
+    assert rows(first) == 20
+    assert rows(first, max_rows=300, max_rows_per_table=100) == 100
+    assert rows(first, max_rows=300, max_rows_per_table=300) == 200
+    # A row is two values.
+    assert rows(first, max_bytes=100) == 6
+    # The defaults work in a database that hands over less than they are.
+    assert rows(under(first, max_rows=7)) == 7
+    assert rows(under(first, max_bytes=48), max_bytes=100) == 3
+    # Nor is the limit of a table above that of the whole refused.
+    assert rows(first, max_rows=10) == 10
+    assert rows(first, max_rows=30, max_rows_per_table=31) == 30
+    late = forklite.loads(first.to_bytes(), deadline=1e-9).head
+    with pytest.raises(forklite.SqliteError) as stopped:
+        late.diff_preview(second)
+    assert stopped.value.code == sqlite3.SQLITE_INTERRUPT
 
 
 # ---------------------------------------------------------------------------

@@ -173,10 +173,10 @@ in place, and without which they are copied; and the query in the place of the
 join, which is the deeper expression, and without which the join is run by the
 plan it has. An authorizer that answers `Ignore` refuses nothing: SQLite reads
 NULL in the place of what it is asked about, on both sides, and a difference
-that hides is not in the answer. Nothing detects that, here or in the two calls
-below.
+that hides is not in the answer. Nothing detects that, here or in the three
+calls below.
 
-Two more calls ask about the same two snapshots, on a connection opened in
+Three more calls ask about the same two snapshots, on a connection opened in
 the same way and held to the same deadline. `Snapshot::diff_summary` gives
 how many rows a diff would list for each table. It runs the queries of the
 diff without their order, steps through their rows and keeps none; it does not
@@ -185,33 +185,63 @@ could read an index that has all the columns instead of the table, and in a
 damaged database the two may not have as many rows. So the table is read `NOT
 INDEXED`. The count then differs from the list of a diff only where the diff
 itself reads such an index, which it can for a new table, by its statistics. The
-join is run in order, in the one plan that has no sort. It is run in another
-plan, which may sort, only where the query in its place is refused.
+join is run in order, in the one plan that has no sort. Where SQLite has another
+plan and refuses the query in its place, the join is run without its order.
 `Snapshot::diff_coverage` says which tables a diff compares. It compiles the
 queries and runs none of them. One function, `asked` in `diff.rs`, says what a
-diff asks of a table or why it asks nothing, and all three go by it.
+diff asks of a table or why it asks nothing, and all four go by it.
 
-Both list every table of either snapshot, those SQLite lists and those the rows
-of `sqlite_schema` say there are, and give the reason for each that is not
+`Snapshot::diff_preview` gives the first rows of what a diff would, held to
+`PreviewLimits`: rows of the whole, rows of one table and bytes. The limit of
+one table is there so that the first does not take everything, and the rows of
+the schema are held to it as well. A text or a blob longer than what is left of
+the bytes is cut: `None` stands in its place, which is no value of SQLite. A
+table is finished when it was compared to its end and nothing of it was cut, the
+preview when all of it is, and only a finished one is empty.
+
+It has to stop early, and one query after the other does not. The rows of a
+table that was only updated are found by the third query, after the first read
+the whole table for rows that were deleted. So a preview first goes through the
+two versions side by side, a row of the one and a row of the other in the order
+they are stored in, with a query of each that gives one value for every row:
+whether it was deleted, or inserted, or updated. When as many rows differ as the
+limits of rows let the table have, or both have ended, each of the three queries
+is read for as many rows as were found of its kind. They lie before the place
+that was reached, so nothing further is read. The join is not among them,
+because its order can begin at the other end of the table: for a key that is
+`DESC` it read all of it. The query in its place is read. Nothing is sorted,
+which would need every row, and so the order is that of the table as it is
+stored. A table with fewer rows that differ than there is room for is read to
+its end, and a second time as far as the last of them. A unit test counts the
+instructions SQLite runs, for four shapes of table that differ at their
+beginning, most in rows of one kind, with statistics that are true and that are
+not: for a table twenty times as long they are as many, but for some two hundred
+where SQLite has another plan for the same rows. Only where a limit or an
+authorizer on the connection refuses these queries and not those of a diff are
+the lists read one after the other, or by the join.
+
+All three list every table of either snapshot, those SQLite lists and those the
+rows of `sqlite_schema` say there are, and give the reason for each that is not
 compared: a virtual table; one whose statement changed, which a diff gives
 whole; one that is gone; one that hides its rowid, or that SQLite refuses a
-query for, at which a diff fails. The summary leaves the shadow
-tables out as well, which a diff does compare, and with any table left out it
-is not empty. What a table is is asked of SQLite (`PRAGMA table_list`). It
-tells a shadow table by its name: that of the virtual table, `_` and a word
-that the module declares. The virtual table it belongs to is told by the same
-prefix, and is not given where two fit. Where the module is not registered on
-the connection SQLite says "table", so a table with such a name is then
-`Unknown`. A diff does give its rows, but the coverage does not count it as
-compared, because nobody can say what they are. A table is `Unknown` too when
-SQLite and the schema do not agree on it, one table for one row. A diff goes by
-the rows of type `table`. SQLite takes `TABLE` as well, and of two rows for one
-table, with `IF NOT EXISTS`, the one it reads first; so in an image whose schema
-was written to by hand a diff can miss a table, or compare it by the statement
-of the other row. A module that does not declare the names of its tables is not
-noticed: they are the application's as far as SQLite knows. To list the tables
-SQLite opens the virtual ones, and a module may then read its own settings, as
-FTS5 does.
+query for, at which a diff fails. A limit on instructions that is too low to
+list the columns of a table fails all of them. The summary leaves the shadow
+tables out as well, which a diff does compare, and with any table left out it is
+not empty. A preview has the reasons of the summary. What a table is is asked of
+SQLite (`PRAGMA table_list`). It tells a shadow table by its name: that of the
+virtual table, `_` and a word that the module declares. The virtual table it
+belongs to is told by the same prefix, and is not given where two fit. Where the
+module is not registered on the connection SQLite says "table", so a table with
+such a name is then `Unknown`. A diff does give its rows, but the coverage does
+not count it as compared, because nobody can say what they are. A table is
+`Unknown` too when SQLite and the schema do not agree on it, one table for one
+row. A diff goes by the rows of type `table`. SQLite takes `TABLE` as well, and
+of two rows for one table, with `IF NOT EXISTS`, the one it reads first; so in
+an image whose schema was written to by hand a diff can miss a table, or compare
+it by the statement of the other row. A module that does not declare the names
+of its tables is not noticed: they are the application's as far as SQLite knows.
+To list the tables SQLite opens the virtual ones, and a module may then read its
+own settings, as FTS5 does.
 
 All of this comes after the walk. Two snapshots that share every page are
 equal with no time left, and also where every other diff of the database is
@@ -761,8 +791,8 @@ Measured on a table of 4,000 rows in 269 pages (`tests/quota.rs`):
 | `tests/pool.rs`, `promotion.rs`, `stress.rs`, `leak.rs`, `smoke.rs` | pool rules, head promotion, 12-thread stress, live-object counters back to zero, API basics. In `smoke.rs` an exported file is held to `export_bytes`, byte for byte: at lengths around each power of two from 64 KiB to 2 MiB, whole pages and not; for a database with nothing in it and for one with pages that were never written; over a longer file, whose second name keeps what it held. A path that cannot be written gives the error a plain write gives, and one that ends in a separator is refused. An export to the name its temporary file will have, to that in capitals or to a short name of it is watched, and the destination is never there and unfinished. An export to the short name of a file leaves the long one, and sees its log. On Windows an export to a directory that lets files be made and not deleted leaves nothing. An export that fails partway, and a process killed during one, leave the old file whole; readers meanwhile find one whole image or the other; threads that export to one file leave one whole image and nothing beside it. Links, pipes, sockets, devices and read-only files are refused, and so is a path beside a log or a journal, where stock SQLite is shown not to read the image. What becomes of what a stock connection writes that has the file open is held in four journal modes, and in a transaction that is under way, and so is that it keeps its locks when its log stops the export. An export opens no connection and moves no counter of the pool. The deadline of a diff is held there too: two large snapshots that hold the same are stopped; wherever the time runs out the answer is whole or there is none; of two databases the smaller deadline holds; the SQL of `on_connect` is stopped and the time of its other code counts, and the next diff has its own time. With the depth of an expression limited to 10 by `on_connect`, a diff of tables analyzed too early gives the answer it gives without. A summary and a coverage are held to the diff there, over pairs of snapshots from trees grown by the SQL of `tests/common/mod.rs`, half of them with an FTS5 table: each count is the length of a list, and each reason is what the statements of the two snapshots say. By hand: what each kind of table is and why it is not compared, a virtual table without its module, a schema that says `TABLE`, one with two rows for a table and one whose names are in other cases, an index that lacks a row, a name of 60,000 `_`, a diff that fails, and for each thing listed as outside every diff two snapshots that differ in it and have an empty diff |
 | unit tests in `db/replace.rs` | what no caller can bring about: a file that cannot be synced is not put in place; the first error is returned when removing the temporary file fails too; a name that is taken is left alone, and the tries end; the temporary file is never at the destination, whose name is that of the next one, or that in capitals, and has no second name, which `dir /x` shows on Windows; a file that has come to be at the destination, before the write or during it, is replaced with its own access; a rename that fails leaves the old file; where a directory lets nothing be deleted, nothing is written on Windows and an empty file stays on Unix; a journal or a log that appears while the file is written stops the export; the file that replaces another is private until it has the mode of that one, and its access list on Linux and Windows; a list that cannot be set, or is not the same when it is read back, ends the export before anything is written; without the group nobody may do more than before |
 | unit tests in `ffi/access_list*.rs` | on Windows: a list is copied as it is, compared as text and byte for byte, in a directory that lets everybody in: entries that are inherited, from there and from elsewhere, or not; a list that inherits nothing, one with no entries, none at all, and one of 500 entries. A file made closed is opened by nobody, for any right. On Linux: the mode a list says, and the list without its group. In `smoke.rs` an export is held to the list `icacls` saves of the old file, to the attribute Python reads of it on Linux, and to what `ls -le` shows on macOS |
-| unit tests in `diff.rs` | what a diff counts, row by row in the order of the answer and before the row is copied, and that the first row refused is the last one read; that the clock is looked at between two rows and between two tables, with a clock the test moves; that rows SQLite sorts are counted before the sort, for a key that goes both ways and for statistics that make it prefer another index; that a plan is taken to hold no rows exactly where SQLite counts no sort, for ten shapes of table under statistics that differ between the two snapshots and between a table and its index; that under all of these no query reads more rows by going through a table than one of the two has, runs more than three times the instructions it runs with no statistics, or has SQLite make an index of its own; that a schema whose rowids an authorizer refuses is compared and counted as any other; that rows a summary only counts are not sorted; and that a query is run, and its rows counted before a sort, where a limit on the length of a statement refuses the question for its plan |
-| unit tests in `db.rs` | the copy of a database to a writer that refuses one write and takes those after it, which has to end there with that error, whichever write it is; and to one that takes fewer bytes than it is given, which has to get them all. These two also run under Miri. That a diff whose time is up when its connection is open is stopped in the attach, and one with nothing left to read before it gives its answer; and that two snapshots that share every page and are not of one length, made by hand because no SQL is known to make them, are not equal. That a whole diff runs less than twice the instructions it runs with no statistics, for four shapes of table analyzed too early, late, by hand or not at all in either snapshot. That with an authorizer on the connection which refuses the pragmas a diff has no need of, or the rowids of a schema, the answer is the one there is without, and that one which refuses every pragma, or `typeof`, refuses the diff. That a summary keeps to the same bound on instructions and a coverage runs as many over 5,000 rows as over 5; that both need no more of an authorizer than a diff, and with `typeof` refused say so of the tables it is needed for. That a schema counts as one with no virtual table only when every row of it is seen to be something else: whatever SQLite writes for the other objects is, and an odd row, one that an authorizer hides or refuses, one longer than a limit of the connection and a schema with no row are not |
+| unit tests in `diff.rs` | what a diff counts, row by row in the order of the answer and before the row is copied, and that the first row refused is the last one read; that the clock is looked at between two rows and between two tables, with a clock the test moves; that rows SQLite sorts are counted before the sort, for a key that goes both ways and for statistics that make it prefer another index; that a plan is taken to hold no rows exactly where SQLite counts no sort, for ten shapes of table under statistics that differ between the two snapshots and between a table and its index; that under all of these no query reads more rows by going through a table than one of the two has, runs more than three times the instructions it runs with no statistics, or has SQLite make an index of its own; that a schema whose rowids an authorizer refuses is compared and counted as any other; that rows a summary only counts, or a preview reads, are not sorted; that what a preview goes through two tables by keeps to the same bounds; and that a query is run, and its rows counted before a sort, where a limit on the length of a statement refuses the question for its plan |
+| unit tests in `db.rs` | the copy of a database to a writer that refuses one write and takes those after it, which has to end there with that error, whichever write it is; and to one that takes fewer bytes than it is given, which has to get them all. These two also run under Miri. That a diff whose time is up when its connection is open is stopped in the attach, and one with nothing left to read before it gives its answer; and that two snapshots that share every page and are not of one length, made by hand because no SQL is known to make them, are not equal. That a whole diff runs less than twice the instructions it runs with no statistics, for four shapes of table analyzed too early, late, by hand or not at all in either snapshot. That with an authorizer on the connection which refuses the pragmas a diff has no need of, or the rowids of a schema, the answer is the one there is without, and that one which refuses every pragma, or `typeof`, refuses the diff. That a summary and a preview keep to the same bound on instructions, that a coverage runs as many over 5,000 rows as over 5, and a preview of a table whose first rows differ, but for a few hundred, as many over 8,000 as over 400; that all three need no more of an authorizer than a diff, and with `typeof` refused say so of the tables it is needed for. That a schema counts as one with no virtual table only when every row of it is seen to be something else: whatever SQLite writes for the other objects is, and an odd row, one that an authorizer hides or refuses, one longer than a limit of the connection and a schema with no row are not |
 | `bench/tests/export_memory.rs` | what an export to a file allocates, counted by the allocator of the benchmarks: 512 KiB at one time at most, for a database of 1.6 MB and for one of 32 MB. With the image built first and then written, it fails |
 | unit tests in `page_table.rs` | the tree against a plain vector model, with every page whose bytes differ between two files among the pages `changed_pages` lists; whether two tables share every page, and how many they do not, against that list; how many nodes each of the three looks into, counted; also run under Miri, the random cases fewer and shorter there |
 | `tests/page_table_model.rs` | the page table against a model that stores only the pages that exist and counts who holds each: offsets up to the 512 GiB limit and past it, the sizes at which the tree gains a level, `live_pages` and `stats` after every operation, the counters falling by what `stats` said when a table is dropped, `ptr_eq`, `changed_pages` of every two tables against the pages the two models do not share, an emptied file that keeps only its root, reads into a buffer that is not zero |

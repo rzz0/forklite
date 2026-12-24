@@ -145,6 +145,12 @@ moving to a new major version of `rusqlite` counts as a breaking change.
   each of them is, and what no diff looks at, and reads no row of a table.
   Both are hidden from the documentation, with their types, and not part of
   the stable API yet. `diff` answers as it did.
+- `Snapshot::diff_preview` gives the first rows that differ, up to a limit of
+  rows for the whole and for each table and one of bytes, and says of each
+  table whether it was compared to its end. It reads a table no further than it
+  has to for them. A text or a blob that finds no room is cut and told as cut.
+  It is hidden from the documentation, with its types, and not part of the
+  stable API yet.
 - `PageTable::changed_pages` lists the pages two tables do not share, at a
   cost that follows what was written and not the size of the file.
 - `Error` has a new variant, `MainReplaced`. `Fork::snapshot`,

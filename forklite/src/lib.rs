@@ -84,8 +84,8 @@ pub use db::{
 };
 #[doc(hidden)]
 pub use diff::{
-    Diff, DiffCoverage, DiffRow, DiffSummary, NotCompared, SchemaRow, TableClass, TableCoverage,
-    TableDiff, TableSummary,
+    Diff, DiffCoverage, DiffPreview, DiffRow, DiffSummary, NotCompared, PreviewLimits, SchemaRow,
+    TableClass, TableCoverage, TableDiff, TablePreview, TableSummary,
 };
 // What untrusted SQL may do on a pooled connection. Not part of the stable
 // API.

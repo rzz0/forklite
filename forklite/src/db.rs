@@ -14,7 +14,7 @@ use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags, TransactionState, ffi};
 
 use crate::deadline::{self, Clock};
-use crate::diff::{self, Count, Diff, DiffCoverage, DiffSummary, Held};
+use crate::diff::{self, Count, Diff, DiffCoverage, DiffPreview, DiffSummary, Held, PreviewLimits};
 use crate::ffi::conn as raw;
 use crate::ffi::vfs::{self, ForkFile};
 use crate::page_table::{self, PAGE_SIZE, PageTable};
@@ -1844,9 +1844,7 @@ impl Snapshot {
     /// many rows [`Snapshot::diff`] would list as deleted, inserted and
     /// updated, and how many rows of the schema. The rows are read on a
     /// connection of its own, not sorted, and none is kept, so the memory of
-    /// the call does not follow what changed. Only for updated rows can they
-    /// be sorted, where a limit or an authorizer set by `on_connect` refuses
-    /// the query that needs no sort.
+    /// the call does not follow what changed.
     ///
     /// The rows counted are those of the table itself. In a damaged database
     /// an index can have others, and `diff` can read a new table by an index,
@@ -1859,7 +1857,9 @@ impl Snapshot {
     /// changed is `Replaced` and has no counts, where `diff` lists all of its
     /// rows as inserted. A table whose rows cannot be told apart, or which
     /// SQLite refuses to compare, is listed with that reason, where `diff`
-    /// fails. With any such table [`DiffSummary::is_empty`] is false.
+    /// fails; for a limit under which this call fails too, see
+    /// [`NotCompared::Refused`](crate::NotCompared::Refused). With any such
+    /// table [`DiffSummary::is_empty`] is false.
     ///
     /// The deadline is that of a diff, and the call can be late by what a
     /// diff can. So it has no useful bound either where SQL may create views,
@@ -1874,6 +1874,63 @@ impl Snapshot {
         let clock = self.clock_with(other);
         let summary = self.beside(other, &clock, |conn| diff::summarize(conn, &clock))?;
         Ok(summary.unwrap_or_else(|| DiffSummary { same_image: true, ..DiffSummary::default() }))
+    }
+
+    /// The first rows that differ between this snapshot and `other`, up to
+    /// `limits`, and what of the comparison was finished. It is there to be
+    /// looked at, and is no patch: a [`Snapshot::diff`] is.
+    ///
+    /// Every table of either snapshot is listed by name, and takes from the
+    /// limits in that order, after the rows of the schema. A table is given
+    /// [`PreviewLimits::max_rows_per_table`] rows at the most, so that the
+    /// first does not take all of [`PreviewLimits::max_rows`], within which
+    /// that limit is held. Rows and bytes are counted as
+    /// [`Snapshot::diff_counting`] tells them. A text or a blob that is longer
+    /// than what is left of [`PreviewLimits::max_bytes`] is cut: `None` stands
+    /// in its place and counts as eight bytes. A row for which there is no room
+    /// without its texts and blobs is left out, with those after it in its
+    /// list. Names are not counted, so the answer follows the number of tables
+    /// as well.
+    ///
+    /// A table is `finished` when it was compared to its end and nothing was
+    /// cut, and the preview is when all of it is. Only then does no row mean
+    /// no difference: see [`DiffPreview::is_empty`]. A table a summary does
+    /// not compare has the same reason here, and is not finished.
+    ///
+    /// The two versions of a table are read side by side, and the reading
+    /// stops when as many rows differ as the limits of rows let it have. So
+    /// the cost follows where in the table those are. A table with fewer of
+    /// them, or with none, is read to its end, and the deadline is what bounds
+    /// that. A table can be read to its end all the same where a limit or an
+    /// authorizer that `on_connect` left refuses the queries this takes and
+    /// not those of a diff. Nothing is sorted, and no row of a table is held
+    /// that is not in the answer.
+    ///
+    /// The rows of a list are in the order the table is stored in, which is
+    /// that of a diff but for a key with a `DESC` column. Do not rely on it, nor
+    /// on which rows come first: what is promised is that a diff has them, if
+    /// the database is not damaged. In one that is, the call can fail where a
+    /// diff answers.
+    ///
+    /// The call fails as a diff does for a text it has to give that is not
+    /// UTF-8. The deadline is that of a diff, and as there it has no useful
+    /// bound where SQL may create views. A preview that is out of time fails,
+    /// and gives no part of the answer.
+    ///
+    /// Two snapshots of one size that share every page are one image, and the
+    /// answer says so at once.
+    ///
+    /// Not part of the stable API.
+    #[doc(hidden)]
+    pub fn diff_preview(
+        &self,
+        other: &Snapshot,
+        limits: &PreviewLimits,
+    ) -> Result<DiffPreview, Error> {
+        let clock = self.clock_with(other);
+        let preview = self.beside(other, &clock, |conn| diff::preview(conn, &clock, limits))?;
+        let one_image = || DiffPreview { same_image: true, finished: true, ..Default::default() };
+        Ok(preview.unwrap_or_else(one_image))
     }
 
     /// What [`Snapshot::diff`] with `other` looks at and what it does not:
@@ -2627,7 +2684,7 @@ mod tests {
     /// one row then it reads whole to find a row in. With the first snapshot
     /// analyzed too early, or the second, or both, a diff still reads each
     /// of its tables a few times, and not once for each row of the other. So
-    /// does a summary, whose queries are not all those of a diff.
+    /// do a summary and a preview, whose queries are not all those of a diff.
     #[test]
     #[cfg_attr(miri, ignore = "calls into SQLite, which Miri cannot run")]
     fn a_diff_reads_a_table_no_more_often_for_what_its_statistics_say() {
@@ -2673,17 +2730,107 @@ mod tests {
                 let of_t = summary.tables.into_iter().find(|table| table.name == "t").unwrap();
                 let rows = [of_t.deleted, of_t.inserted, of_t.updated];
                 assert_eq!(rows, [Some(0), Some(0), Some(1)]);
-                [by_diff, by_summary]
+                let (preview, by_preview) = instructions_of(&both, |conn| {
+                    diff::preview(conn, &Clock::started(None), &PreviewLimits::default())
+                });
+                let of_t = preview.tables.into_iter().find(|table| table.name == "t").unwrap();
+                assert!(of_t.finished && of_t.updated.len() == 1);
+                [by_diff, by_summary, by_preview]
             };
             let most = instructions(("", ""), ("", "")).map(|ran| ran.checked_mul(2).unwrap());
             for first in analyzed {
                 for second in analyzed {
                     let ran = instructions(first, second);
                     assert!(
-                        ran[0] < most[0] && ran[1] < most[1],
+                        ran.iter().zip(&most).all(|(ran, most)| ran < most),
                         "{ran:?} of {most:?}: {table}, {first:?} and {second:?}"
                     );
                 }
+            }
+        }
+    }
+
+    /// Where the first rows of a table differ a preview runs as many
+    /// instructions for a table twenty times as long, but for the few by which
+    /// two plans differ: it reads no row of the rest, and sorts none. In most
+    /// cases the rows that differ are of one kind, so that the queries for the
+    /// other two would find nothing to stop at.
+    #[test]
+    #[cfg_attr(miri, ignore = "calls into SQLite, which Miri cannot run")]
+    fn a_preview_reads_no_further_than_the_rows_it_gives() {
+        const WHOLE: &str = "WITH c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < {n})
+                             INSERT INTO t(x, y, v) SELECT x, -x, 'a' FROM c;";
+        // `x` counts the rows from where the table begins.
+        let tables = [
+            "t(x INTEGER PRIMARY KEY, y, v)",
+            "t(x, y, v, PRIMARY KEY (x)) WITHOUT ROWID",
+            "t(x, y, v, PRIMARY KEY (y DESC)) WITHOUT ROWID",
+            "t(x, y, v, l DEFAULT 1, PRIMARY KEY (l, x, y DESC)) WITHOUT ROWID",
+        ];
+        // What the first has, and what the second makes of it. SQLite may take
+        // either index in the place of a table: `i`, the other way round, where
+        // the key is enough, and `j` where every value is asked for.
+        let same = format!("{WHOLE} CREATE INDEX i ON t(y); CREATE INDEX j ON t(v);");
+        let changes = [
+            ("updated", same.clone(), "UPDATE t SET v = 'b' WHERE x <= 30".to_owned()),
+            ("deleted", same.clone(), "DELETE FROM t WHERE x <= 30".to_owned()),
+            ("inserted", format!("{same} DELETE FROM t WHERE x <= 30"), WHOLE.replace("{n}", "30")),
+            ("all deleted", same.clone(), "DELETE FROM t".to_owned()),
+            // The first row of the second is the last of the first.
+            (
+                "all but one deleted",
+                same.clone(),
+                "DELETE FROM t WHERE x < {n}; UPDATE t SET v = 'b'".to_owned(),
+            ),
+            // The rows deleted and those updated are found by the same steps.
+            (
+                "mixed",
+                same.clone(),
+                "DELETE FROM t WHERE x <= 10; UPDATE t SET v = 'b' WHERE x <= 30".to_owned(),
+            ),
+            ("all inserted", String::new(), same.clone()),
+            ("all updated", same.clone(), "UPDATE t SET v = 'b'".to_owned()),
+            // By these statistics a diff reads a new table by the index.
+            (
+                "new",
+                "DROP TABLE t".to_owned(),
+                format!(
+                    "CREATE TABLE {{table}}; CREATE INDEX i ON t(y);
+                     INSERT INTO t(x, y, v) VALUES (0, 0, 'a'); ANALYZE; DELETE FROM t; {WHOLE}"
+                ),
+            ),
+        ];
+        // Statistics that were true when the table had one row, in either.
+        let early = "INSERT INTO t(x, y, v) VALUES (0, 0, 'a'); ANALYZE; DELETE FROM t;";
+        for (table, (what, first, second)) in
+            tables.iter().flat_map(|table| changes.iter().map(move |change| (table, change)))
+        {
+            for (analyzed, again) in [("", ""), (early, ""), (early, "ANALYZE"), ("", "ANALYZE")] {
+                let ran = |n: &str| {
+                    let first = format!("CREATE TABLE {table}; {analyzed} {first}");
+                    let first = snapshot_of(&first.replace("{n}", n));
+                    let fork = first.fork().unwrap();
+                    let second = format!("{second}; {again}");
+                    let second = second.replace("{n}", n).replace("{table}", table);
+                    fork.conn().execute_batch(&second).unwrap();
+                    let both = (first, fork.into_snapshot().unwrap());
+                    let limits = PreviewLimits::default();
+                    let (preview, ran) = instructions_of(&both, |conn| {
+                        diff::preview(conn, &Clock::started(None), &limits)
+                    });
+                    let of_t = preview.tables.into_iter().find(|table| table.name == "t").unwrap();
+                    let rows = [of_t.deleted.len(), of_t.inserted.len(), of_t.updated.len()];
+                    assert_eq!((rows.iter().sum::<usize>(), of_t.finished), (20, false), "{what}");
+                    ran
+                };
+                // SQLite may choose another way to read the same few rows. A
+                // row read of those that are more would be an instruction at
+                // the least, and they are 7,600.
+                let (short, long) = (ran("400"), ran("8000"));
+                assert!(
+                    long.abs_diff(short) < 400,
+                    "{short} and {long}: {what}, {table}, {analyzed:?}, {again:?}"
+                );
             }
         }
     }
@@ -2792,33 +2939,41 @@ mod tests {
             let refused = under(both, no_pragma).unwrap_err();
             assert!(refused.contains("not authorized"), "{refused}");
         }
-        // The other two need no more. A table they cannot compare is one they
-        // say so of, and a count is no function of SQL.
+        // The other three need no more. A table they cannot compare is one
+        // they say so of, and a count is no function of SQL.
         let asked_under = |both, answers: fn(&AuthAction<'_>) -> Authorization| {
             let leaves = |conn: &mut Connection| {
                 conn.authorizer(Some(move |asked: AuthContext<'_>| answers(&asked.action)))
             };
             let clock = Clock::started(None);
             asked_after(both, leaves, |conn| {
-                Ok((diff::summarize(conn, &clock)?, diff::cover(conn, &clock)?))
+                let preview = diff::preview(conn, &clock, &PreviewLimits::default())?;
+                Ok((diff::summarize(conn, &clock)?, diff::cover(conn, &clock)?, preview))
             })
             .map_err(|why| why.to_string())
         };
         for both in [&compared, &all_new] {
-            let whole = (both.0.diff_summary(&both.1), both.0.diff_coverage(&both.1));
-            let whole = (whole.0.unwrap(), whole.1.unwrap());
+            let whole = (
+                both.0.diff_summary(&both.1).unwrap(),
+                both.0.diff_coverage(&both.1).unwrap(),
+                both.0.diff_preview(&both.1, &PreviewLimits::default()).unwrap(),
+            );
+            assert!(whole.2.tables.iter().all(|table| table.finished || table.name == "gone"));
+            assert!(whole.2.schema_added.len() > 1);
             for answers in [no_other_pragma, no_rowid_of_a_schema, null_for_it] {
                 assert_eq!(asked_under(both, answers).as_ref(), Ok(&whole));
             }
             assert!(asked_under(both, no_pragma).unwrap_err().contains("not authorized"));
-            let (summary, coverage) = asked_under(both, no_function).unwrap();
+            let (summary, coverage, preview) = asked_under(both, no_function).unwrap();
             let refused = Some(diff::NotCompared::Refused);
             for (at, name) in summary.tables.iter().map(|table| table.name.as_str()).enumerate() {
                 let both_have_it = ["k", "r"].contains(&name) && std::ptr::eq(both, &compared);
                 let is = [summary.tables[at].not_compared, coverage.tables[at].not_compared];
                 if both_have_it {
                     assert_eq!(is, [refused; 2], "{name}");
+                    assert_eq!(preview.tables[at].not_compared, refused, "{name}");
                 } else {
+                    assert_eq!(preview.tables[at], whole.2.tables[at]);
                     assert_eq!(summary.tables[at], whole.0.tables[at]);
                     assert_eq!(coverage.tables[at], whole.1.tables[at]);
                 }

@@ -31,10 +31,11 @@
 //! for beyond that ([`plan`], the rowids of a schema, the second form of the
 //! join) it does without where it is refused.
 //!
-//! Two more questions are asked of the same two snapshots, on a connection
-//! like that one: how many rows differ ([`summarize`]) and which tables a
-//! diff compares ([`cover`]). What a diff asks of a table, or why it asks
-//! nothing, is said once, by [`asked`], and all three go by it.
+//! Three more questions are asked of the same two snapshots, on a connection
+//! like that one: how many rows differ ([`summarize`]), which the first of
+//! them are ([`preview`]), and which tables a diff compares ([`cover`]).
+//! What a diff asks of a table, or why it asks nothing, is said once, by
+//! [`asked`], and all four go by it.
 //!
 //! Not part of the stable API.
 
@@ -42,7 +43,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use rusqlite::types::{Value, ValueRef};
-use rusqlite::{Connection, Row, Statement, ffi};
+use rusqlite::{Connection, Row, Rows, Statement, ffi};
 
 use crate::deadline::Clock;
 
@@ -160,6 +161,13 @@ pub enum TableClass {
     /// have to be one to one, the row with the type `table` and the name as
     /// SQLite lists it. SQLite takes a type in capitals too, and one of two
     /// rows for one table, which only a schema written to by hand has.
+    ///
+    /// Types and names are what is looked at, and not what a statement makes.
+    /// With `PRAGMA writable_schema` on, which `on_connect` can leave, SQLite
+    /// does not hold a row of the schema to its statement. A row of type
+    /// `index` can then make a table. If a row of type `table` has its name
+    /// too, that table is told as compared, with no more columns than the
+    /// statement of the first gives it.
     Unknown,
 }
 
@@ -207,9 +215,14 @@ pub enum NotCompared {
     /// more values than SQLite gives one, or an authorizer or a limit that
     /// `on_connect` left is in the way.
     /// [`Snapshot::diff`](crate::Snapshot::diff) then fails with the reason.
+    /// A lack of memory as SQLite compiles a query is told as this too: it
+    /// does not tell that from a limit on instructions. Where such a limit is
+    /// too low to list the columns of a table, no table is told as this, and
+    /// all four calls fail.
+    ///
     /// An authorizer that answers `Ignore` refuses nothing: SQLite reads NULL
     /// in the place of a column or of a type, and the difference that hides
-    /// is in none of the three calls, which do not detect it.
+    /// is in none of the four calls, which do not detect it.
     Refused,
 }
 
@@ -231,16 +244,20 @@ impl fmt::Display for NotCompared {
 /// are there when the table was compared, and none of them when it was not:
 /// a table nobody looked at has no zero to show. They are the lengths of the
 /// lists of its [`TableDiff`], and zeros where a [`Diff`] has none for it.
+///
+/// In a damaged database a count is that of the rows of the table. A diff can
+/// read a new table by an index, and an index that lacks a row gives it a list
+/// of another length.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct TableSummary {
     /// The name of the table.
     pub name: String,
-    /// The length of [`TableDiff::deleted`].
+    /// The length of [`TableDiff::deleted`], in a database that is sound.
     pub deleted: Option<u64>,
-    /// The length of [`TableDiff::inserted`].
+    /// The length of [`TableDiff::inserted`], in a database that is sound.
     pub inserted: Option<u64>,
-    /// The length of [`TableDiff::updated`].
+    /// The length of [`TableDiff::updated`], in a database that is sound.
     pub updated: Option<u64>,
     /// Why the table was not compared, or `None` when it was.
     pub not_compared: Option<NotCompared>,
@@ -280,6 +297,111 @@ impl DiffSummary {
                     .tables
                     .iter()
                     .all(|table| [table.deleted, table.inserted, table.updated] == [Some(0); 3]))
+    }
+}
+
+/// How much a [`DiffPreview`] may hold. A row that was deleted, inserted or
+/// updated is a row, and so is one of the schema.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PreviewLimits {
+    /// The most rows of the whole preview: 100 unless told.
+    pub max_rows: u64,
+    /// The most rows of one table: 20 unless told, within those of the whole.
+    /// The rows of the schema are held to it too, as those of one more table.
+    pub max_rows_per_table: u64,
+    /// The most bytes of the whole preview: 1,048,576 unless told. A value is
+    /// eight bytes and the length of its text or blob, the values of a key
+    /// included. The names of tables and columns are not counted.
+    pub max_bytes: u64,
+}
+
+/// Five tables can fill their share before the whole is full, or four and the
+/// schema. The bytes are some ten thousand for each of a hundred rows, more
+/// than two pages of 4 KiB, and nothing is cut where no row is longer.
+impl Default for PreviewLimits {
+    fn default() -> Self {
+        PreviewLimits { max_rows: 100, max_rows_per_table: 20, max_bytes: 1 << 20 }
+    }
+}
+
+/// The values of a row of a preview. `None` is a text or a blob that was cut:
+/// it did not fit in what was left of [`PreviewLimits::max_bytes`]. The NULL
+/// of SQL is `Some(Value::Null)`.
+type Cells = Vec<Option<Value>>;
+
+/// The first rows of one table that differ, in a [`DiffPreview`].
+///
+/// The rows are values and not [`DiffRow`]s, because a value can be missing:
+/// it is `None` where a text or a blob was cut, and `Some(Value::Null)` where
+/// the database has NULL.
+#[derive(Clone, Debug, Default, PartialEq)]
+#[non_exhaustive]
+pub struct TablePreview {
+    /// The name of the table.
+    pub name: String,
+    /// As [`TableDiff::key`]. Empty when no row is given.
+    pub key: Vec<String>,
+    /// As [`TableDiff::columns`]. Empty when no row is given.
+    pub columns: Vec<String>,
+    /// The keys of rows only the first snapshot has.
+    pub deleted: Vec<Cells>,
+    /// Rows whose keys only the second snapshot has: the values of the key,
+    /// and those of the columns.
+    pub inserted: Vec<(Cells, Cells)>,
+    /// Rows whose keys both have and whose values differ, as the second has
+    /// them: the values of the key, and those of the columns.
+    pub updated: Vec<(Cells, Cells)>,
+    /// The table was compared to its end, and every row that differs is here
+    /// with all its values. False when a limit was reached, also when nothing
+    /// was left to find, because nobody looked; when a value was cut; and when
+    /// the table was not compared.
+    pub finished: bool,
+    /// Why the table was not compared, or `None` when it was, or would have
+    /// been with more room. The reasons are those of a [`DiffSummary`].
+    pub not_compared: Option<NotCompared>,
+}
+
+impl TablePreview {
+    fn has_no_row(&self) -> bool {
+        self.deleted.is_empty() && self.inserted.is_empty() && self.updated.is_empty()
+    }
+}
+
+/// The first rows that differ between two snapshots, from
+/// [`Snapshot::diff_preview`](crate::Snapshot::diff_preview). It is there to
+/// be looked at. It is not a patch, also when it is finished: use a [`Diff`]
+/// for one.
+#[derive(Clone, Debug, Default, PartialEq)]
+#[non_exhaustive]
+pub struct DiffPreview {
+    /// The two are of one size and share every page, so they are one image
+    /// byte for byte. No table is listed then, and the preview is finished.
+    pub same_image: bool,
+    /// Rows of `sqlite_schema` only the first snapshot has: the type, the
+    /// name, the table and the statement of each, as in [`SchemaRow`].
+    pub schema_removed: Vec<Cells>,
+    /// Rows of `sqlite_schema` only the second snapshot has.
+    pub schema_added: Vec<Cells>,
+    /// Every table of either snapshot, by name, as in
+    /// [`DiffSummary::tables`]: also those with no row that differs, those
+    /// that were not compared, and those no room was left for.
+    pub tables: Vec<TablePreview>,
+    /// Every table is finished, and the rows of the schema are all here.
+    /// A table that was not compared is not finished, so it makes this false.
+    pub finished: bool,
+}
+
+impl DiffPreview {
+    /// True when the preview is finished and has no row. The two snapshots
+    /// are then equal, as a diff compares them: see [`DiffCoverage::outside`]
+    /// and what [`NotCompared::Refused`] says of an authorizer. A preview with
+    /// no row that is not finished says nothing of the kind, and is not empty.
+    pub fn is_empty(&self) -> bool {
+        self.finished
+            && self.schema_removed.is_empty()
+            && self.schema_added.is_empty()
+            && self.tables.iter().all(TablePreview::has_no_row)
     }
 }
 
@@ -369,9 +491,7 @@ impl Held<'_> {
         let (mut values, mut content) = (0_u64, 0_u64);
         for at in 0..row.as_ref().column_count() {
             values = values.saturating_add(1);
-            if let ValueRef::Text(bytes) | ValueRef::Blob(bytes) = row.get_ref(at)? {
-                content = content.saturating_add(size(bytes));
-            }
+            content = content.saturating_add(length(row.get_ref(at)?));
         }
         count(values, content)
     }
@@ -388,6 +508,14 @@ impl Held<'_> {
 
 fn size(bytes: &[u8]) -> u64 {
     number(bytes.len())
+}
+
+/// The bytes of the text or the blob a value is.
+fn length(value: ValueRef<'_>) -> u64 {
+    match value {
+        ValueRef::Text(bytes) | ValueRef::Blob(bytes) => size(bytes),
+        ValueRef::Null | ValueRef::Integer(_) | ValueRef::Real(_) => 0,
+    }
 }
 
 fn number(of: usize) -> u64 {
@@ -635,8 +763,8 @@ fn shape(
 struct Query {
     rows: String,
     order: String,
-    /// What `rows` ends with when they are only counted. It keeps SQLite at
-    /// the table where, with no order to keep, an index would do.
+    /// What `rows` ends with when they are read in no order. It keeps SQLite
+    /// at the table where, with no order to keep, an index would do.
     by_table: &'static str,
     /// For a query that joins the two tables, how it has to be run.
     joined: Option<Box<Joined>>,
@@ -653,14 +781,20 @@ struct Joined {
     otherwise: Query,
 }
 
+impl Joined {
+    fn is_run_by(&self, steps: &[Vec<u8>]) -> bool {
+        steps.iter().eq(self.plan.iter().map(String::as_bytes))
+    }
+}
+
 impl Query {
     fn in_order(&self) -> String {
         format!("{} ORDER BY {}", self.rows, self.order)
     }
 
-    /// The query for a caller that counts the rows. It has nothing to sort,
-    /// and so holds none.
-    fn to_count(&self) -> String {
+    /// The query for a caller that needs no order. It has nothing to sort,
+    /// and so holds no row. It reads the table as it is stored.
+    fn unsorted(&self) -> String {
         format!("{}{}", self.rows, self.by_table)
     }
 }
@@ -724,9 +858,7 @@ fn chosen<'a>(
     let steps = of(query);
     // The other query is the deeper expression, and the caller's
     // `on_connect` can have set how deep one may be.
-    if steps.iter().eq(joined.plan.iter().map(String::as_bytes))
-        || prepared(conn, clock, &joined.otherwise.in_order()).is_err()
-    {
+    if joined.is_run_by(&steps) || prepared(conn, clock, &joined.otherwise.in_order()).is_err() {
         return (query, steps);
     }
     chosen(conn, clock, &joined.otherwise, wanted)
@@ -960,6 +1092,25 @@ impl Queries {
             })),
         }
     }
+
+    /// One value for each row of the first table and of the second, in the
+    /// order they are stored in: of the first, whether the row was deleted;
+    /// of the second, NULL where it was inserted, and else whether it was
+    /// updated. The three queries above give the rows that differ and say
+    /// nothing while they find none.
+    fn sides(&self) -> [String; 2] {
+        let Queries { first, second, by_key, same_key: same, differs, .. } = self;
+        [
+            format!(
+                "SELECT NOT EXISTS (SELECT 1 FROM {second}{by_key} WHERE {same}) \
+                 FROM {first} NOT INDEXED"
+            ),
+            format!(
+                "SELECT (SELECT {differs} FROM {first}{by_key} WHERE {same}) \
+                 FROM {second} NOT INDEXED"
+            ),
+        ]
+    }
 }
 
 /// What a diff asks of one table: its shape, and the queries whose rows are
@@ -969,6 +1120,8 @@ struct Asked {
     deleted: Option<Query>,
     inserted: Query,
     updated: Option<Query>,
+    /// See [`Queries::sides`]. `None` where every row was inserted.
+    sides: Option<[String; 2]>,
 }
 
 /// What a diff asks of table `name` of the second snapshot, or why it does
@@ -993,7 +1146,8 @@ fn asked(
     } else {
         (None, queries.all(), None)
     };
-    Ok(Ok(Asked { shape, deleted, inserted, updated }))
+    let sides = unchanged.then(|| queries.sides());
+    Ok(Ok(Asked { shape, deleted, inserted, updated, sides }))
 }
 
 /// Compares the database `main` of `conn`, the first snapshot, with its
@@ -1010,7 +1164,7 @@ pub(crate) fn compare(conn: &Connection, held: &mut Held<'_>) -> rusqlite::Resul
             [SECOND, &name],
             |row| Ok(Listed { kind: row.get(0)?, without_rowid: row.get(1)? }),
         )?;
-        let Asked { shape, deleted, inserted, updated } =
+        let Asked { shape, deleted, inserted, updated, .. } =
             match asked(conn, &name, &listed, unchanged)? {
                 Ok(asked) => asked,
                 Err(NotCompared::Virtual) => continue,
@@ -1046,39 +1200,76 @@ pub(crate) fn compare(conn: &Connection, held: &mut Held<'_>) -> rusqlite::Resul
 /// it: an interrupt, a damaged file and a lack of memory are no refusal.
 fn refuses(why: &rusqlite::Error) -> bool {
     use ffi::ErrorCode::{AuthorizationForStatementDenied, TooBig, Unknown};
-    let code = match why {
+    // `Unknown` is what `SQLITE_ERROR` is called.
+    matches!(code_of(why), Some(Unknown | AuthorizationForStatementDenied | TooBig))
+}
+
+fn code_of(why: &rusqlite::Error) -> Option<ffi::ErrorCode> {
+    match why {
         // How an error comes that SQLite has a place in the statement for.
         rusqlite::Error::SqlInputError { error, .. } => Some(error.code),
         _ => why.sqlite_error_code(),
-    };
-    // `Unknown` is what `SQLITE_ERROR` is called.
-    matches!(code, Some(Unknown | AuthorizationForStatementDenied | TooBig))
+    }
+}
+
+/// What [`prepared`] gave, or nothing where SQLite would not take the
+/// statement. One with more instructions than `SQLITE_LIMIT_VDBE_OP` allows
+/// it refuses as a lack of memory. A real one cannot be told from that here,
+/// and it can where a statement runs, which this is not asked about.
+fn taken(stmt: rusqlite::Result<Statement<'_>>) -> rusqlite::Result<Option<Statement<'_>>> {
+    match stmt {
+        Err(why) if refuses(&why) || code_of(&why) == Some(ffi::ErrorCode::OutOfMemory) => Ok(None),
+        stmt => stmt.map(Some),
+    }
+}
+
+/// The three queries of a table, compiled, where a diff asks them.
+type Compiled<'c> = [Option<Statement<'c>>; 3];
+
+/// What the rows of a query are read for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Reading {
+    /// The answer of a diff.
+    InOrder,
+    /// To count all of them, in any order.
+    All,
+    /// To stop after a few, so from where the table begins as it is stored.
+    First,
 }
 
 /// The queries a diff asks of a table, compiled, in the order deleted,
-/// inserted and updated. When their rows are only `to_count`, each is
-/// compiled a second time, without its order, and that one is given. The join
-/// keeps its order: in the plan a diff runs it by, it is not sorted.
+/// inserted and updated. Where their order is not wanted each is compiled a
+/// second time without it, and that one is given. To count its rows the join
+/// keeps the order in the one plan it should have, which does not sort. It is
+/// not what a few rows are read by where that can be helped: its order can
+/// begin at the end of the table.
 fn compiled<'c>(
     conn: &'c Connection,
     clock: &Clock,
     asked: &Asked,
-    to_count: bool,
-) -> rusqlite::Result<Result<[Option<Statement<'c>>; 3], NotCompared>> {
+    reading: Reading,
+) -> rusqlite::Result<Result<Compiled<'c>, NotCompared>> {
     let mut out = [None, None, None];
     let queries = [asked.deleted.as_ref(), Some(&asked.inserted), asked.updated.as_ref()];
     for (out, query) in out.iter_mut().zip(queries) {
         let Some(query) = query else { continue };
-        let (query, _) = chosen(conn, clock, query, false);
+        let (query, plan) = chosen(conn, clock, query, false);
         let mut stmt = prepared(conn, clock, &query.in_order());
-        if to_count && query.joined.is_none() {
-            stmt = stmt.and_then(|_| prepared(conn, clock, &query.to_count()));
+        let unsorted = match (reading, &query.joined) {
+            (Reading::InOrder, _) => None,
+            (Reading::All, Some(joined)) if joined.is_run_by(&plan) => None,
+            (Reading::First, Some(joined))
+                if prepared(conn, clock, &joined.otherwise.unsorted()).is_ok() =>
+            {
+                Some(&joined.otherwise)
+            }
+            _ => Some(query),
+        };
+        if let Some(query) = unsorted {
+            stmt = stmt.and_then(|_| prepared(conn, clock, &query.unsorted()));
         }
-        match stmt {
-            Ok(stmt) => *out = Some(stmt),
-            Err(why) if refuses(&why) => return Ok(Err(NotCompared::Refused)),
-            Err(why) => return Err(why),
-        }
+        let Some(stmt) = taken(stmt)? else { return Ok(Err(NotCompared::Refused)) };
+        *out = Some(stmt);
     }
     Ok(Ok(out))
 }
@@ -1245,6 +1436,25 @@ struct Table {
     asked: Result<Asked, NotCompared>,
 }
 
+impl Table {
+    /// What a diff asks of the table, and its queries compiled; or why a
+    /// summary and a preview leave the table out.
+    fn queries<'c>(
+        &self,
+        conn: &'c Connection,
+        clock: &Clock,
+        reading: Reading,
+    ) -> rusqlite::Result<Result<(&Asked, Compiled<'c>), NotCompared>> {
+        let asked = match (self.unsupported, &self.asked) {
+            (Some(why), _) => return Ok(Err(why)),
+            (None, Err(why)) => return Ok(Err(*why)),
+            (None, Ok(_)) if self.replaced => return Ok(Err(NotCompared::Replaced)),
+            (None, Ok(asked)) => asked,
+        };
+        Ok(compiled(conn, clock, asked, reading)?.map(|queries| (asked, queries)))
+    }
+}
+
 /// Gives `then` each table that either snapshot has by its schema or by the
 /// list of SQLite, by name.
 fn each_table(
@@ -1304,16 +1514,10 @@ pub(crate) fn summarize(conn: &Connection, clock: &Clock) -> rusqlite::Result<Di
     let mut held = Held { clock: clock.clone(), count: None };
     let mut tables = Vec::new();
     each_table(conn, clock, &schemas, |table| {
-        let queries = match (table.unsupported, &table.asked) {
-            (Some(why), _) => Err(why),
-            (None, Err(why)) => Err(*why),
-            (None, Ok(_)) if table.replaced => Err(NotCompared::Replaced),
-            (None, Ok(asked)) => compiled(conn, clock, asked, true)?,
-        };
         let mut counts = [None; 3];
-        let not_compared = match queries {
+        let not_compared = match table.queries(conn, clock, Reading::All)? {
             Err(why) => Some(why),
-            Ok(queries) => {
+            Ok((_, queries)) => {
                 for (count, query) in counts.iter_mut().zip(queries) {
                     *count = Some(query.map_or(Ok(0), |mut query| passed(&mut query, &mut held))?);
                 }
@@ -1335,6 +1539,199 @@ pub(crate) fn summarize(conn: &Connection, clock: &Clock) -> rusqlite::Result<Di
     })
 }
 
+/// What is left of the limits of a preview, and its clock.
+struct Room {
+    clock: Clock,
+    /// The rows of the whole, and those of the table it is at.
+    rows: u64,
+    of_table: u64,
+    bytes: u64,
+    /// Whether a row or a value of the table found no room.
+    cut: bool,
+}
+
+impl Room {
+    fn next_table(&mut self, limits: &PreviewLimits) {
+        self.of_table = limits.max_rows_per_table.min(self.rows);
+        self.cut = false;
+    }
+
+    fn finished(&self) -> bool {
+        self.of_table > 0 && !self.cut
+    }
+
+    /// Copies one more row, if there is time left, but for each text and
+    /// blob that finds no room. Gives nothing where there is no room for the
+    /// row without them.
+    fn take(&mut self, row: &[ValueRef<'_>]) -> rusqlite::Result<Option<Cells>> {
+        self.clock.check()?;
+        let of_values = number(row.len()).saturating_mul(8);
+        let (Some(rows), Some(of_table), Some(mut bytes)) = (
+            self.rows.checked_sub(1),
+            self.of_table.checked_sub(1),
+            self.bytes.checked_sub(of_values),
+        ) else {
+            self.cut = true;
+            return Ok(None);
+        };
+        let mut cells = Vec::with_capacity(row.len());
+        for (at, value) in row.iter().enumerate() {
+            let Some(left) = bytes.checked_sub(length(*value)) else {
+                self.cut = true;
+                cells.push(None);
+                continue;
+            };
+            bytes = left;
+            let copied = Value::try_from(*value).map_err(|why| {
+                rusqlite::Error::FromSqlConversionFailure(at, value.data_type(), Box::new(why))
+            });
+            cells.push(Some(copied?));
+        }
+        (self.rows, self.of_table, self.bytes) = (rows, of_table, bytes);
+        Ok(Some(cells))
+    }
+}
+
+/// The values of the row SQLite is at.
+fn values<'r>(row: &'r Row<'_>) -> rusqlite::Result<Vec<ValueRef<'r>>> {
+    (0..row.as_ref().column_count()).map(|at| row.get_ref(at)).collect()
+}
+
+/// The rows of the two schemas that differ, as long as there is room.
+fn first_of_schemas(
+    conn: &Connection,
+    schemas: &Matched,
+    room: &mut Room,
+) -> rusqlite::Result<[Vec<Cells>; 2]> {
+    let (was, is) = schemas.copied.as_ref().map(|(was, is)| (was, is)).unzip();
+    let sides = [
+        ("main", &schemas.before, &schemas.in_first, was),
+        (SECOND, &schemas.after, &schemas.in_second, is),
+    ];
+    let mut out = [Vec::new(), Vec::new()];
+    for (out, (of, objects, same, copied)) in out.iter_mut().zip(sides) {
+        let sql =
+            format!("SELECT type, name, tbl_name, sql FROM {of}.sqlite_schema WHERE rowid = ?1");
+        for object in objects.iter().filter(|object| !same.contains(&object.rowid)) {
+            let place = usize::try_from(object.rowid).unwrap_or(usize::MAX);
+            let taken = match copied.and_then(|rows| rows.get(place)) {
+                Some(SchemaRow { kind, name, table, sql }) => {
+                    let sql = sql.as_deref().map_or(ValueRef::Null, ValueRef::from);
+                    let [kind, name, table] = [kind, name, table].map(|text| text.as_str().into());
+                    room.take(&[kind, name, table, sql])?
+                }
+                None => conn.query_row(&sql, [object.rowid], |row| room.take(&values(row)?))?,
+            };
+            let Some(row) = taken else { break };
+            out.push(row);
+        }
+    }
+    Ok(out)
+}
+
+/// How many rows of each of the three lists to read, so that they are as many
+/// as there is room for, or one more, and come from where the table begins.
+///
+/// One query after the other would read a table to its end for the rows that
+/// were deleted, and find none, before it gave the first that was updated. So
+/// the two versions are first gone through side by side, a row of the one and
+/// a row of the other, until enough of them differ. What the lists are read
+/// for then lies before that place.
+fn sought(
+    conn: &Connection,
+    clock: &Clock,
+    asked: &Asked,
+    most: u64,
+) -> rusqlite::Result<[u64; 3]> {
+    let Some(sides) = &asked.sides else { return Ok([most; 3]) };
+    let [was, is] = sides.each_ref().map(|sql| taken(prepared(conn, clock, sql)));
+    // A limit that `on_connect` set can take the queries and not these. The
+    // lists are then read one after the other.
+    let (Some(mut was), Some(mut is)) = (was?, is?) else { return Ok([most; 3]) };
+    let (mut was, mut is) = (was.query([])?, is.query([])?);
+    let next = |rows: &mut Rows<'_>| {
+        clock.check()?;
+        rows.next()?.map(|row| row.get::<_, Option<bool>>(0)).transpose()
+    };
+    let [mut deleted, mut inserted, mut updated] = [0_u64; 3];
+    while deleted.saturating_add(inserted).saturating_add(updated) < most {
+        // Of one that has ended, nothing again.
+        let (of_first, of_second) = (next(&mut was)?, next(&mut is)?);
+        match of_second {
+            Some(None) => inserted = inserted.saturating_add(1),
+            Some(Some(true)) => updated = updated.saturating_add(1),
+            _ => {}
+        }
+        match of_first {
+            Some(Some(true)) => deleted = deleted.saturating_add(1),
+            None if of_second.is_none() => return Ok([deleted, inserted, updated]),
+            _ => {}
+        }
+    }
+    Ok([deleted, inserted, updated])
+}
+
+/// The first `wanted` rows of a query, as long as there is room: `keys` values
+/// of the key, and the columns.
+fn first_rows(
+    query: Option<Statement<'_>>,
+    wanted: u64,
+    keys: usize,
+    room: &mut Room,
+) -> rusqlite::Result<Vec<(Cells, Cells)>> {
+    let mut out = Vec::new();
+    let Some(mut query) = query else { return Ok(out) };
+    let mut rows = query.query([])?;
+    while number(out.len()) < wanted && room.of_table > 0 {
+        let Some(row) = rows.next()? else { break };
+        let Some(mut key) = room.take(&values(row)?)? else { break };
+        let columns = key.split_off(keys.min(key.len()));
+        out.push((key, columns));
+    }
+    Ok(out)
+}
+
+/// Gives the first rows of what [`compare`] would, for the tables a summary
+/// looks at, and stops where `limits` are reached.
+pub(crate) fn preview(
+    conn: &Connection,
+    clock: &Clock,
+    limits: &PreviewLimits,
+) -> rusqlite::Result<DiffPreview> {
+    let schemas = matched(conn)?;
+    let (clock_of_rows, bytes) = (clock.clone(), limits.max_bytes);
+    let mut room =
+        Room { clock: clock_of_rows, rows: limits.max_rows, of_table: 0, bytes, cut: false };
+    room.next_table(limits);
+    let [schema_removed, schema_added] = first_of_schemas(conn, &schemas, &mut room)?;
+    let mut finished = room.finished();
+    let mut tables = Vec::new();
+    each_table(conn, clock, &schemas, |table| {
+        room.next_table(limits);
+        let mut told = TablePreview::default();
+        match table.queries(conn, clock, Reading::First)? {
+            Err(why) => told.not_compared = Some(why),
+            Ok((asked, [deleted, inserted, updated])) => {
+                let [of_deleted, of_inserted, of_updated] =
+                    sought(conn, clock, asked, room.of_table)?;
+                let Shape { key, columns, .. } = &asked.shape;
+                let mut rows = |query, wanted| first_rows(query, wanted, key.len(), &mut room);
+                told.deleted = rows(deleted, of_deleted)?.into_iter().map(|(key, _)| key).collect();
+                told.inserted = rows(inserted, of_inserted)?;
+                told.updated = rows(updated, of_updated)?;
+                told.finished = room.finished();
+                if !told.has_no_row() {
+                    (told.key, told.columns) = (key.clone(), columns.clone());
+                }
+            }
+        }
+        finished &= told.finished;
+        tables.push(TablePreview { name: table.name, ..told });
+        Ok(())
+    })?;
+    Ok(DiffPreview { same_image: false, schema_removed, schema_added, tables, finished })
+}
+
 /// Says what [`compare`] looks at, and reads no row of a table for it.
 pub(crate) fn cover(conn: &Connection, clock: &Clock) -> rusqlite::Result<DiffCoverage> {
     let mut tables = Vec::new();
@@ -1343,7 +1740,7 @@ pub(crate) fn cover(conn: &Connection, clock: &Clock) -> rusqlite::Result<DiffCo
             Err(why) => Some(*why),
             // A diff fails at a query SQLite does not take, so that is asked
             // before anything is said to be compared.
-            Ok(asked) => match compiled(conn, clock, asked, false)? {
+            Ok(asked) => match compiled(conn, clock, asked, Reading::InOrder)? {
                 Err(why) => Some(why),
                 Ok(_) => table.replaced.then_some(NotCompared::Replaced),
             },
@@ -1563,6 +1960,16 @@ mod tests {
             let up = Clock::started(Some(Duration::ZERO));
             let late = schemas(fork.conn(), &mut Held { clock: up, count: None });
             assert!(late.is_err_and(|why| why.to_string().contains("interrupted")));
+            // Those of a preview are the same rows, and asked for in time too.
+            let first = |clock: Clock| {
+                let mut room = Room { clock, rows: 9, of_table: 9, bytes: 999, cut: false };
+                first_of_schemas(fork.conn(), &matched(fork.conn()).unwrap(), &mut room)
+            };
+            let given = first(Clock::new()).unwrap();
+            assert_eq!([given[0].len(), given[1].len()], [2, 2]);
+            let gone = ["table", "gone", "gone", "CREATE TABLE gone(x)"];
+            assert_eq!(given[0][0], gone.map(|text| Some(Value::Text(text.to_owned()))));
+            assert!(first(Clock::started(Some(Duration::ZERO))).is_err());
         }
     }
 
@@ -1635,9 +2042,9 @@ mod tests {
         let listed = Listed { kind: "table".to_owned(), without_rowid: false };
         let of_r = asked(fork.conn(), "r", &listed, false).unwrap().unwrap();
         let up = Clock::started(Some(Duration::ZERO));
-        for to_count in [false, true] {
-            assert!(compiled(fork.conn(), &Clock::new(), &of_r, to_count).unwrap().is_ok());
-            let late = compiled(fork.conn(), &up, &of_r, to_count).unwrap_err();
+        for reading in [Reading::InOrder, Reading::All, Reading::First] {
+            assert!(compiled(fork.conn(), &Clock::new(), &of_r, reading).unwrap().is_ok());
+            let late = compiled(fork.conn(), &up, &of_r, reading).unwrap_err();
             assert_eq!(late.sqlite_error_code(), Some(ffi::ErrorCode::OperationInterrupted));
         }
         // And each table is a place to stop at.
@@ -1650,6 +2057,33 @@ mod tests {
             Ok(())
         });
         assert!(stopped.is_err() && seen == 1, "{seen}");
+    }
+
+    /// The time is up at the first instruction SQLite runs, which goes on
+    /// all the same: so what stops is the look at the clock between two rows.
+    #[test]
+    #[cfg_attr(miri, ignore = "calls into SQLite, which Miri cannot run")]
+    fn a_preview_asks_for_the_time_between_two_rows() {
+        let mut fork = one_of_each(Options::default()).1.fork().unwrap();
+        fork.conn()
+            .execute_batch(&format!("ATTACH ':memory:' AS {SECOND}; CREATE TABLE {SECOND}.r(v)"))
+            .unwrap();
+        let listed = Listed { kind: "table".to_owned(), without_rowid: false };
+        let of_r = asked(fork.conn(), "r", &listed, true).unwrap().unwrap();
+        let clock = Clock::new();
+        assert!(sought(fork.conn(), &clock, &of_r, 9).unwrap()[0] > 0);
+        let up = clock.clone();
+        let handler = move || {
+            up.set(Duration::ZERO);
+            false
+        };
+        fork.conn_mut().progress_handler(1, Some(handler)).unwrap();
+        assert!(sought(fork.conn(), &clock, &of_r, 9).is_err());
+        let clock = Clock::new();
+        let query = fork.conn().prepare("SELECT 1").unwrap();
+        let mut room = Room { clock: clock.clone(), rows: 9, of_table: 9, bytes: 99, cut: false };
+        clock.set(Duration::ZERO);
+        assert!(first_rows(Some(query), 9, 1, &mut room).is_err());
     }
 
     /// What a sort does to the memory of a diff is not seen in its answer,
@@ -1779,11 +2213,12 @@ mod tests {
     }
 
     /// Rows that are only counted are not sorted, so that a summary holds
-    /// none of them, also where a diff has them sorted.
+    /// none of them, also where a diff has them sorted. Nor are those of a
+    /// preview, which would have to wait for all of them.
     #[test]
     #[cfg_attr(miri, ignore = "calls into SQLite, which Miri cannot run")]
     fn rows_that_are_only_counted_are_not_sorted() {
-        let sorted = |table: &str, unchanged: bool, to_count: bool| {
+        let sorted = |table: &str, unchanged: bool, reading: Reading| {
             let fork = Db::new(Options::default()).unwrap().fork().unwrap();
             fork.conn().execute_batch(&format!("ATTACH ':memory:' AS {SECOND}")).unwrap();
             for of in ["main", SECOND] {
@@ -1793,7 +2228,7 @@ mod tests {
             let without_rowid = table.contains("WITHOUT ROWID");
             let listed = Listed { kind: "table".to_owned(), without_rowid };
             let of_t = asked(fork.conn(), "t", &listed, unchanged).unwrap().unwrap();
-            let queries = compiled(fork.conn(), &Clock::new(), &of_t, to_count).unwrap();
+            let queries = compiled(fork.conn(), &Clock::new(), &of_t, reading).unwrap();
             let mut held = Held { clock: Clock::new(), count: None };
             queries.unwrap().into_iter().flatten().any(|mut query| {
                 passed(&mut query, &mut held).unwrap();
@@ -1822,8 +2257,10 @@ mod tests {
             (shorter, false),
             (shorter, true),
         ] {
-            assert!(sorted(table, unchanged, false), "{table}");
-            assert!(!sorted(table, unchanged, true), "{table}");
+            assert!(sorted(table, unchanged, Reading::InOrder), "{table}");
+            for reading in [Reading::All, Reading::First] {
+                assert!(!sorted(table, unchanged, reading), "{table}, {reading:?}");
+            }
         }
     }
 
@@ -1934,6 +2371,9 @@ mod tests {
                 }
                 let listed = Listed { kind: "table".to_owned(), without_rowid };
                 let queries = Queries::new("t", &shape(conn, "t", &listed).unwrap().unwrap());
+                // What a preview goes through the two tables by gives no more
+                // to do, and has nothing to sort in any table.
+                let sides = queries.sides();
                 let queries =
                     [queries.all(), queries.deleted(), queries.inserted(), queries.updated()];
                 for (at, query) in queries.iter().enumerate() {
@@ -1969,6 +2409,18 @@ mod tests {
                     if at == 3 {
                         joins[usize::from(query.joined.is_some())] += 1;
                     }
+                }
+                for (at, sql) in (4..).zip(&sides) {
+                    let done = work(conn, sql);
+                    if first.is_none() && second.is_none() {
+                        plain.push(done.instructions);
+                    }
+                    let what = format!("{table}, {first:?} and {second:?}: {sql}");
+                    assert!(done.scanned <= 40 && !done.sorts && !done.indexed, "{what}");
+                    // The rows of the other are looked up by its key alone.
+                    assert!(holds_no_rows(&plan(conn, &Clock::started(None), sql)), "{what}");
+                    let most = plain[at].checked_mul(3).unwrap();
+                    assert!(done.instructions <= most, "{} of {most}, {what}", done.instructions);
                 }
             }
         }
