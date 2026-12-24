@@ -175,6 +175,8 @@ def test_a_method_of_a_class_says_it_makes_one_of_that_class():
     assert made == {
         "forklite.env.Environment.load": "Self",
         "forklite.env.Environment.loads": "Self",
+        # Of an environment of that class, which the episode does not say.
+        "forklite.env.Environment.restore": "Episode",
     }
 
 

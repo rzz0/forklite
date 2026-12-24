@@ -46,6 +46,21 @@ class Environment:
         deadline: float | None = 30.0,
         quota_pages: int | None = 16_384,
     ) -> Self: ...
+    @classmethod
+    def restore(
+        cls,
+        state: str | PathLike[str],
+        base: str | PathLike[str],
+        *,
+        pool_size: int = 16,
+        cache_pages: int = 256,
+        lookaside: bool = True,
+        policy: Policy = "dml",
+        max_rows: int | None = 1_000_000,
+        max_bytes: int | None = 67_108_864,
+        deadline: float | None = 30.0,
+        quota_pages: int | None = 16_384,
+    ) -> Episode: ...
     @property
     def database(self) -> Database: ...
     @property
