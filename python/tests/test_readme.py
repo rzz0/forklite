@@ -249,6 +249,17 @@ def test_the_example_of_the_episodes_runs(tmp_path, monkeypatch):
     assert (db.policy, db.deadline, db.quota_pages) == ("dml", 30.0, 16_384)
 
 
+def test_the_example_of_the_first_rows_runs(tmp_path, monkeypatch):
+    names = ran("first-rows", tmp_path, monkeypatch)
+    written = re.findall(r"^preview\.(\w+) +# (.*)$", example("first-rows"), re.MULTILINE)
+    assert [name for name, _ in written] == ["columns", "rows", "finished"]
+    for name, value in written:
+        assert getattr(names["preview"], name) == ast.literal_eval(value), name
+    # The defaults the text gives.
+    given = str(inspect.signature(forklite.Snapshot.query_preview))
+    assert given == "(self, /, sql, params=None, *, max_rows=100, max_bytes=1048576)"
+
+
 @pytest.mark.parametrize("marker, said", [("deadline", (2.0, None)), ("quota", (None, 16_384))])
 def test_the_example_of_an_option_runs(marker, said, tmp_path, monkeypatch):
     # One line, which goes on from the `import` of the first example.

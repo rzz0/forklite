@@ -50,6 +50,7 @@ mod diff;
 mod fail;
 mod fork;
 mod mark;
+mod preview;
 mod sql;
 mod transaction;
 mod values;
@@ -71,6 +72,7 @@ use crate::diff::{
 use crate::fail::{Fail, back, through};
 use crate::fork::Fork;
 use crate::mark::Mark;
+use crate::preview::QueryPreview;
 use crate::sql::{Limits, Sql};
 use crate::transaction::Transaction;
 use crate::values::{Table, to_many, to_params};
@@ -538,6 +540,36 @@ impl Snapshot {
         self.rows(py, sql, params)?.into_dicts(py)
     }
 
+    /// The first rows of one statement, and whether they are all of them.
+    /// Where `query` raises over its limit and returns nothing, this stops
+    /// and says so: `finished` is false when a row was left out or a value
+    /// was cut. Anything the statement writes is discarded.
+    ///
+    /// It has `max_rows` rows at the most and `max_bytes` bytes, counted as
+    /// `query` counts them, and of each limit the smaller holds, this one or
+    /// that of the database. `...` stands in the place of a text or a blob
+    /// longer than what is left of the bytes, and counts as eight. A row that
+    /// finds no room even so ends the result.
+    ///
+    /// A statement that SQLite says only reads is stopped at the row that is
+    /// one too many. What it would have done past that row does not happen,
+    /// and what it would have failed at there is not raised. Any other runs to
+    /// its end, and the rows that find no room are dropped, so if it fails it
+    /// raises, however late.
+    #[pyo3(signature = (sql, params=None, *, max_rows=100, max_bytes=1_048_576))]
+    fn query_preview(
+        &self,
+        py: Python<'_>,
+        sql: Sql<'_>,
+        params: Option<&Bound<'_, PyAny>>,
+        max_rows: u64,
+        max_bytes: u64,
+    ) -> PyResult<QueryPreview> {
+        let params = to_params(params)?;
+        let limits = self.home.limits.within(max_rows, max_bytes);
+        QueryPreview::new(py, self.read(py, |conn| sql::preview(conn, sql, &params, limits))?)
+    }
+
     /// Runs one statement in a transaction of its own and returns the result
     /// as a new snapshot. This snapshot does not change.
     #[pyo3(signature = (sql, params=None))]
@@ -797,6 +829,7 @@ fn _forklite(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<TableCoverage>()?;
     m.add_class::<DiffPreview>()?;
     m.add_class::<TablePreview>()?;
+    m.add_class::<QueryPreview>()?;
     m.add_function(wrap_pyfunction!(load, m)?)?;
     m.add_function(wrap_pyfunction!(loads, m)?)?;
     m.add_function(wrap_pyfunction!(sqlite_version, m)?)?;

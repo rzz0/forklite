@@ -9,7 +9,8 @@ use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{
-    PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple, PyType,
+    PyBool, PyByteArray, PyBytes, PyDict, PyEllipsis, PyFloat, PyInt, PyList, PyString, PyTuple,
+    PyType,
 };
 
 /// The parameters of one statement.
@@ -155,6 +156,31 @@ pub(crate) fn into_tuple(py: Python<'_>, values: Vec<Value>) -> PyResult<Bound<'
         .map(|value| to_python(py, value.into()))
         .collect::<PyResult<Vec<_>>>()?;
     PyTuple::new(py, cells)
+}
+
+/// The values of a row of a preview as a tuple, with `...` for each that was
+/// cut, which is `None` here.
+pub(crate) fn cells<T: Into<Cell>>(
+    py: Python<'_>,
+    values: Vec<Option<T>>,
+) -> PyResult<Bound<'_, PyTuple>> {
+    let cells = values
+        .into_iter()
+        .map(|value| match value {
+            Some(value) => to_python(py, value.into()),
+            None => Ok(PyEllipsis::get(py).to_owned().into_any()),
+        })
+        .collect::<PyResult<Vec<_>>>()?;
+    PyTuple::new(py, cells)
+}
+
+/// Each row of a preview as [`cells`] gives it, in a tuple.
+pub(crate) fn tuple_of_cells<T: Into<Cell>>(
+    py: Python<'_>,
+    rows: Vec<Vec<Option<T>>>,
+) -> PyResult<Py<PyTuple>> {
+    let rows = rows.into_iter().map(|row| cells(py, row)).collect::<PyResult<Vec<_>>>()?;
+    Ok(PyTuple::new(py, rows)?.unbind())
 }
 
 impl Table {

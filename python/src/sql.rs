@@ -4,7 +4,7 @@
 //! while the lock is still held.
 
 use forklite::rusqlite::types::ValueRef;
-use forklite::rusqlite::{Connection, Statement};
+use forklite::rusqlite::{Connection, Row, Statement};
 use pyo3::prelude::*;
 
 use crate::fail::Fail;
@@ -58,6 +58,13 @@ pub(crate) struct Limits {
 impl Limits {
     /// For a connection that is the caller's own.
     pub(crate) const NONE: Limits = Limits { rows: None, bytes: None };
+
+    /// For a preview, which is asked for with limits of its own. They are
+    /// held to these and not refused above them: the defaults of a preview
+    /// are to work in every database, and a preview says that it was cut.
+    pub(crate) fn within(self, rows: u64, bytes: u64) -> Limits {
+        self.least(Limits { rows: Some(rows), bytes: Some(bytes) })
+    }
 
     /// For a result made from two databases: of each limit the smaller, and
     /// where one of the two has no bound, that of the other.
@@ -156,6 +163,40 @@ fn bind(stmt: &mut Statement<'_>, params: &Params) -> Result<(), Fail> {
     Ok(())
 }
 
+/// The bytes of text or blob in a value.
+fn content(value: ValueRef<'_>) -> u64 {
+    match value {
+        ValueRef::Text(bytes) | ValueRef::Blob(bytes) => {
+            u64::try_from(bytes.len()).unwrap_or(u64::MAX)
+        }
+        ValueRef::Null | ValueRef::Integer(_) | ValueRef::Real(_) => 0,
+    }
+}
+
+/// Copies `value`, which is that of column `at` of `row`, out of SQLite.
+///
+/// Always inlined: it runs once for each value `query` returns, and as a call
+/// it made a result of many numbers about a tenth slower to read.
+#[inline(always)]
+fn copied(row: &Row<'_>, at: usize, value: ValueRef<'_>) -> Result<Cell, Fail> {
+    Ok(match value {
+        ValueRef::Null => Cell::Null,
+        ValueRef::Integer(n) => Cell::Integer(n),
+        ValueRef::Real(x) => Cell::Real(x),
+        ValueRef::Text(bytes) => match std::str::from_utf8(bytes) {
+            Ok(text) => Cell::Text(text.to_owned()),
+            Err(_) => {
+                let name = row.as_ref().column_name(at)?;
+                return Err(Fail::Usage(format!(
+                    "column {name} holds text that is not valid UTF-8; read it with \
+                     CAST({name} AS BLOB)"
+                )));
+            }
+        },
+        ValueRef::Blob(bytes) => Cell::Blob(bytes.to_vec()),
+    })
+}
+
 /// Prepares, binds and steps one statement to its end, and keeps its rows.
 /// A statement that returns more than `limits` is stopped at the row or the
 /// value that is one too many, and nothing of it is returned.
@@ -180,27 +221,8 @@ pub(crate) fn query(
         let mut cells = Vec::with_capacity(width);
         for at in 0..width {
             let value = row.get_ref(at)?;
-            let content = match value {
-                ValueRef::Text(bytes) | ValueRef::Blob(bytes) => bytes.len(),
-                ValueRef::Null | ValueRef::Integer(_) | ValueRef::Real(_) => 0,
-            };
-            returned.values(1, u64::try_from(content).unwrap_or(u64::MAX))?;
-            cells.push(match value {
-                ValueRef::Null => Cell::Null,
-                ValueRef::Integer(n) => Cell::Integer(n),
-                ValueRef::Real(x) => Cell::Real(x),
-                ValueRef::Text(bytes) => match std::str::from_utf8(bytes) {
-                    Ok(text) => Cell::Text(text.to_owned()),
-                    Err(_) => {
-                        let name = row.as_ref().column_name(at)?;
-                        return Err(Fail::Usage(format!(
-                            "column {name} holds text that is not valid UTF-8; read it with \
-                             CAST({name} AS BLOB)"
-                        )));
-                    }
-                },
-                ValueRef::Blob(bytes) => Cell::Blob(bytes.to_vec()),
-            });
+            returned.values(1, content(value))?;
+            cells.push(copied(row, at, value)?);
         }
         out.push(cells);
     }
@@ -208,6 +230,100 @@ pub(crate) fn query(
     // After the last step, for the same reason.
     let columns = stmt.column_names().map(str::to_owned).collect();
     Ok(Table { columns, rows: out })
+}
+
+/// The first rows of one statement, and the names of its columns.
+pub(crate) struct Preview {
+    pub(crate) columns: Vec<String>,
+    /// `None` is a text or a blob that was cut.
+    pub(crate) rows: Vec<Vec<Option<Cell>>>,
+    /// Whether nothing the statement returned was left out or cut.
+    pub(crate) finished: bool,
+}
+
+/// What is left of the limits of a preview. The rule is that of
+/// `Snapshot.diff_preview`, which the library has for rows of its own.
+struct Room {
+    rows: u64,
+    bytes: u64,
+    /// Whether a row or a value found no room.
+    cut: bool,
+}
+
+impl Room {
+    /// Copies one more row, but for each text and blob that finds no room.
+    /// Gives nothing, and looks at no value, where there is no room for the
+    /// row without them.
+    fn take(&mut self, row: &Row<'_>) -> Result<Option<Vec<Option<Cell>>>, Fail> {
+        // The width is that of the row, as in `query`.
+        let width = row.as_ref().column_count();
+        let of_values = u64::try_from(width).unwrap_or(u64::MAX).saturating_mul(8);
+        let (Some(rows), Some(mut bytes)) =
+            (self.rows.checked_sub(1), self.bytes.checked_sub(of_values))
+        else {
+            self.cut = true;
+            return Ok(None);
+        };
+        let mut cells = Vec::with_capacity(width);
+        for at in 0..width {
+            let value = row.get_ref(at)?;
+            let Some(left) = bytes.checked_sub(content(value)) else {
+                self.cut = true;
+                cells.push(None);
+                continue;
+            };
+            bytes = left;
+            cells.push(Some(copied(row, at, value)?));
+        }
+        (self.rows, self.bytes) = (rows, bytes);
+        Ok(Some(cells))
+    }
+}
+
+/// Prepares, binds and steps one statement, and keeps the first of its rows,
+/// as many as `limits` have room for.
+///
+/// One that SQLite says only reads is stopped at the row that is one too many,
+/// and what it would do or fail at after that does not happen. That can be a
+/// write: a `SELECT` that calls `optimize()` of FTS3 or FTS4, or that reads the
+/// table `pragma_optimize`, is one that only reads to SQLite.
+///
+/// Any other is stepped to its end. SQLite makes all the changes of a
+/// statement with `RETURNING` before it returns the first row, but the
+/// statement can still fail after the last: outside a transaction its commit
+/// comes then, which a deferred foreign key or the quota can refuse. A
+/// statement that is reset before its end would fail there, where nobody reads
+/// it.
+pub(crate) fn preview(
+    conn: &Connection,
+    sql: Sql<'_>,
+    params: &Params,
+    limits: Limits,
+) -> Result<Preview, Fail> {
+    let mut stmt = conn.prepare_cached(sql.0)?;
+    bind(&mut stmt, params)?;
+    let mut rows = stmt.raw_query();
+    let mut out = Vec::new();
+    let mut room = Room {
+        rows: limits.rows.unwrap_or(u64::MAX),
+        bytes: limits.bytes.unwrap_or(u64::MAX),
+        cut: false,
+    };
+    while let Some(row) = rows.next()? {
+        // Every row of a statement has as many values, so after the first
+        // that finds no room none does.
+        if let Some(cells) = room.take(row)? {
+            out.push(cells);
+        } else if row.as_ref().readonly() {
+            break;
+        }
+    }
+    // This resets the statement, so one that was stopped holds no lock and is
+    // not running when its connection is looked at.
+    drop(rows);
+    // After the first step, as in `query`.
+    let columns = stmt.column_names().map(str::to_owned).collect();
+    Ok(Preview { columns, rows: out, finished: !room.cut })
 }
 
 /// Runs one statement once per set of parameters and returns how many rows
