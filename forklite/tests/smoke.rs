@@ -1551,6 +1551,155 @@ fn a_file_that_cannot_be_read_is_not_imported() {
     }
 }
 
+/// Stock SQLite on a copy of `image`, which it may write to.
+fn stock_on(image: &[u8]) -> rusqlite::Result<Connection> {
+    let mut stock = Connection::open_in_memory()?;
+    stock.deserialize_read_exact("main", image, image.len(), false)?;
+    Ok(stock)
+}
+
+/// The rows of one query, or the error SQLite has for it.
+type Rows = Result<Vec<Vec<Value>>, String>;
+
+/// Every row of the schema and of two tables, and what the integrity check
+/// says. Two databases of one content give one answer, damaged or not.
+fn all_of(conn: &Connection) -> Vec<Rows> {
+    let rows_of = |sql: &str| -> rusqlite::Result<Vec<Vec<Value>>> {
+        let mut stmt = conn.prepare(sql)?;
+        let columns = stmt.column_count();
+        stmt.query_map([], |row| (0..columns).map(|at| row.get(at)).collect())?.collect()
+    };
+    ["SELECT * FROM sqlite_schema", "SELECT * FROM t", "SELECT * FROM u", "PRAGMA integrity_check"]
+        .map(|sql| rows_of(sql).map_err(|error| error.to_string()))
+        .to_vec()
+}
+
+/// Images whose header has no count of pages that SQLite goes by, and that
+/// end inside a page, each written to in every way there is. SQLite reads the
+/// bytes they lack as zeros, so the twin is stock SQLite on the image with the
+/// zeros there. Where bytes that were not zeros were cut the image is damaged,
+/// and the twin is damaged as much.
+#[test]
+fn an_image_that_ends_inside_its_last_page_is_whole_after_a_write() -> Result<(), Error> {
+    // They change the first page alone, a page in the middle, the last one,
+    // the number of pages up and down, and the schema.
+    let writes = [
+        "PRAGMA user_version = 5",
+        "UPDATE t SET v = zeroblob(10) WHERE id = 3",
+        "INSERT INTO u VALUES (zeroblob(300000))",
+        "DELETE FROM u",
+        "CREATE TABLE w(a, b); INSERT INTO w VALUES (1, 2)",
+        "DROP TABLE t",
+    ];
+    let (mut grown, mut sound, mut damaged) = (0, 0, 0);
+    for page_size in [512_usize, 1024, 2048, 4096, 8192, 16_384, 32_768, 65_536] {
+        let mut stock = Connection::open_in_memory()?;
+        stock.execute_batch(&format!(
+            "PRAGMA page_size={page_size};
+             CREATE TABLE t(id INTEGER PRIMARY KEY, v); CREATE TABLE u(v);
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 9)
+             INSERT INTO t SELECT i, zeroblob({page_size} / 3) FROM n;
+             INSERT INTO u VALUES (zeroblob({page_size} * 2));"
+        ))?;
+        let full = stock.serialize("main")?.to_vec();
+        let whole = full.len();
+        // No count, and one that is not of the last change. Then cut by a
+        // byte, in the middle of the page and after its first byte; and with
+        // bytes after the last page, which are a page to SQLite then.
+        let unsaid: [fn(&mut Vec<u8>); 2] =
+            [|image| image[28..32].fill(0), |image| image[92..96].fill(0xEE)];
+        for unsay in unsaid {
+            for len in [whole - 1, whole - page_size / 2, whole - page_size + 1, whole + 100] {
+                let mut image = full.clone();
+                unsay(&mut image);
+                image.resize(len, 0);
+                let mut padded = image.clone();
+                padded.resize(len.next_multiple_of(page_size), 0);
+
+                let db = Db::import_bytes(&image, Options::default())?;
+                let base = db.head();
+                let what = format!("pages of {page_size}, {len} bytes of {whole}");
+                // Nothing was written, so nothing is added, by a fork either.
+                let (_, read) = base.apply(|tx| tx.query_row("SELECT 1", [], |_| Ok(())))?;
+                for same in [&base, &read, &base.fork()?.into_snapshot()?] {
+                    assert!(same.export_bytes() == image, "{what}: other bytes than the image");
+                }
+
+                for sql in writes {
+                    let twin = stock_on(&padded)?;
+                    let expected = twin.execute_batch(sql).map_err(|error| error.to_string());
+                    let fork = base.fork()?;
+                    let on_fork = fork.conn().execute_batch(sql).map_err(|e| e.to_string());
+                    assert_eq!(on_fork, expected, "{what}: {sql}");
+                    if expected.is_err() {
+                        continue;
+                    }
+                    let mut begun = base.begin()?;
+                    begun.conn().expect("it is open").execute_batch(sql)?;
+                    let from_fork = fork.snapshot()?;
+                    assert!(from_fork.ptr_eq(&fork.snapshot()?), "{what}: {sql}: two versions");
+                    let made =
+                        [from_fork, base.apply(|tx| tx.execute_batch(sql))?.1, begun.commit()?];
+                    let content = all_of(&twin);
+                    for after in &made {
+                        let bytes = after.export_bytes();
+                        assert_eq!(bytes.len() % page_size, 0, "{what}: {sql}");
+                        assert_eq!(after.size_bytes(), bytes.len() as u64);
+                        assert_eq!(stock_says(&bytes)?, (page_size as u32, after.size_bytes()));
+                        let again = Db::import_bytes(&bytes, Options::default())?.head();
+                        assert!(
+                            again.read(|conn| Ok(all_of(conn)))? == content,
+                            "{what}: {sql}: imported again"
+                        );
+                        assert!(
+                            after.read(|conn| Ok(all_of(conn)))? == content,
+                            "{what}: {sql}: the snapshot"
+                        );
+                        assert!(all_of(&stock_on(&bytes)?) == content, "{what}: {sql}: exported");
+                    }
+                    // And the next write starts from there.
+                    let (_, next) =
+                        made[1].apply(|tx| tx.execute_batch("PRAGMA user_version = 6"))?;
+                    Db::import_bytes(&next.export_bytes(), Options::default())?;
+                    grown += 1;
+                    let ok = Ok(vec![vec![Value::Text("ok".to_owned())]]);
+                    if content.last() == Some(&ok) {
+                        sound += 1;
+                    } else {
+                        damaged += 1;
+                    }
+                }
+                assert!(base.export_bytes() == image, "{what}: the base was written to");
+            }
+        }
+    }
+    assert!(sound > 100 && damaged > 50, "{grown}: {sound} sound and {damaged} damaged");
+    Ok(())
+}
+
+/// What makes the last page whole is no page of the tree: it is room that
+/// reads as zeros, however large SQLite's page is.
+#[test]
+fn the_end_of_a_last_page_takes_no_memory() -> Result<(), Error> {
+    let mut stock = Connection::open_in_memory()?;
+    stock.execute_batch("PRAGMA page_size=65536; CREATE TABLE t(v); CREATE TABLE u(v);")?;
+    let mut image = stock.serialize("main")?.to_vec();
+    let whole = image.len() as u64;
+    image[28..32].fill(0);
+    image.truncate(2 * 65_536 + 1);
+    let base = Db::import_bytes(&image, Options::default())?.head();
+    let fork = base.fork()?;
+    fork.conn().execute_batch("PRAGMA user_version = 5")?;
+    let before = fork.stats().unique_pages;
+    let after = fork.snapshot()?;
+    assert_eq!((base.size_bytes(), after.size_bytes()), (2 * 65_536 + 1, whole));
+    // The first page of SQLite's was written, which is sixteen of these.
+    assert_eq!((before, after.pages_not_shared_with(&base)), (16, 16));
+    drop(after);
+    assert_eq!(fork.stats().unique_pages, before);
+    Ok(())
+}
+
 /// What stock SQLite says of an image: the size of a page, and the bytes
 /// of all the pages.
 fn stock_says(image: &[u8]) -> rusqlite::Result<(u32, u64)> {
@@ -1606,6 +1755,13 @@ fn the_size_in_bytes_and_the_page_size_are_those_stock_sqlite_gives() -> Result<
         assert_eq!(head.size_bytes(), two_pages + 100);
         assert_eq!(head.export_bytes().len() as u64, two_pages + 100);
         assert_eq!(head.sqlite_page_size()?, Some(page_size));
+        // Also in a snapshot of a fork, and an import takes what a write to
+        // such a database gives.
+        assert!(head.fork()?.into_snapshot()?.export_bytes() == longer);
+        let (_, written) = head.apply(|tx| tx.execute(grow, []))?;
+        let again = Db::import_bytes(&written.export_bytes(), Options::default())?.head();
+        assert_eq!(again.read(count)?, 1);
+        again.read(integrity_ok)?;
     }
     Ok(())
 }

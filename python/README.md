@@ -61,7 +61,8 @@ is the exact length of the database, that of `to_bytes()`, and
 `sqlite_page_size` the size in bytes SQLite gave its pages. It is `None` for
 a database nothing was written to, and raises `InvalidImageError` when the
 header gives a size SQLite does not take, as that of a damaged file that was
-loaded can. The Rust crate does not count the last two as part of its stable
+loaded can. An old file that ends inside its last page is loaded as long as it
+is, and has that page whole after the first write. The Rust crate does not count the last two as part of its stable
 API yet.
 
 A snapshot belongs to the database it came from: it runs its SQL on that

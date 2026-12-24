@@ -904,26 +904,49 @@ const LEFT_IN_WAL: &str = "this database was put in WAL mode, in which nothing c
      back. If the backup API copied it from a database in WAL mode, run `PRAGMA \
      journal_mode=DELETE` on that one and copy it into a new fork";
 
+/// The length a file of `held` bytes has to be given, when it ends inside
+/// the last page its header counts.
+///
+/// An import takes such a file while the header has no count that SQLite goes
+/// by. The first transaction that writes puts one there, and SQLite leaves the
+/// end where it was, unless it writes the last page too. A file that lacks a
+/// whole page is another matter, and one that SQLite does not open.
+fn whole_length(header: &[u8], held: u64) -> Option<u64> {
+    let said = length_in_header(header)?;
+    let page = u64::from(page_size_in_header(*header.get(16..)?.first_chunk()?)?);
+    let missing = said.checked_sub(held)?;
+    (missing > 0 && missing < page).then_some(said)
+}
+
 /// What `file` holds, to make a snapshot of. Every version that SQLite wrote
 /// comes through here before anyone is given it.
+///
+/// Where the file ends inside its last page the snapshot has the rest of the
+/// page, which is zeros: SQLite reads them so. They are a hole in the tree and
+/// take no memory. The tree gets no level for them, as each ends where a page
+/// of SQLite's does, so two snapshots of one state still share their root. The
+/// file itself stays as SQLite left it.
 ///
 /// Fails when the header shows that SQLite could not open the snapshot. It
 /// is looked at as [`check_image`] looks at that of an image. A header that
 /// is sound is no promise about the pages after it: a rollback without a
 /// journal can leave any of them as the transaction wrote them.
 fn frozen(file: &ForkFile) -> Result<PageTable, Error> {
-    let table = file.table.lock().clone();
+    let mut table = file.table.lock().clone();
     // Nothing was written yet, so there is no header to look at.
     if table.size() == 0 {
         return Ok(table);
     }
-    let mut header = [0; 20];
+    let mut header = [0; 100];
     table.read_at(0, &mut header);
     if !header.starts_with(SQLITE_MAGIC) {
         return Err(Error::InvalidImage(NO_HEADER));
     }
     if is_wal(&header) {
         return Err(Error::InvalidImage(LEFT_IN_WAL));
+    }
+    if let Some(whole) = whole_length(&header, table.size()) {
+        table.truncate(whole).map_err(|_| Error::TooLarge)?;
     }
     Ok(table)
 }
@@ -1587,6 +1610,13 @@ impl Db {
     /// or is still being written. That is the one check of the content made
     /// here. Any other damage loads, and is SQLite's to report when the
     /// database is read; `PRAGMA integrity_check` looks for it.
+    ///
+    /// An old file can have no length in its header that SQLite goes by, and
+    /// is taken as long as it is. If it ends inside its last page SQLite reads
+    /// the rest of that page as zeros. The head has the bytes of the image and
+    /// no more, and so does [`Snapshot::export_bytes`]. The first write gives
+    /// the header a length, and the snapshot after it has the last page whole,
+    /// with those zeros.
     pub fn import_bytes(image: &[u8], opts: Options) -> Result<Db, Error> {
         check_image(image)?;
         let table = PageTable::from_bytes(image).map_err(|_| Error::TooLarge)?;
@@ -2201,7 +2231,8 @@ impl Snapshot {
     /// A database SQLite wrote is as long as its pages, `PRAGMA page_count`
     /// times `PRAGMA page_size`. An imported image can be longer, and can
     /// end inside its last page when its header has no count of pages that
-    /// SQLite goes by. What counts here is the bytes there are.
+    /// SQLite goes by. What counts here is the bytes there are. A snapshot of
+    /// what was written to such an image has its last page whole.
     ///
     /// Not part of the stable API.
     #[doc(hidden)]
