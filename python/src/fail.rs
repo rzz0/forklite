@@ -1,6 +1,6 @@
 //! What can go wrong, and the Python exception each failure becomes.
 
-use forklite::rusqlite;
+use forklite::rusqlite::{self, ffi};
 use pyo3::create_exception;
 use pyo3::exceptions::{PyException, PyValueError};
 use pyo3::prelude::*;
@@ -54,6 +54,22 @@ pub(crate) enum Fail {
     Limit(String),
 }
 
+impl Fail {
+    /// Whether the policy refused the statement. One that calls a function
+    /// the policy refuses fails with the code of a misspelt one, and only
+    /// the message, which begins with these words, tells the two apart.
+    pub(crate) fn is_refusal(&self) -> bool {
+        let Fail::Lib(forklite::Error::Sqlite(e)) = self else {
+            return false;
+        };
+        match extended_code(e).map(|code| code & PRIMARY) {
+            Some(ffi::SQLITE_AUTH) => true,
+            Some(ffi::SQLITE_ERROR) => e.to_string().starts_with("not authorized to use function"),
+            _ => false,
+        }
+    }
+}
+
 impl From<forklite::Error> for Fail {
     fn from(e: forklite::Error) -> Self {
         Fail::Lib(e)
@@ -90,6 +106,18 @@ impl From<Fail> for PyErr {
 /// extends.
 const PRIMARY: i32 = 0xff;
 
+/// The extended result code of an error SQLite reported.
+fn extended_code(e: &rusqlite::Error) -> Option<i32> {
+    // The two shapes in which `rusqlite` hands over what SQLite reported:
+    // the second is an error of the SQL text, with where in the text it is.
+    match e {
+        rusqlite::Error::SqliteFailure(error, _) | rusqlite::Error::SqlInputError { error, .. } => {
+            Some(error.extended_code.get())
+        }
+        _ => None,
+    }
+}
+
 /// A `SqliteError` with the two codes SQLite gave, so that a program can
 /// tell a statement its policy refused (`SQLITE_AUTH`) from one out of time
 /// (`SQLITE_INTERRUPT`) and one over its quota (`SQLITE_FULL`) without
@@ -97,13 +125,8 @@ const PRIMARY: i32 = 0xff;
 /// second statement in it, has neither, and keeps the `None` of the class.
 fn sqlite_error(e: &rusqlite::Error) -> PyErr {
     let err = SqliteError::new_err(e.to_string());
-    // The two shapes in which `rusqlite` hands over what SQLite reported:
-    // the second is an error of the SQL text, with where in the text it is.
-    let extended = match e {
-        rusqlite::Error::SqliteFailure(error, _) | rusqlite::Error::SqlInputError { error, .. } => {
-            error.extended_code.get()
-        }
-        _ => return err,
+    let Some(extended) = extended_code(e) else {
+        return err;
     };
     let coded = Python::attach(|py| {
         let value = err.value(py);

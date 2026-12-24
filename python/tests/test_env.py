@@ -10,6 +10,7 @@ The twin runs the SQLite that Python ships, which is not the version this
 package bundles. So outcomes and contents are compared, never error text.
 """
 
+import dis
 import gc
 import inspect
 import queue
@@ -1465,6 +1466,80 @@ def test_the_seconds_are_those_inside_the_calls():
         episode.sql(TOO_LONG)
     outside = time.perf_counter() - began
     assert 0.19 <= episode.stats()["sql_seconds"] - first <= outside
+
+
+class Interrupted:
+    """One call of `sql` with an interrupt at the `place`-th of the steps
+    where Python can raise one: after a call, as a function begins and as a
+    loop goes round. The trace raises it there, whatever the time is."""
+
+    STEPS = ("CALL", "RESUME", "JUMP_BACKWARD", "POP_JUMP_B", "BEFORE_WITH", "WITH_EXCEPT_START")
+
+    def __init__(self, episode, place):
+        self.episode, self.left = episode, place
+        self.takes = self.asked = False
+
+    def trace(self, frame, event, _arg):
+        if frame.f_code is not Episode.sql.__code__:
+            return None
+        frame.f_trace_opcodes = True
+        if event == "opcode":
+            # Before a step: what counts is the one that was made.
+            if self.takes:
+                self.left -= 1
+                if self.left == 0:
+                    raise KeyboardInterrupt
+            step = dis.opname[frame.f_code.co_code[frame.f_lasti]]
+            self.takes = step.startswith(self.STEPS)
+        return self.trace
+
+    def profile(self, _frame, event, arg):
+        if event == "c_call" and arg.__name__ == "query":
+            self.asked = True
+
+    def sql(self, statement):
+        """What the call raised, or `None`."""
+        sys.setprofile(self.profile)
+        sys.settrace(self.trace)
+        try:
+            self.episode.sql(statement)
+        except BaseException as error:
+            return error
+        finally:
+            sys.settrace(None)
+            sys.setprofile(None)
+        return None
+
+
+@pytest.mark.parametrize(
+    ("statement", "refused"),
+    [("UPDATE t0 SET v = v + 1 RETURNING v", 0), ("SELEC", 0), ("DROP TABLE t0", 1)],
+)
+def test_an_interrupt_leaves_the_episode_where_it_was_and_the_counts_right(statement, refused):
+    episode = Environment.loads(IMAGE).episode()
+    episode.sql("UPDATE t0 SET v = 0")
+    here = episode.checkpoint()
+    ran, no = counts(episode)
+    # Once with no interrupt: Python 3.12 can trace no step the first time.
+    Interrupted(episode.branch(), 0).sql(statement)
+    place, asked = 0, set()
+    while True:
+        place += 1
+        call = Interrupted(episode, place)
+        error = call.sql(statement)
+        # The interrupt is counted like any other end: once, if SQLite had
+        # the statement, and as a refusal, if it was one.
+        ran, no = ran + call.asked, no + call.asked * refused
+        assert counts(episode) == (ran, no), place
+        if call.left > 0:
+            break
+        assert type(error) is KeyboardInterrupt, place
+        assert episode.checkpoint().same_as(here), place
+        asked.add(call.asked)
+    # There were such places before SQLite had the statement and after it,
+    # and with no interrupt the call is as any other.
+    assert asked == {False, True} and place > 5
+    assert episode.checkpoint().same_as(here) == (error is not None)
 
 
 def test_a_branch_starts_at_zero_and_going_back_keeps_what_was_done():
