@@ -444,7 +444,7 @@ class Environment:
         def wait():
             """Waits for a token, for a moment, and returns how many came."""
             try:
-                over.get(timeout=_MOMENT)
+                _get(over, _MOMENT)
             except Empty:
                 ask_again()
                 return 0
@@ -528,7 +528,7 @@ class Environment:
                 while True:
                     alive = thread.is_alive()
                     try:
-                        told.get(timeout=_MOMENT if alive else 0)
+                        _get(told, _MOMENT if alive else 0)
                         return
                     except Empty:
                         if not alive:
@@ -623,6 +623,21 @@ def _read(which, path, **options):
     except (OSError, Error) as error:
         error.args = (f"the {which}, {os.fspath(path)!r}: {error}",)
         raise
+
+
+def _get(queue, seconds):
+    """The next item of a queue that this thread alone takes from. Raises
+    `Empty` if none comes in that time."""
+    # For Python 3.11 and 3.12, whose `SimpleQueue.get` computes the time it has
+    # left again as it begins, and waits without end if none is left by then. It
+    # does not once a `get` has found the queue empty, so one is made first. A
+    # signal whose handler raises nothing makes it compute the time again too:
+    # one near the end of the wait can still leave it without an end.
+    try:
+        return queue.get(False)
+    except Empty:
+        pass
+    return queue.get(timeout=seconds)
 
 
 def _outcome(task, episode, item, keep_exceptions):
