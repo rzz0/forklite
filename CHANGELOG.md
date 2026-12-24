@@ -188,6 +188,12 @@ moving to a new major version of `rusqlite` counts as a breaking change.
   only exported the snapshot of such a copy, for stock SQLite to read, has to
   take the source out of WAL mode first. Other damage that a rollback without
   a journal does is still not noticed: see `Fork::snapshot`.
+- An imported image that ends inside its last page, and whose header has no
+  length SQLite goes by, as that of an old file, can be exported and imported
+  again after a write. The write gives the header a length, and the snapshot
+  now has the rest of the page, as the zeros SQLite reads there. The export
+  used to be shorter than its header says, which an import refuses. Until
+  something is written the export is the image as it was, byte for byte.
 - `Snapshot::export_file` copies the database to the file 256 KiB at a time.
   It built the whole image in memory and then wrote it, so an export took as
   much memory again as the database has. The file is the same.

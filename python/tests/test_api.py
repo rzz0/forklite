@@ -182,6 +182,22 @@ def test_the_size_in_bytes_and_the_page_size_are_those_sqlite_gives(page_size):
     stock.close()
 
 
+@pytest.mark.parametrize("page_size", [512, 4096, 65536])
+def test_a_file_that_ends_inside_its_last_page_is_whole_after_a_write(page_size):
+    stock = sqlite3.connect(":memory:")
+    stock.executescript(f"PRAGMA page_size={page_size}; CREATE TABLE u(v); CREATE TABLE t(v);")
+    data = bytearray(stock.serialize())
+    stock.close()
+    # No count of pages, as in a file of a SQLite older than 3.7.0.
+    data[28:32] = bytes(4)
+    short = bytes(data[: -page_size + 100])
+    base = forklite.loads(short).head
+    assert base.to_bytes() == short
+    after = base.execute("INSERT INTO u VALUES (7)")
+    assert (base.size_bytes, after.size_bytes) == (len(short), len(data))
+    assert forklite.loads(after.to_bytes()).head.query("SELECT v FROM u") == [(7,)]
+
+
 def test_a_vacuum_to_another_page_size_is_seen(db):
     base = db.head
     before = (base.size_bytes, base.sqlite_page_size)
