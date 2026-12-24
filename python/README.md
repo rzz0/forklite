@@ -1037,6 +1037,44 @@ def test_rename(forklite_fork):
 id of the test with its parameters. The failures kept of a suite with personal
 data are personal data.
 
+#### Opening a kept failure again
+
+Any process can open the two files. They are read into memory and stay as they
+are:
+
+<!-- example: open-a-kept-failure -->
+```python
+import forklite
+from forklite.env import Environment
+
+kept = "kept/test_users_py_test_rename"   # a directory the end of the run named
+before = forklite.load(f"{kept}/before.db").head
+after = forklite.load(f"{kept}/after.db").head
+changes = before.diff(after)              # what the test had committed
+
+with before.fork() as db:                 # from where the test began, on a fork
+    db.execute("UPDATE users SET name = 'Ada' WHERE id = 1")
+    tried = before.diff(db.snapshot())
+
+env = Environment.load(f"{kept}/before.db")
+episode = env.episode()                   # or from there, for SQL nobody read
+episode.sql("UPDATE users SET name = 'Grace' WHERE id = 1")
+other = episode.diff()
+```
+
+- **It is a database and not the run.** This does not run the test again as it
+  ran: its inputs, the order of the tests, the clock and what its code spoke to
+  are not in the files.
+- **They are two databases** and share no page, so `diff` reads every table and
+  is held to the smaller of [their limits](#what-differs-between-two-snapshots).
+- **No option is in them**, and no setting of the fork the test had, such as
+  `PRAGMA foreign_keys = OFF`. Give them again. The two loads differ in their
+  defaults: `Environment.load` holds SQL to the policy `"dml"`, a deadline and a
+  quota, and `forklite.load` to `"dml_ddl"` alone.
+- **To go on from where the test ended**, with the diff from where it began,
+  `Environment.restore(f"{kept}/after.db", f"{kept}/before.db")` is
+  [an episode there](#a-state-and-the-base-it-had).
+
 ### Property tests with Hypothesis
 
 [Hypothesis](https://hypothesis.readthedocs.io) runs a test many times, and
