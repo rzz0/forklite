@@ -7,6 +7,7 @@ for two to have the same, and for one to be run by no test here.
 
 import ast
 import hashlib
+import inspect
 import re
 import sqlite3
 import subprocess
@@ -20,6 +21,7 @@ import pytest
 import forklite
 import forklite.catalog
 import forklite.env
+import forklite.testing
 
 README = Path(__file__).resolve().parent.parent / "README.md"
 
@@ -123,6 +125,63 @@ def test_the_example_of_the_catalog_runs(tmp_path, monkeypatch):
         for member in vars(cls):
             if not member.startswith("_"):
                 assert f"`{member}`" in text or f"`{member}(" in text, member
+
+
+def test_the_example_of_the_changes_runs(tmp_path, monkeypatch):
+    names = ran("changes", tmp_path, monkeypatch)
+    changes, before = names["changes"], names["before"]
+    # It says all that changed, and with one row more it fails.
+    assert changes.no_other() == ()
+    assert changes.diff.tables[0].deleted == ((2,),)
+    after = names["tx"].snapshot
+    more = forklite.testing.Changes(before, after.execute("INSERT INTO users VALUES (9, 'x')"))
+    for call in (
+        lambda: more.updated("users", {"id": 1}),
+        lambda: more.deleted("users", {"id": 2}),
+        lambda: more.schema_added("index", "by_name"),
+    ):
+        call()
+    with pytest.raises(AssertionError, match="rowid=9"):
+        more.no_other()
+
+    # The queries the text gives for the rest.
+    text = " ".join(README.read_text(encoding="utf-8").split())
+    empty = "SELECT count(*) FROM users"
+    index = "SELECT count(*) FROM sqlite_schema WHERE type = 'index' AND name = 'by_name'"
+    keys, whole = "PRAGMA foreign_key_check", "PRAGMA integrity_check"
+    assert all(f"`{sql}`" in text for sql in (empty, index, keys, whole, "PRAGMA user_version"))
+    assert (before.query(empty), after.query(empty)) == ([(3,)], [(2,)])
+    assert (before.query(index), after.query(index)) == ([(0,)], [(1,)])
+    with after.fork() as fork:
+        fork.executescript(
+            "PRAGMA foreign_keys = OFF; CREATE TABLE posts(author REFERENCES users);"
+            "INSERT INTO posts VALUES (1), (2);"
+        )
+        broken = fork.snapshot()
+    assert after.query(keys) == [] and len(broken.query(keys)) == 1
+    for policy in ("read_only", "dml", "dml_ddl"):
+        held = forklite.loads(broken.to_bytes(), policy=policy).head
+        assert len(held.query(keys)) == 1 and held.query("PRAGMA user_version") == [(0,)]
+        with pytest.raises(forklite.SqliteError, match="not authorized"):
+            held.query(whole)
+        with held.fork() as fork:
+            assert fork.query(whole) == [("ok",)]
+    assert forklite.loads(broken.to_bytes(), policy="trusted").head.query(whole) == [("ok",)]
+
+
+def test_the_section_on_the_changes_writes_each_call_as_it_is():
+    text = README.read_text(encoding="utf-8")
+    section = text.split("## Checking what changed")[1].split("\n## ")[0]
+    for name in forklite.testing.__all__:
+        assert f"`{name}`" in section or f"`{name}(" in section, name
+    changes = forklite.testing.Changes
+    assert f"`Changes{inspect.signature(changes)}`" in section
+    for member, call in vars(changes).items():
+        if callable(call) and not member.startswith("_"):
+            of = str(inspect.signature(call)).replace("(self, ", "(").replace("(self)", "()")
+            assert f"`{member}{of}`" in section, member
+        elif not member.startswith("_"):
+            assert f"`{member}`" in section, member
 
 
 def test_the_example_of_the_episodes_runs(tmp_path, monkeypatch):

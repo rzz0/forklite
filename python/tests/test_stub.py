@@ -9,6 +9,7 @@ import pytest
 import forklite
 import forklite.catalog
 import forklite.env
+import forklite.testing
 
 # Dunder methods the stub has to describe. The rest are Python's own.
 DESCRIBED = {"__enter__", "__exit__"}
@@ -29,6 +30,7 @@ MODULES = {
     ),
     "forklite.catalog": (forklite.catalog, "catalog.pyi", set(), 7, 0),
     "forklite.env": (forklite.env, "env.pyi", {"T", "Item", "Policy", "Stats"}, 10, 0),
+    "forklite.testing": (forklite.testing, "testing.pyi", {"Value", "Values", "Kind"}, 6, 0),
 }
 EACH = pytest.mark.parametrize("name", MODULES)
 
@@ -101,7 +103,7 @@ def test_every_module_of_the_package_has_a_stub():
     modules = {name for name in files if name.endswith(".py")}
     # But one that is private, which no program is to import.
     modules.remove("_writer.py")
-    assert modules == {"__init__.py", "env.py"}
+    assert modules == {"__init__.py", "env.py", "testing.py"}
     assert {name + "i" for name in modules} <= files
     stubs = {name + "i" for name in modules} | {"catalog.pyi"}
     assert {file for _, file, _, _, _ in MODULES.values()} == stubs

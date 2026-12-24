@@ -913,6 +913,111 @@ and the interpreter lock is released while SQLite runs. A `Transaction` and a
 `Fork` can be passed between threads too; each lets one thread in at a time.
 A database lives in one process; another process has to load its own.
 
+## Checking what changed: `forklite.testing`
+
+A test says which rows it expects to have changed, and that no other did:
+
+<!-- example: changes -->
+```python
+import forklite
+from forklite.testing import Changes
+
+before = forklite.load("app.db").head
+with before.begin() as tx:            # what is tested
+    tx.execute("UPDATE users SET name = 'Ada' WHERE id = 1")
+    tx.execute("DELETE FROM users WHERE name = 'Grace'")
+    tx.execute("CREATE INDEX by_name ON users(name)")
+
+changes = Changes(before, tx.snapshot)
+changes.updated("users", {"id": 1}, was={"name": "Augusta"}, now={"name": "Ada"})
+changes.deleted("users", {"name": "Grace"})
+changes.schema_added("index", "by_name")
+changes.no_other()                    # fails if another row differs
+```
+
+`Changes(before, after, *, accept=(), count_sqlite=False)` makes the whole
+[diff](#what-differs-between-two-snapshots) of two snapshots, which reads
+every table unless they share every page, and keeps it as `diff`.
+
+| Call | It holds when |
+|---|---|
+| `inserted(table, where, *, now=None)` | one row that was inserted is the one `where` names |
+| `updated(table, where, *, was=None, now=None, also=())` | the same of a row that was updated |
+| `deleted(table, where, *, was=None)` | the same of a row that was deleted |
+| `schema_added(kind, name)`, `schema_removed(kind, name)` | the schema has, or had, such a `"table"`, `"index"`, `"view"` or `"trigger"`. One whose statement changed is both |
+| `no_other()` | no row and no row of the schema differs that no call named, in the tables of the application, and no row that `updated` named changed in a column it did not name. It returns the names of the tables SQLite keeps for itself that differ |
+
+`where`, `was` and `now` map columns to values. `was` is what `before` has and
+`now` what `after` has, in every call. `where` goes by the row as `after` has
+it, and for a deleted row as `before` has it. Any column can name a row, and so
+can the rowid, under the name in `TableDiff.key`: `{"rowid": 7}`. A query has
+the rowid of a row that is there: `SELECT rowid FROM orders WHERE code = 'e'`.
+
+If a row that `updated` named changed in a column that is not in `where`, `was`
+or `now`, `no_other` fails and says from what to what. `also=("changed_at",)`
+names columns that may have changed to a value the test does not know, and need
+not have. Nobody looks at those. **A column of an inserted row that no call
+names is not checked.**
+
+**A call ends in one of three ways.**
+
+- It holds, returns, and the row is accounted for. A row can be named once: of
+  two calls for one row the second fails.
+- It does not hold, and raises `AssertionError` with what was asked for and
+  what was found, long values and long lists cut.
+- It could not be evaluated, and raises `NotEvaluatedError`, which is a
+  `forklite.Error` and no `AssertionError`: `where` fits more than one row, or
+  the table was not compared. An error of SQLite or a limit of the database is
+  raised as it is: by `Changes(...)`, which makes the diff, and by a call that
+  reads more. Old values are read from `before` for `was`, for `where` of a
+  deleted row and by `no_other`, and the names of the columns, a row for each,
+  for any call on a table with no row that differs.
+
+A `Changes` is for one thread at a time.
+
+A table or a column that is not there, `NaN`, which SQLite stores as NULL, and
+an integer of more than 64 bits raise `ValueError`. `True` raises `TypeError`:
+write `1`. Values are compared as a diff compares them, and as SQLite stored
+them: `1` is not `1.0`, `"5"` in an `INTEGER` column is `5`, and `0.0` is `-0.0`.
+
+**A table that was not compared** makes `no_other` raise `NotEvaluatedError`
+with the reason, unless `accept` names the table. The rows of a table in
+`accept` are left out, compared or not; its row of the schema is not. With a
+virtual table go the shadow tables that `diff_coverage` says are its, rows and
+schema.
+
+**In a migration** a table whose `CREATE TABLE` statement changed has no rows
+to expect, since a diff gives it whole as inserted. Name it in `accept`, and
+its two statements with `schema_removed` and `schema_added`. The other tables
+are still checked, and the rows of this one are for a query on each snapshot. A
+table that was dropped is accepted too, and named with `schema_removed`.
+
+**What SQLite keeps for itself**, such as `sqlite_sequence`, is left out, and
+so is the index it makes for a `UNIQUE` column of a table that is new or gone.
+After an insert into an `AUTOINCREMENT` table that was deleted again `no_other`
+returns `("sqlite_sequence",)`: the rows are the same, and the next id is not.
+`count_sqlite=True` holds these to what the others are held to.
+
+**A diff compares two states**, and not what ran between them:
+
+- What a trigger writes and what a foreign key cascades to are changes too, in
+  their own tables.
+- An `UPDATE` to the values that were there is no change.
+- A row that was deleted and written again, as `INSERT OR REPLACE` does, is the
+  same row if `TableDiff.key` has the same values for it. As it was it is no
+  change, and with another value it was updated. So it is with an `INTEGER
+  PRIMARY KEY` and in a table `WITHOUT ROWID`. In any other table it can get
+  another rowid, and then one row was deleted and one inserted.
+- No diff compares `user_version`, `application_id` and the rest that
+  `before.diff_coverage(after).outside` lists. Read those two with a query,
+  `PRAGMA user_version`.
+
+For the rest a query is enough: `SELECT count(*) FROM users` for a table that
+is to be empty, `SELECT count(*) FROM sqlite_schema WHERE type = 'index' AND
+name = 'by_name'` for an index, and `PRAGMA foreign_key_check`, which returns a
+row for each key that leads nowhere. `PRAGMA integrity_check` runs on a `Fork`:
+every policy but `"trusted"` refuses it.
+
 ## A catalog of images: `forklite.catalog`
 
 A directory in which snapshots are saved under a name and found again, by this
