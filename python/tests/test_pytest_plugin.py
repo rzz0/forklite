@@ -431,7 +431,11 @@ def test_a_failure_that_was_written_is_kept_whatever_came_after(tmp_path):
     keeper = _Keeper(tmp_path)
     keeper._writer = Interrupted()
     keeper._keep("test", (BASE, BASE, None))
-    assert (keeper._kept, keeper._not_kept) == ([("test", str(tmp_path / "test"))], [])
+    assert keeper._ends == {
+        "kept": [("test", str(tmp_path / "test"))],
+        "not kept": [],
+        "left out": [],
+    }
 
 
 def test_with_no_directory_of_pytest_one_is_asked_for(pytester):
