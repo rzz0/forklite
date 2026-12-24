@@ -98,7 +98,11 @@ def run_to_its_end(code, names):
 @pytest.fixture
 def swept():
     """For a test that reads the counts of `stats()`, which are of the process:
-    what the tests before it left is gone, and does not go in the middle."""
+    what the tests before it left is gone, and does not go in the middle.
+
+    After a test that failed Python has its traceback, with all that its frames
+    hold, until pytest calls the next test, which is after this."""
+    sys.last_exc = sys.last_value = sys.last_traceback = None
     gc.collect()
 
 
@@ -543,15 +547,16 @@ print((said(changes), said(tried), said(other), said(restored.diff()), env.datab
 
 def test_a_kept_failure_is_opened_again_by_another_process(pytester, swept):
     # The database is what makes the test of the README fail. The number in the
-    # log is another one if a change does not start from where the test began.
+    # log is another one if a change does not start from where the test began,
+    # and the text beside it is another one in each run.
     with closing(sqlite3.connect(pytester.path / "app.db")) as stock:
         stock.executescript(
             "CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT);"
             "CREATE TABLE posts(author REFERENCES users);"
-            "CREATE TABLE log(line);"
+            "CREATE TABLE log(line, run);"
             "CREATE TRIGGER shouts AFTER UPDATE ON users BEGIN"
             " UPDATE users SET name = upper(name) WHERE id = new.id;"
-            " INSERT INTO log SELECT count(*) FROM log; END;"
+            " INSERT INTO log SELECT count(*), hex(randomblob(16)) FROM log; END;"
             "INSERT INTO users VALUES (1, 'Augusta'), (2, 'Edsger');"
         )
     pytester.makeconftest(example("a-pytest-plugin"))
@@ -582,9 +587,15 @@ def test_orphan(forklite_fork):
     assert done.returncode == 0, done.stdout + done.stderr
     changes, tried, other, restored, policy = ast.literal_eval(done.stdout)
     # The row as the test left it. The same statement does the same from there.
-    logged = ("log", (), [(0,)], [])
-    assert changes == tried == restored == [logged, ("users", (), [], [(1, "ADA")])]
-    assert other == [logged, ("users", (), [], [(1, "GRACE")])]
+    assert changes == restored
+    runs = set()
+    for found, name in (changes, "ADA"), (tried, "ADA"), (other, "GRACE"):
+        ((_, _, ((line, run),), _), _) = found
+        assert found == [("log", (), [(0, run)], []), ("users", (), [], [(1, name)])]
+        assert line == 0
+        runs.add(run)
+    # Three runs of a statement: that of the test, on the fork and in the episode.
+    assert len(runs) == 3
     assert policy == "dml"
     assert {path: path.read_bytes() for path in kept.rglob("*") if path.is_file()} == files
 
@@ -606,14 +617,22 @@ def dump_of(snapshot, path):
 
 class Made:
     """A plugin of pytest that keeps the snapshots the fixtures give, and what
-    each has when it is made."""
+    each has when it is made. With `by_name` the tests run in that order, and
+    not in the one pytest gives them for their `params`."""
 
     def __init__(self, path):
-        self.path, self.states = path, []
+        self.path, self.states, self.options, self.by_name = path, [], set(), False
+
+    @pytest.hookimpl(trylast=True)
+    def pytest_collection_modifyitems(self, items):
+        if self.by_name:
+            items.sort(key=lambda item: item.name)
 
     @pytest.hookimpl(wrapper=True)
     def pytest_fixture_setup(self, fixturedef):
         value = yield
+        if isinstance(value, forklite.Database):
+            self.options.add((value.deadline, value.policy, value.quota_pages))
         if isinstance(value, forklite.Snapshot):
             self.states.append((fixturedef.argname, value, dump_of(value, self.path)))
         return value
@@ -647,6 +666,8 @@ def test_states_made_from_other_states(pytester, swept):
     # The two of the README and two of each of these, for one order and for three.
     result.assert_outcomes(passed=2 * 2 + 2 * (1 + 1 + 2 + 2))
     assert sorted(name for name, _, _ in made.states) == sorted(names + names[2:])
+    assert said("with, here a deadline and the policy `\"dml_ddl\"`.")
+    assert made.options == {(5.0, "dml_ddl", None)}
 
     # Each has what a stock database has at that step, also after the tests.
     twin = {}
@@ -676,6 +697,15 @@ def test_states_made_from_other_states(pytester, swept):
     result = pytester.runpytest_inprocess("-p", "no:cacheprovider", *asks, plugins=[made])
     result.assert_outcomes(passed=1, deselected=15)
     assert [name for name, _, _ in made.states] == names[:2]
+
+    # Each test for one order and for three, in turns: there and back again.
+    made.states.clear()
+    made.by_name = True
+    asks = ("-k", "cleanup or refund")
+    result = pytester.runpytest_inprocess("-p", "no:cacheprovider", *asks, plugins=[made])
+    result.assert_outcomes(passed=4, deselected=12)
+    assert said("made again if the order of the tests goes back to its value")
+    assert [name for name, _, _ in made.states] == names[:2] + names[2:] * 4
 
 
 def test_a_state_costs_the_pages_it_does_not_share_with_its_parent(tmp_path, swept):
@@ -963,9 +993,36 @@ def test_what_a_search_can_know_of_two_nodes(swept):
     assert changes.is_empty and not changes.same_image and len(changes.tables) == 1
     touched = "SELECT * FROM orders ORDER BY id"
     assert len({tuple(node.query(touched)) for node in (one, other, cancelled)}) == 2
+    assert type(one.query(touched)) is list
     # There is no order to ship.
+    assert said("`same_as` can be true of a child and its parent, after an action")
     assert child(cancelled, actions["ship"]).same_as(cancelled)
     assert not child(cancelled, actions["order"]).same_as(cancelled)
+    # It can be false as well where nothing differs.
+    again = child(cancelled, "REPLACE INTO orders SELECT * FROM orders")
+    assert cancelled.diff(again).is_empty and not again.same_as(cancelled)
+
+
+def test_a_search_where_the_rule_holds_and_one_where_an_action_fails(swept):
+    forks, episodes = example("a-search-on-forks"), example("a-search-on-episodes")
+    cancel, order = '"UPDATE orders SET cancelled = 1"', '"INSERT INTO orders DEFAULT VALUES"'
+    assert forks.count(cancel) == forks.count(order) == 1
+
+    names = {}
+    code = forks.replace(cancel, '"UPDATE orders SET cancelled = 1 WHERE NOT shipped"')
+    run_to_its_end(code + episodes, names)
+    assert (names["found"], names["shortest"], names["found_too"]) == ([], None, [])
+    assert len(names["level"]) == 3**3
+
+    # The second order is refused: it has the key of the first.
+    names = {}
+    assert said("as a statement that fails ends this search")
+    with pytest.raises(forklite.SqliteError, match="UNIQUE"):
+        exec(forks.replace(order, '"INSERT INTO orders(id) VALUES (2)"'), names)
+    run_to_its_end(episodes, names)
+    actions = {**names["actions"], "order": ast.literal_eval(order)}
+    paths = broken_paths(actions, 3)
+    assert sorted(names["found_too"]) == sorted(path for path in paths if path.count("order") < 2)
 
 
 def test_every_example_is_run():
