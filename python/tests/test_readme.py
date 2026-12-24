@@ -525,6 +525,74 @@ def test_the_databases_of_the_tests_that_failed(pytester, swept):
     assert names == [[("Augusta",)], [("Ada",)]]
 
 
+# What another process says of the failure it opened, after the example.
+OPENED_AGAIN = """
+def said(changes):
+    assert not (changes.schema_removed or changes.schema_added)
+    return [(t.name, t.deleted, [r.values for r in t.inserted], [r.values for r in t.updated])
+            for t in changes.tables]
+
+restored = Environment.restore(f"{kept}/after.db", f"{kept}/before.db")
+print((said(changes), said(tried), said(other), said(restored.diff()), env.database.policy))
+"""
+
+
+def test_a_kept_failure_is_opened_again_by_another_process(pytester, swept):
+    # The database is what makes the test of the README fail. The number in the
+    # log is another one if a change does not start from where the test began.
+    with closing(sqlite3.connect(pytester.path / "app.db")) as stock:
+        stock.executescript(
+            "CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT);"
+            "CREATE TABLE posts(author REFERENCES users);"
+            "CREATE TABLE log(line);"
+            "CREATE TRIGGER shouts AFTER UPDATE ON users BEGIN"
+            " UPDATE users SET name = upper(name) WHERE id = new.id;"
+            " INSERT INTO log SELECT count(*) FROM log; END;"
+            "INSERT INTO users VALUES (1, 'Augusta'), (2, 'Edsger');"
+        )
+    pytester.makeconftest(example("a-pytest-plugin"))
+    orphan = "INSERT INTO posts VALUES (9)"
+    pytester.makepyfile(
+        test_users=example("a-test-of-the-plugin")
+        + f"""
+def test_orphan(forklite_fork):
+    forklite_fork.execute("PRAGMA foreign_keys = OFF")
+    forklite_fork.execute({orphan!r})
+    assert False
+"""
+    )
+    result = pytester.runpytest_inprocess("-p", "no:cacheprovider", "--forklite-keep=kept")
+    result.assert_outcomes(failed=2)
+    kept = pytester.path / "kept"
+    assert len(list(kept.iterdir())) == 2
+    files = {path: path.read_bytes() for path in kept.rglob("*") if path.is_file()}
+    assert len(files) == 6
+
+    done = subprocess.run(
+        [sys.executable, "-c", example("open-a-kept-failure") + OPENED_AGAIN],
+        cwd=pytester.path,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    changes, tried, other, restored, policy = ast.literal_eval(done.stdout)
+    # The row as the test left it. The same statement does the same from there.
+    logged = ("log", (), [(0,)], [])
+    assert changes == tried == restored == [logged, ("users", (), [], [(1, "ADA")])]
+    assert other == [logged, ("users", (), [], [(1, "GRACE")])]
+    assert policy == "dml"
+    assert {path: path.read_bytes() for path in kept.rglob("*") if path.is_file()} == files
+
+    # What the test set on its fork is not in the files.
+    (directory,) = kept.glob("*orphan")
+    database = forklite.load(directory / "after.db")
+    assert (database.policy, database.deadline, database.quota_pages) == ("dml_ddl", None, None)
+    assert database.head.query("SELECT author FROM posts") == [(9,)]
+    with database.head.fork() as fork, pytest.raises(forklite.SqliteError, match="FOREIGN KEY"):
+        fork.execute(orphan)
+
+
 USERS = [(1, "Augusta"), (2, "Grace"), (3, "Edsger")]
 
 
