@@ -1,9 +1,19 @@
-"""The example of the README runs, and does what the text beside it says."""
+"""Each example of the README runs, and does what the text beside it says.
 
+An example is found by the marker on the line above it, a comment that is not
+shown: `<!-- example: its-name -->`. It is an error for a block to have none,
+for two to have the same, and for one to be run by no test here.
+"""
+
+import ast
 import re
 import sqlite3
+import subprocess
+import sys
 import threading
 from pathlib import Path
+
+import pytest
 
 import forklite
 import forklite.env
@@ -11,10 +21,37 @@ import forklite.env
 README = Path(__file__).resolve().parent.parent / "README.md"
 
 
-def ran(number, tmp_path, monkeypatch):
-    """The names an example of the README leaves, run where `app.db` is."""
-    blocks = re.findall(r"```python\n(.*?)```", README.read_text(encoding="utf-8"), re.DOTALL)
-    assert len(blocks) == 2
+# The markers the tests of this run asked for.
+ASKED = set()
+
+
+def examples():
+    """The code of every example, by its marker. Every block is one but those
+    of shell commands."""
+    text = README.read_text(encoding="utf-8")
+    found = {}
+    fenced = r"(?:^<!-- example: (\S+) -->\n)?^ *```([^\n]*)\n(.*?)^ *```$"
+    for marker, language, code in re.findall(fenced, text, re.DOTALL | re.MULTILINE):
+        if language != "sh":
+            assert marker, f"an example has no marker on the line above it:\n{code}"
+            assert marker not in found, f"two examples have the marker {marker}"
+            found[marker] = code
+    # And no marker is left over, of a block that is gone.
+    assert sorted(re.findall(r"<!-- example: *(.*?) *-->", text)) == sorted(found)
+    return found
+
+
+def example(marker):
+    ASKED.add(marker)
+    found = examples()
+    assert marker in found, f"the README has no example with the marker {marker}"
+    return found[marker]
+
+
+def ran(marker, tmp_path, monkeypatch, **names):
+    """The names an example of the README leaves, run where `app.db` is and
+    with `names` to begin with."""
+    code = example(marker)
     stock = sqlite3.connect(tmp_path / "app.db")
     stock.executescript(
         "CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT);"
@@ -22,11 +59,11 @@ def ran(number, tmp_path, monkeypatch):
     )
     stock.close()
     monkeypatch.chdir(tmp_path)
-    names, errors = {}, []
+    errors = []
 
     def run():
         try:
-            exec(blocks[number], names)
+            exec(code, names)
         except BaseException as error:
             errors.append(error)
 
@@ -42,7 +79,7 @@ def ran(number, tmp_path, monkeypatch):
 
 
 def test_the_first_example_runs(tmp_path, monkeypatch):
-    names = ran(0, tmp_path, monkeypatch)
+    names = ran("first-look", tmp_path, monkeypatch)
 
     names_of = "SELECT name FROM users ORDER BY id"
     assert names["rows"] == [("Augusta",)]
@@ -62,7 +99,7 @@ def test_the_first_example_runs(tmp_path, monkeypatch):
 
 
 def test_the_example_of_the_episodes_runs(tmp_path, monkeypatch):
-    names = ran(1, tmp_path, monkeypatch)
+    names = ran("episodes", tmp_path, monkeypatch)
     env, episode = names["env"], names["episode"]
     assert names["names"] == [("Augusta",)]
     # The checkpoint was taken before the row went, and the diff after.
@@ -90,6 +127,101 @@ def test_the_example_of_the_episodes_runs(tmp_path, monkeypatch):
     # What the text beside the example says the database was opened with.
     db = env.database
     assert (db.policy, db.deadline, db.quota_pages) == ("dml", 30.0, 16_384)
+
+
+@pytest.mark.parametrize("marker, said", [("deadline", (2.0, None)), ("quota", (None, 16_384))])
+def test_the_example_of_an_option_runs(marker, said, tmp_path, monkeypatch):
+    # One line, which goes on from the `import` of the first example.
+    db = ran(marker, tmp_path, monkeypatch, forklite=forklite)["db"]
+    assert (db.deadline, db.quota_pages) == said
+
+
+# What another process says of the state it opened, after the example.
+OPENED = """
+import forklite
+
+db = env.database
+try:
+    episode.sql("WITH n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n LIMIT 1001) SELECT i FROM n")
+except forklite.LimitError as error:
+    limit = str(error)
+tables = [(t.name, t.deleted, [r.values for r in t.inserted], t.updated) for t in changes.tables]
+episode.reset()
+print((
+    (db.policy, db.deadline, db.quota_pages, limit),
+    notes,
+    (changes.schema_removed, changes.schema_added, tables),
+    episode.sql("SELECT body FROM notes"),
+))
+"""
+
+
+def test_a_state_kept_in_a_file_is_opened_by_another_process(tmp_path, monkeypatch):
+    opens = example("open-a-state")
+    kept = tmp_path / "state.db"
+    kept.write_bytes(b"what was there before")
+    names = ran("keep-a-state", tmp_path, monkeypatch)
+    first, episode = names["env"], names["episode"]
+    # The file that was there is replaced, by the bytes of the checkpoint.
+    assert kept.read_bytes() == episode.checkpoint().to_bytes()
+
+    done = subprocess.run(
+        [sys.executable, "-c", opens + OPENED],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    options, notes, changes, base = ast.literal_eval(done.stdout)
+    # Every option of the first environment holds in the second.
+    db = first.database
+    assert options[:3] == (db.policy, db.deadline, db.quota_pages) == ("dml_ddl", 5.0, 1_024)
+    assert "1000 rows" in options[3]
+    # It has the row that was kept, and that is its base: the diff has the row
+    # written after, and not the table that the first episode made.
+    assert notes == base == [("kept",)]
+    assert changes == ((), (), [("notes", (), [("new",)], ())])
+
+
+def test_a_kept_state_carries_no_option_no_base_and_no_checkpoint(tmp_path, monkeypatch):
+    episode = ran("keep-a-state", tmp_path, monkeypatch)["episode"]
+    env = forklite.env.Environment.load("state.db")
+    db = env.database
+    assert (db.policy, db.deadline, db.quota_pages) == ("dml", 30.0, 16_384)
+    again = env.episode()
+    assert again.diff().is_empty and not episode.diff().is_empty
+    with pytest.raises(ValueError, match="another database"):
+        again.rewind(episode.checkpoint())
+    # The old base is loaded as well to compare with it, as the text says.
+    old = forklite.env.Environment.load("app.db").base
+    assert [row.name for row in old.diff(again.checkpoint()).schema_added] == ["notes"]
+
+
+def test_the_schema_of_a_file_is_held_to_the_policy_given_at_load(tmp_path):
+    path = tmp_path / "foreign.db"
+    stock = sqlite3.connect(path)
+    stock.executescript(
+        "CREATE TABLE t(v);"
+        "CREATE VIEW counted AS SELECT total_changes() AS n;"
+        "CREATE TRIGGER counts AFTER INSERT ON t BEGIN SELECT total_changes(); END;"
+    )
+    stock.close()
+    view, trigger = "SELECT n FROM counted", "INSERT INTO t VALUES (1)"
+    episode = forklite.env.Environment.load(path).episode()
+    assert episode.sql("SELECT v FROM t") == []
+    for statement in (view, trigger):
+        with pytest.raises(forklite.SqliteError, match="not authorized"):
+            episode.sql(statement)
+    # It is the policy that refuses them, and not the file.
+    trusted = forklite.load(path, policy="trusted").head
+    assert trusted.query(view) == [(0,)]
+    assert trusted.execute(trigger).query("SELECT v FROM t") == [(1,)]
+
+
+def test_every_example_is_run():
+    # By the tests above, so this one says something in a run of the whole file.
+    assert ASKED == set(examples())
 
 
 def test_the_readme_names_every_class_and_function():
