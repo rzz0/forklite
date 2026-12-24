@@ -7,6 +7,7 @@ from importlib import resources
 import pytest
 
 import forklite
+import forklite.catalog
 import forklite.env
 
 # Dunder methods the stub has to describe. The rest are Python's own.
@@ -26,6 +27,7 @@ MODULES = {
         30,
         3,
     ),
+    "forklite.catalog": (forklite.catalog, "catalog.pyi", set(), 7, 0),
     "forklite.env": (forklite.env, "env.pyi", {"T", "Item", "Policy", "Stats"}, 10, 0),
 }
 EACH = pytest.mark.parametrize("name", MODULES)
@@ -93,10 +95,14 @@ def test_the_package_says_it_is_typed():
 
 def test_every_module_of_the_package_has_a_stub():
     files = {entry.name for entry in resources.files("forklite").iterdir()}
+    # The catalog and its stub are both there, and the rest is this.
+    for file in ("catalog.py", "catalog.pyi"):
+        files.remove(file)
     modules = {name for name in files if name.endswith(".py")}
     assert modules == {"__init__.py", "env.py"}
     assert {name + "i" for name in modules} <= files
-    assert {file for _, file, _, _, _ in MODULES.values()} == {name + "i" for name in modules}
+    stubs = {name + "i" for name in modules} | {"catalog.pyi"}
+    assert {file for _, file, _, _, _ in MODULES.values()} == stubs
 
 
 @EACH

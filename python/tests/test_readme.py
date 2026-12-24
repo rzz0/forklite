@@ -6,6 +6,7 @@ for two to have the same, and for one to be run by no test here.
 """
 
 import ast
+import hashlib
 import re
 import sqlite3
 import subprocess
@@ -16,6 +17,7 @@ from pathlib import Path
 import pytest
 
 import forklite
+import forklite.catalog
 import forklite.env
 
 README = Path(__file__).resolve().parent.parent / "README.md"
@@ -96,6 +98,29 @@ def test_the_first_example_runs(tmp_path, monkeypatch):
     assert (users.name, users.key, users.columns) == ("users", ("rowid",), ("id", "name"))
     assert (users.deleted, users.inserted) == ((), ())
     assert [(row.key, row.values) for row in users.updated] == [((1,), (1, "Ada"))]
+
+
+def test_the_example_of_the_catalog_runs(tmp_path, monkeypatch):
+    names = ran("catalog", tmp_path, monkeypatch)
+    catalog, image, db = names["catalog"], names["image"], names["db"]
+    # The second of the two is there, and nothing of the first.
+    assert catalog.names() == ["shop"]
+    assert len(list((tmp_path / "images").rglob("image.db"))) == 1
+    assert Path(image.path).read_bytes() == names["smaller"].to_bytes()
+    assert db.head.query("SELECT name FROM users") == [("Augusta",)]
+    assert (db.policy, db.deadline, db.quota_pages) == ("dml", 5.0, None)
+    with pytest.raises(FileExistsError):
+        catalog.put("shop", names["base"])
+    # As the text says to check the digest.
+    data = open(image.path, "rb").read()
+    assert hashlib.sha256(data).hexdigest() == image.sha256
+    assert forklite.loads(data).head.to_bytes() == data
+    text = README.read_text(encoding="utf-8")
+    for cls in (forklite.catalog.Catalog, forklite.catalog.Image):
+        assert f"`{cls.__name__}`" in text
+        for member in vars(cls):
+            if not member.startswith("_"):
+                assert f"`{member}`" in text or f"`{member}(" in text, member
 
 
 def test_the_example_of_the_episodes_runs(tmp_path, monkeypatch):
