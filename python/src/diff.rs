@@ -559,6 +559,8 @@ impl TableCoverage {
 
 /// What `Snapshot.diff` looks at in two snapshots and what it does not, from
 /// `Snapshot.diff_coverage`.
+// `same_on_connect` of the library is left out: this package gives no
+// database a hook, so it is always true. The README says so.
 #[pyclass(module = "forklite", frozen)]
 pub(crate) struct DiffCoverage {
     /// Whether the two are one image, byte for byte. Nothing in it is left

@@ -2543,6 +2543,178 @@ fn a_coverage_says_what_each_table_is_and_whether_a_diff_compares_it() -> Result
     Ok(())
 }
 
+/// `image` as a database of its own that has this hook.
+fn hooked(image: &[u8], on_connect: Option<&ConnectHook>) -> Result<Db, Error> {
+    let on_connect = on_connect.cloned();
+    Db::import_bytes(image, Options { on_connect, ..Options::default() })
+}
+
+#[test]
+fn a_coverage_says_whether_two_snapshots_have_one_on_connect() -> Result<(), Error> {
+    let nothing = || -> ConnectHook { Arc::new(|_| Ok(())) };
+    let (hook, equal) = (nothing(), nothing());
+    let (one, two) = (image_from(&filled(2, "x"))?, image_from(&filled(3, "x"))?);
+    for (a, b, same) in [
+        (None, None, true),
+        (Some(&hook), Some(&hook), true),
+        (Some(&hook), Some(&equal), false),
+        (Some(&hook), None, false),
+        (None, Some(&hook), false),
+    ] {
+        let (first, second) = (hooked(&one, a)?, hooked(&two, b)?);
+        let said = |first: &Snapshot, second: &Snapshot| {
+            let coverage = first.diff_coverage(second)?;
+            let tables = if coverage.same_image { &[][..] } else { &["t: application"] };
+            assert_eq!(covered(&coverage), tables);
+            Ok::<_, Error>((coverage.same_image, coverage.same_on_connect))
+        };
+        assert_eq!(said(&first.head(), &second.head())?, (false, same));
+        // Nothing is refused where it is not the same.
+        assert_eq!(told(&first.head(), &second.head())?, [("t".to_owned(), Ok([0, 1, 0]))]);
+        // The same of two snapshots of one database.
+        let (_, longer) = first.head().apply(|tx| tx.execute("INSERT INTO t(v) VALUES (3)", []))?;
+        assert_eq!(said(&first.head(), &longer)?, (false, true));
+        assert_eq!(said(&longer, &longer)?, (true, true));
+        // A head that was promoted is of the database it is the head of, and
+        // is one image with the snapshot it was.
+        second.promote(&first.head());
+        assert_eq!(said(&first.head(), &second.head())?, (true, same));
+    }
+    Ok(())
+}
+
+/// A hook that writes shows whose hook ran: a row more in the first snapshot
+/// of each call.
+#[test]
+fn a_comparison_goes_by_the_on_connect_of_its_first_database() -> Result<(), Error> {
+    let writes: ConnectHook = Arc::new(|conn| conn.execute_batch("INSERT INTO seen VALUES (1)"));
+    let image = image_from("CREATE TABLE seen(v)")?;
+    let (with, without) = (hooked(&image, Some(&writes))?.head(), hooked(&image, None)?.head());
+    for (first, second, rows) in [(&with, &without, 1), (&without, &with, 0)] {
+        let deleted = |diff: &Diff| diff.tables.iter().map(|t| t.deleted.len()).sum::<usize>();
+        assert_eq!(deleted(&first.diff(second)?), rows);
+        assert_eq!(told(first, second)?, [("seen".to_owned(), Ok([rows as u64, 0, 0]))]);
+        let preview = first.diff_preview(second, &PreviewLimits::default())?;
+        assert_eq!((preview.tables[0].deleted.len(), preview.finished), (rows, true));
+        assert!(!first.diff_coverage(second)?.same_on_connect);
+    }
+    // It is so for two snapshots of one database, here of one fork, whose
+    // connection ran the hook once.
+    let fork = with.fork()?;
+    fork.conn().execute_batch("CREATE TABLE t(v)")?;
+    let one = fork.snapshot()?;
+    fork.conn().execute_batch("INSERT INTO t VALUES (1)")?;
+    let other = fork.into_snapshot()?;
+    for (first, second) in [(&one, &other), (&other, &one)] {
+        assert!(told(first, second)?.contains(&("seen".to_owned(), Ok([1, 0, 0]))));
+    }
+    Ok(())
+}
+
+/// One name for two orders of text. The rows of a table are stored in the
+/// order of its own database and looked up in that of the first of the two.
+#[test]
+fn a_collation_means_what_it_does_in_the_first_database() -> Result<(), Error> {
+    type Order = fn(&str, &str) -> std::cmp::Ordering;
+    let of = |order: Option<Order>, rows: &str| {
+        let hook = order.map(|order| -> ConnectHook {
+            Arc::new(move |conn| conn.create_collation("word", order))
+        });
+        let fork = Db::new(Options { on_connect: hook, ..Options::default() })?.fork()?;
+        fork.conn().execute_batch(&format!(
+            "CREATE TABLE t(k TEXT PRIMARY KEY COLLATE word, v) WITHOUT ROWID;
+             INSERT INTO t VALUES {rows}"
+        ))?;
+        fork.into_snapshot()
+    };
+    let any_case: Order = |a, b| a.to_lowercase().cmp(&b.to_lowercase());
+    let backwards: Order = |a, b| b.cmp(a);
+    let all_agree = |first: &Snapshot, second: &Snapshot, rows: [u64; 3]| {
+        let diff = first.diff(second)?;
+        let t = &diff.tables[0];
+        assert_eq!(
+            [&t.deleted.len(), &t.inserted.len(), &t.updated.len()],
+            rows.map(|n| n as usize).each_ref()
+        );
+        assert_eq!(told(first, second)?, [("t".to_owned(), Ok(rows))]);
+        assert!(first.diff_preview(second, &PreviewLimits::default())?.finished);
+        let coverage = first.diff_coverage(second)?;
+        assert_eq!(covered(&coverage), ["t: application"]);
+        assert!(!coverage.same_on_connect);
+        Ok::<_, Error>(())
+    };
+    // One key in the eyes of the first database, and two in those of the other.
+    let (loose, exact) = (of(Some(any_case), "('a', 1)")?, of(Some(str::cmp), "('A', 1)")?);
+    all_agree(&loose, &exact, [0, 0, 1])?;
+    all_agree(&exact, &loose, [1, 1, 0])?;
+    // The same rows, stored the other way round: most are not found.
+    let rows = "('a', 1), ('b', 1), ('c', 1), ('d', 1), ('e', 1)";
+    let (up, down) = (of(Some(str::cmp), rows)?, of(Some(backwards), rows)?);
+    all_agree(&up, &down, [4, 0, 0])?;
+    all_agree(&down, &up, [4, 0, 0])?;
+    // Only one of the two has it.
+    let none = Db::import_bytes(&exact.export_bytes(), Options::default())?.head();
+    all_agree(&loose, &none, [0, 0, 1])?;
+    let why = none.diff(&loose).unwrap_err().to_string();
+    assert!(why.contains("no such collation sequence: word"), "{why}");
+    assert_eq!(told(&none, &loose)?, [("t".to_owned(), Err(NotCompared::Refused))]);
+    assert!(!none.diff_coverage(&loose)?.same_on_connect);
+    Ok(())
+}
+
+#[test]
+fn two_page_sizes_are_compared_and_two_text_encodings_are_refused() -> Result<(), Error> {
+    let of = |setting: &str, rows: &str| {
+        let sql = format!("PRAGMA {setting}; CREATE TABLE t(v); INSERT INTO t VALUES {rows}");
+        within(&image_from(&sql)?, None)
+    };
+    let (one, two) = ("('a'), ('b')", "('a'), ('c'), ('d')");
+    let whole = of("page_size=4096", one)?.diff(&of("page_size=4096", two)?)?;
+    let limits = PreviewLimits::default();
+    for (a, b) in [(512, 4096), (4096, 512), (1024, 65_536), (65_536, 1024)] {
+        let first = of(&format!("page_size={a}"), one)?;
+        let second = of(&format!("page_size={b}"), two)?;
+        assert_eq!((first.sqlite_page_size()?, second.sqlite_page_size()?), (Some(a), Some(b)));
+        assert_eq!(first.diff(&second)?, whole);
+        assert_eq!(told(&first, &second)?, [("t".to_owned(), Ok([0, 1, 1]))]);
+        assert!(first.diff_preview(&second, &limits)?.finished);
+        let coverage = first.diff_coverage(&second)?;
+        assert!(coverage.same_on_connect);
+        assert_eq!(covered(&coverage), ["t: application"]);
+    }
+    // SQLite attaches no database of another encoding, and each call says so.
+    let (utf8, utf16) = (of("encoding='UTF-8'", one)?, of("encoding='UTF-16le'", one)?);
+    let nothing_made = within(&image_from("PRAGMA user_version=1")?, None)?;
+    // A view alone gives a database its encoding, and what is dropped leaves
+    // it. Where nothing was ever made there is none.
+    let (_, dropped) = utf16.apply(|tx| tx.execute_batch("DROP TABLE t"))?;
+    let view = image_from("PRAGMA encoding='UTF-16le'; CREATE VIEW w AS SELECT 1")?;
+    let view = within(&view, None)?;
+    let refused = [
+        (&utf8, &utf16),
+        (&utf16, &utf8),
+        (&nothing_made, &utf16),
+        (&utf8, &dropped),
+        (&utf8, &view),
+    ];
+    for (first, second) in refused {
+        for refused in [
+            first.diff(second).err(),
+            first.diff_summary(second).err(),
+            first.diff_coverage(second).err(),
+            first.diff_preview(second, &limits).err(),
+        ] {
+            let why = refused.expect("two encodings were compared").to_string();
+            assert!(why.contains("same text encoding"), "{why}");
+        }
+    }
+    assert_eq!(
+        covered(&utf16.diff_coverage(&nothing_made)?),
+        ["t: application, not compared: removed"]
+    );
+    Ok(())
+}
+
 /// A name SQLite did not ask the module about is no name of the
 /// application's, and one that fits two virtual tables has no owner.
 #[test]

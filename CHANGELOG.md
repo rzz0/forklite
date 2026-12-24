@@ -151,6 +151,11 @@ moving to a new major version of `rusqlite` counts as a breaking change.
   has to for them. A text or a blob that finds no room is cut and told as cut.
   It is hidden from the documentation, with its types, and not part of the
   stable API yet.
+- The documentation of `Snapshot::diff` says what a diff between snapshots of
+  two databases goes by: the `Options::on_connect` of the first, so that a diff
+  and the one the other way round need not mirror each other. The new
+  `DiffCoverage::same_on_connect` says whether the two go by one hook, and is
+  hidden as `DiffCoverage` is. No call refuses more or answers otherwise.
 - `PageTable::changed_pages` lists the pages two tables do not share, at a
   cost that follows what was written and not the size of the file.
 - `Error` has a new variant, `MainReplaced`. `Fork::snapshot`,
