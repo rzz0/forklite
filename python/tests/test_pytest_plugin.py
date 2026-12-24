@@ -364,7 +364,7 @@ def test_a_failure_whose_test_did_not_end_is_told(arguments, ends, suite, pytest
     result = suite(source, "--forklite-keep=kept", *arguments, stdin=b"q\n")
     assert result.ret == pytest.ExitCode.INTERRUPTED
     assert summary(result) == [
-        "test_it.py::test_fails: not kept: the run was stopped before the test ended"
+        "test_it.py::test_fails: not kept: the fork was not closed when the test ended"
     ]
     assert not (pytester.path / "kept").exists()
 
@@ -439,6 +439,32 @@ def test_with_no_directory_of_pytest_one_is_asked_for(pytester):
     )
     assert result.ret == pytest.ExitCode.USAGE_ERROR
     result.stderr.fnmatch_lines(["ERROR: forklite keeps*name one, as --forklite-keep=DIRECTORY"])
+
+
+def test_a_boolean_is_no_directory(pytester):
+    files = {
+        "toml": ("pyproject.toml", "[tool.pytest.ini_options]\nforklite_keep = false\n"),
+        "ini": ("pytest.ini", "[pytest]\nforklite_keep = TRUE\n"),
+        "line": ("pytest.ini", "[pytest]\n"),
+    }
+    for name, (file, text) in files.items():
+        pytester.mkdir(name).joinpath(file).write_text(text)
+    code = """
+import pytest
+
+for arguments in (["toml"], ["ini"], ["line", "--forklite-keep=false"]):
+    arguments += ["-p", "forklite.pytest_plugin", "-p", "no:cacheprovider"]
+    assert pytest.main(arguments) == pytest.ExitCode.USAGE_ERROR
+"""
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done.stderr
+    assert [line for line in done.stderr.splitlines() if line] == [
+        f"ERROR: forklite_keep is a directory or nothing, not {value}: "
+        "to keep no failures leave it out"
+        for value in ("'False'", "'TRUE'", "'false'")
+    ]
+    for name, (file, _) in files.items():
+        assert [path.name for path in (pytester.path / name).iterdir()] == [file]
 
 
 def test_an_older_pytest_is_refused_with_a_sentence(pytester):
