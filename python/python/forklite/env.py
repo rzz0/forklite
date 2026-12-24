@@ -42,16 +42,12 @@ pages unless told. ``Environment(database)`` takes a database as it is and
 adds nothing: one opened with no deadline has none here.
 """
 
-# `traceback` imports `ast` and `tokenize` when it first needs them. If another
-# thread sends an exception right then, Python 3.13 can keep the lock of the
-# import, and every later text waits for it.
-import ast
 import operator
 import threading
-import tokenize
 import traceback
 from _thread import start_new_thread
 from concurrent.futures import ThreadPoolExecutor
+from importlib import import_module
 from queue import Empty, SimpleQueue
 from types import GenericAlias
 
@@ -62,6 +58,25 @@ from ._forklite import _Counts
 from ._writer import Writer as _Writer
 
 __all__ = ["Environment", "Episode", "Keep", "Outcome"]
+
+# What `traceback` imports when a text first needs it. If another thread sends
+# an exception right then, Python can keep the lock of its imports, and the
+# next text that imports something waits for good. Not every Python has them
+# all. The codec of a source file may be any: these are the usual ones.
+for _late in (
+    "_suggestions",
+    "ast",
+    "difflib",
+    "tokenize",
+    "unicodedata",
+    "encodings.ascii",
+    "encodings.latin_1",
+    "encodings.utf_8_sig",
+):
+    try:
+        import_module(_late)
+    except ImportError:
+        pass
 
 # How long the thread that called `map` waits before it looks up, in seconds:
 # before Python 3.14 it takes no interrupt on Windows while it waits.
@@ -249,9 +264,13 @@ class Environment:
         that is not an `Exception`, such as `SystemExit`, and an interrupt. An
         exception that another thread sends to one of these, as packages that
         limit the time of a call do, is one of the call if it comes in time,
-        and stops the calls and is raised if it comes when the call is over. One
-        that comes while the text of an exception is made is named in that text
-        or lost: the code of Python that makes it catches some. If there are
+        and stops the calls and is raised if it comes when the call is over.
+        One that comes while the text of an exception is made is named in that
+        text or lost: the code of Python that makes it catches some. One that
+        comes while Python imports a module can leave the lock of its imports
+        taken, and `map` then waits for good if a call or a text imports
+        another. A text imports the codec of a source file it has a line of,
+        unless that is UTF-8, ASCII or Latin-1 or was used before. If there are
         several, one that is not an `Exception` is raised before one that is,
         and then the first. The outcomes so far are its attribute `outcomes`: a
         list in the order of the items with a place for each call that had
@@ -284,11 +303,16 @@ class Environment:
         nothing else. An `Exception` of the write or of the `when` of the
         `Keep` is told in the outcome, as `keep_error`, and stops nothing. So
         is one that another thread sends while one of the two runs, but for an
-        `OSError` that Python takes for its own as it makes the directory. One
-        that is not an `Exception` stops the calls as one of a call does, and
-        that call has its outcome. With `keep_exceptions` too, the exception
-        that `keep_error` tells of loses its traceback, and the one an outcome
-        holds is after `when` as the call left it.
+        `OSError` that is taken for one of the system as the directory is made
+        or, after a write that failed, removed. One that is not an `Exception`
+        stops the calls as one of a call does, and that call has its outcome.
+
+        The exception that `keep_error` tells of loses its traceback, and so do
+        those it came from. With `keep_exceptions` these keep theirs, for an
+        outcome may hold them, but if `when` raises the very exception that
+        another outcome holds, that one loses its own. The exception of the
+        outcome `when` is asked about has after it the traceback, the cause and
+        the context it had before, and so have those it came from.
         """
         if not callable(task):
             raise TypeError(f"the task is called for each item, and {type(task).__name__} is not")
@@ -497,7 +521,7 @@ class Environment:
             try:
                 outcomes[index] = _outcome(task, episode, item, keep_exceptions)
                 if keep is not None:
-                    keep._see(outcomes[index], index, episode)
+                    keep._see(outcomes[index], index, episode, keep_exceptions)
                 if on_outcome is not None:
                     on_outcome(outcomes[index], item, index, episode)
             except BaseException as error:
@@ -664,7 +688,7 @@ class Keep:
         left of the budget."""
         return self._writer.left_out
 
-    def _see(self, outcome, index, episode):
+    def _see(self, outcome, index, episode, keep_exceptions):
         if self._when is None and outcome.ok:
             return
         # A `when` that raises the exception the outcome keeps, and catches it
@@ -679,7 +703,11 @@ class Keep:
             try:
                 outcome._keep_error = _text(error)
             finally:
-                _drop_tracebacks(error)
+                if keep_exceptions:
+                    # Another outcome may hold those it came from.
+                    BaseException.with_traceback(error, None)
+                else:
+                    _drop_tracebacks(error)
         finally:
             if told:
                 outcome._kept = told[0]
