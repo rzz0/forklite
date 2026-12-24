@@ -105,7 +105,8 @@ def test_under_trusted_a_snapshot_is_not_the_place_to_turn_them_off(pool_size):
         tx.execute(OFF)
         assert tx.query(KEYS) == [(1,)]
     # A `query` is in none, so the statement holds, and with a pool the next
-    # call has the connection it was run on. The README says not to do it.
+    # call has the connection it was run on. This is a known gap and no rule:
+    # X19 in docs/correctness.md. Closing it changes the last line, to 1.
     base.query(OFF)
     assert base.query(KEYS) == [(0 if pool_size else 1,)]
 

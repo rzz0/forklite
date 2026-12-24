@@ -54,10 +54,11 @@ thousands of versions alive at once, each holding only what it changed.
 **Status: research prototype.** Everything lives in memory: no durability,
 no network, no server, no merging of branches. The API will change. The
 engine is unmodified SQLite, bundled through `rusqlite`, so SQL, JSON and
-FTS5 behave as usual, but for foreign keys, which are
-[enforced by default](#rules-for-closures). Tested on Linux and Windows on
-every change; measured on Windows and Linux. macOS passed the same suite until
-December 2026 and is not tested now.
+FTS5 behave as usual. It has the options `rusqlite` builds it with: foreign
+keys, for one, are [enforced by default](#rules-for-closures), and there are no
+math functions. Tested on Linux and Windows on every change; measured on
+Windows and Linux. macOS passed the same suite until December 2026 and is not
+tested now.
 
 ## Install
 
@@ -289,7 +290,7 @@ what its cost follows:
 | Operation | What happens | Its cost follows |
 |---|---|---|
 | `db.head()`, cloning a `Snapshot` | A pointer to the root of a page tree is copied | Nothing of the database: 17 ns for `db.head()` |
-| `snapshot.read(..)`, `snapshot.apply(..)` | A pooled connection is pointed at the snapshot and the closure runs in a transaction; `apply` keeps the result as a new snapshot | The SQL of the closure, plus microseconds, whatever the size of the database: 2.3 µs to read one row at 1 GB. The pool helps while branches share a schema; with a virtual table in it (FTS5, R-tree), only on one snapshot and on to the child just made from it, and a call on a sibling costs what a fork does |
+| `snapshot.read(..)`, `snapshot.apply(..)` | A pooled connection is pointed at the snapshot and the closure runs; `apply` runs it in a transaction and keeps the result as a new snapshot | The SQL of the closure, plus microseconds, whatever the size of the database: 2.3 µs to read one row at 1 GB. The pool helps while branches share a schema; with a virtual table in it (FTS5, R-tree), only on one snapshot and on to the child just made from it, and a call on a sibling costs what a fork does |
 | `snapshot.fork()` | A SQLite connection is opened for the fork alone, and reads the schema | The size of the schema, as for any new SQLite connection: 105 µs to the first query with 20 tables, 812 µs with 200 |
 | Writing | Each 4 KiB page written is copied once for the branch, with the short path of tree nodes above it | What is written: a snapshot one updated row away from its parent kept 19 KiB of its own, one ten rows away 131 KiB. A statement that rewrites a table copies the table |
 | Running SQL | SQLite runs it, reading pages from the tree through the virtual file system | SQLite itself. The layer cost about 10% on point reads and was within noise on writes and scans |

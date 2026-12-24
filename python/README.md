@@ -121,9 +121,9 @@ deletes, on a snapshot, in a transaction, in an episode and on a fork.
 **To match an application that has them off**, run
 `PRAGMA foreign_keys = OFF` on a `Fork`, with no transaction open. It holds
 for that fork alone: a snapshot of it is held to the keys again. Do not run it
-on a snapshot. Every policy but `"trusted"` refuses it there, and under that
-one `execute` and a transaction ignore it, while after a `query` the keys can
-stay off for a later call, on any snapshot of the database.
+on a snapshot. Every policy but `"trusted"` refuses it there. Under that one it
+does nothing inside a transaction, and outside of one, as in a `query`, it can
+leave the keys off for a later call, on any snapshot of the database.
 
 **Rows that break a key in a file you load** stay, and nothing says so:
 `PRAGMA foreign_key_check` lists them, under any policy.

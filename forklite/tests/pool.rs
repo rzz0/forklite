@@ -195,7 +195,7 @@ fn the_connect_hook_configures_every_connection_once() -> Result<(), Error> {
         pool_size: 1,
         on_connect: Some(Arc::new(move |conn| {
             counter.fetch_add(1, Ordering::Relaxed);
-            conn.execute_batch("PRAGMA foreign_keys=ON")
+            conn.execute_batch("PRAGMA foreign_keys=OFF")
         })),
         ..Options::default()
     })?;
@@ -208,9 +208,10 @@ fn the_connect_hook_configures_every_connection_once() -> Result<(), Error> {
     })?;
     let orphan = "INSERT INTO child VALUES (1, 999)";
 
-    // Pooled connections enforce the constraint, however often reused.
+    // Pooled connections take the row, which they would refuse without the
+    // hook, however often they are reused.
     for _ in 0..20 {
-        assert!(base.apply(|tx| tx.execute(orphan, [])).is_err());
+        base.apply(|tx| tx.execute(orphan, []))?;
         base.apply(|tx| tx.execute("INSERT INTO child VALUES (1, 1)", []))?;
     }
     assert_eq!(opened.load(Ordering::Relaxed), 1, "the pooled connection was reopened");
@@ -218,7 +219,7 @@ fn the_connect_hook_configures_every_connection_once() -> Result<(), Error> {
     // So does a dedicated fork, which opens its own connection.
     let _forks = forks();
     let fork = base.fork()?;
-    assert!(fork.conn().execute(orphan, []).is_err());
+    fork.conn().execute(orphan, [])?;
     assert_eq!(opened.load(Ordering::Relaxed), 2);
     Ok(())
 }

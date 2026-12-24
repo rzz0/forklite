@@ -48,13 +48,8 @@ fn balance(conn: &Connection, account: i64) -> rusqlite::Result<i64> {
 
 /// The fixture: accounts with a history of 25 ledger entries each.
 fn load() -> Result<Snapshot, Error> {
-    let options = Options {
-        on_connect: Some(std::sync::Arc::new(|conn: &Connection| {
-            conn.execute_batch("PRAGMA foreign_keys = ON")
-        })),
-        ..Options::default()
-    };
-    let (_, base) = Db::new(options)?.head().apply(|tx| {
+    // The bundled SQLite enforces foreign keys without being asked.
+    let (_, base) = Db::new(Options::default())?.head().apply(|tx| {
         tx.execute_batch(
             "CREATE TABLE account(id INTEGER PRIMARY KEY, owner TEXT NOT NULL);
              CREATE TABLE entry(
