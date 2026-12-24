@@ -686,7 +686,7 @@ pub struct ForkId(u64);
 pub struct Stats {
     /// 4 KiB pages allocated in this process, across every database.
     pub live_pages: usize,
-    /// Page tree nodes allocated in this process, across every database.
+    /// Nodes that page trees have in this process, across every database.
     pub live_nodes: usize,
     /// Forks open in this process, across every database.
     pub live_forks: usize,
@@ -2130,6 +2130,16 @@ impl Snapshot {
     /// are two versions.
     pub fn ptr_eq(&self, other: &Snapshot) -> bool {
         self.table.ptr_eq(&other.table)
+    }
+
+    /// A mark of this version, which does not keep it: two marks are equal
+    /// exactly where [`Snapshot::ptr_eq`] is true of the snapshots they were
+    /// made of, and that stays so when those are gone. O(1).
+    ///
+    /// Not part of the stable API.
+    #[doc(hidden)]
+    pub fn mark(&self) -> page_table::VersionMark {
+        self.table.mark()
     }
 
     /// Database size in 4 KiB units. O(1): it is read from the size of the

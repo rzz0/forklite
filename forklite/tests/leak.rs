@@ -2,12 +2,16 @@
 //! live-object counters are process-wide and each test file is its own
 //! process.
 
+use std::collections::HashSet;
+
 use forklite::page_table::{live_nodes, live_pages};
 use forklite::{Db, Error, Options, rusqlite};
 
 #[test]
 fn dropping_everything_frees_every_page_and_node() -> Result<(), Error> {
     assert_eq!((live_pages(), live_nodes()), (0, 0));
+    // Marks of versions, which outlive all of these and both databases.
+    let mut marks = HashSet::new();
     {
         let db = Db::new(Options::default())?;
         let (_, base) = db.head().apply(|tx| {
@@ -34,6 +38,9 @@ fn dropping_everything_frees_every_page_and_node() -> Result<(), Error> {
             }
             frontier.push(child);
         }
+        marks.insert(base.mark());
+        marks.extend(frontier.iter().map(forklite::Snapshot::mark));
+        assert_eq!(marks.len(), 121, "one for each version");
         // Small writes share almost everything with the base.
         assert!(live_pages() < loaded + 120 * 8, "forks copied too much: {}", live_pages());
 
@@ -61,9 +68,11 @@ fn dropping_everything_frees_every_page_and_node() -> Result<(), Error> {
                 fork.conn().execute("UPDATE t SET v = v + 1 WHERE id = ?1", [cycle % 5_000])?;
                 fork.discard();
             } else {
-                base.apply(|tx| {
+                let (_, child) = base.apply(|tx| {
                     tx.execute("UPDATE t SET v = v + 1 WHERE id = ?1", [cycle % 5_000])
                 })?;
+                // A version that is gone at once, and had no mark before.
+                assert!(cycle % 10 != 1 || marks.insert(child.mark()), "cycle {cycle}");
             }
             if cycle == 1_000 {
                 // SAFETY: reads a counter; no preconditions.
@@ -91,7 +100,9 @@ fn dropping_everything_frees_every_page_and_node() -> Result<(), Error> {
             c.query_row("SELECT count(*) FROM t", [], |row| row.get::<_, i64>(0))
         };
         assert_eq!(other.head().read(read)?, 5_000);
+        assert!(marks.contains(&other.head().mark()), "the version that was marked first");
     }
     assert_eq!((live_pages(), live_nodes()), (0, 0));
+    assert_eq!(marks.len(), 121 + 2_000);
     Ok(())
 }

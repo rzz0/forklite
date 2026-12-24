@@ -7,9 +7,10 @@
 
 use crate::probe;
 use std::convert::Infallible;
+use std::hash::{Hash, Hasher};
 use std::ops::ControlFlow;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
 
 /// Size of one copy-on-write granule in bytes.
 pub const PAGE_SIZE: usize = 4096;
@@ -88,7 +89,9 @@ pub fn live_pages() -> usize {
     LIVE_PAGES.load(Ordering::Relaxed)
 }
 
-/// Number of tree nodes currently allocated in the whole process.
+/// Number of tree nodes that tables have in the whole process. For a version
+/// that was marked, the memory its root was in can stay allocated after the
+/// version is gone. There is no node in it then, and it is not counted.
 pub fn live_nodes() -> usize {
     LIVE_NODES.load(Ordering::Relaxed)
 }
@@ -450,6 +453,11 @@ impl Root {
         self.addr() == other.addr()
     }
 
+    /// The root node, not held.
+    fn weak(&self) -> Weak<dyn Send + Sync> {
+        on_root!(self, n => Arc::downgrade(n) as Weak<dyn Send + Sync>)
+    }
+
     /// This tree under a root of the tallest kind, so that two trees of any
     /// two heights can be walked side by side. A lower tree is the first
     /// child of each level above it, which is also how `grow` makes a tree
@@ -470,6 +478,47 @@ impl Root {
             Root::L6(n) => over(n.clone()),
             Root::L7(n) => n.clone(),
         }
+    }
+}
+
+/// Which version of a table a table was, without the version: two marks are
+/// equal exactly where [`PageTable::ptr_eq`] is true of the tables they were
+/// made of, and that stays so when those are gone.
+///
+/// A mark holds no page and no node. What it keeps is the memory one node was
+/// in, the root, which is less than 300 bytes. Nothing else is put there while
+/// the mark is alive, so no later version has the address of this one. A table
+/// that is the only holder of its root writes to it where it is, which makes a
+/// new version at the old address. Where a mark points at the root it does not:
+/// `Arc::make_mut` first moves the node to other memory.
+///
+/// Not part of the stable API.
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct VersionMark {
+    /// Compared by where it points, and never followed.
+    root: Weak<dyn Send + Sync>,
+    size: u64,
+}
+
+impl VersionMark {
+    /// The two things [`PageTable::ptr_eq`] compares.
+    fn key(&self) -> (*const (), u64) {
+        (self.root.as_ptr().cast(), self.size)
+    }
+}
+
+impl PartialEq for VersionMark {
+    fn eq(&self, other: &VersionMark) -> bool {
+        self.key() == other.key()
+    }
+}
+
+impl Eq for VersionMark {}
+
+impl Hash for VersionMark {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.key().hash(state);
     }
 }
 
@@ -523,6 +572,17 @@ impl PageTable {
     /// True when both tables are the same version: same root node, same size.
     pub fn ptr_eq(&self, other: &PageTable) -> bool {
         self.size == other.size && self.root.ptr_eq(&other.root)
+    }
+
+    /// A mark of the version this table is now, which does not keep it. O(1).
+    ///
+    /// If this table is the only holder of its root, its next write moves that
+    /// one node, which it would have written to where it is.
+    ///
+    /// Not part of the stable API.
+    #[doc(hidden)]
+    pub fn mark(&self) -> VersionMark {
+        VersionMark { root: self.root.weak(), size: self.size }
     }
 
     /// Copies bytes starting at `offset` into `buf`. Returns how many bytes
@@ -1505,6 +1565,212 @@ mod tests {
         assert_eq!(changed(&b, &a), (vec![MAX_PAGES - 1], grown_from_a_leaf(6)));
     }
 
+    fn hash_of(mark: &VersionMark) -> u64 {
+        let mut state = std::hash::DefaultHasher::new();
+        mark.hash(&mut state);
+        state.finish()
+    }
+
+    /// Whether the two marks are equal, asked both ways round, and that equal
+    /// ones have one hash.
+    fn same(a: &VersionMark, b: &VersionMark) -> bool {
+        let (equal, the_other_way) = (a == b, b == a);
+        assert_eq!(equal, the_other_way);
+        assert!(a != b || hash_of(a) == hash_of(b), "one version and two hashes");
+        a == b
+    }
+
+    /// A table of `levels` levels with a page at each end.
+    fn with_levels(levels: u32) -> PageTable {
+        let mut table = PageTable::new();
+        table.write_at(0, &[1]).unwrap();
+        if levels > 1 {
+            table.write_at((1u64 << ((levels - 1) * FANOUT_BITS)) * P, &[1]).unwrap();
+        }
+        assert_eq!(bits(&table), levels * FANOUT_BITS);
+        table
+    }
+
+    fn bits(table: &PageTable) -> u32 {
+        on_root!(&table.root, n => bits_of(n))
+    }
+
+    #[test]
+    fn marks_of_empty_tables_are_told_apart() {
+        // A table with no page has a root all the same.
+        let (one, two) = (PageTable::new(), PageTable::new());
+        assert!(!one.ptr_eq(&two) && !same(&one.mark(), &two.mark()));
+        assert!(same(&one.mark(), &one.mark()));
+        assert!(same(&one.mark(), &one.clone().mark()));
+        assert!(same(&one.mark(), &one.mark().clone()));
+        // One that was emptied is not the one it was before it was filled.
+        let mut filled = one.clone();
+        filled.write_at(0, &[1]).unwrap();
+        filled.truncate(0).unwrap();
+        assert_eq!(filled.size(), one.size());
+        assert!(!filled.ptr_eq(&one) && !same(&filled.mark(), &one.mark()));
+    }
+
+    #[test]
+    fn marks_of_one_root_and_two_sizes_differ() {
+        for levels in 1..=5 {
+            // A hole at the end: a change of the size alone copies no root.
+            let full = (1u64 << (levels * FANOUT_BITS)) * P;
+            let mut table = with_levels(levels);
+            table.truncate(full).unwrap();
+            let (long, at) = (table.mark(), table.root.addr());
+            table.truncate(full - 10).unwrap();
+            let short = table.mark();
+            assert_eq!(table.root.addr(), at, "{levels} levels: the root was copied");
+            assert!(!same(&long, &short), "{levels} levels");
+            // In the same page, with as many whole pages before it.
+            table.truncate(full - 20).unwrap();
+            assert_eq!(table.root.addr(), at, "{levels} levels: the root was copied");
+            assert!(!same(&short, &table.mark()), "{levels} levels");
+            // Longer again, by the way it came: the same root and size, so
+            // the same version, as `ptr_eq` has it.
+            table.truncate(full).unwrap();
+            assert!(same(&long, &table.mark()) && !same(&short, &table.mark()));
+        }
+    }
+
+    /// What marks are for. The table is the only holder of the version that
+    /// was marked, so without the mark its root is written where it is, and
+    /// the next version has the address of the one that is gone.
+    #[test]
+    fn a_version_written_over_is_not_the_one_that_was_marked() {
+        type Change = fn(&mut PageTable);
+        let changes: [(&str, Change); 5] = [
+            ("a write", |table| table.write_at(0, &[2]).unwrap()),
+            ("a write of a page", |table| table.write_at(0, &[2; PAGE_SIZE]).unwrap()),
+            ("a write with room", |table| {
+                assert_eq!(table.write_within(1, &[2], &mut 9), Ok(true));
+            }),
+            ("a cut", |table| table.truncate(1).unwrap()),
+            // It ends where it began, with a byte that was zeroed.
+            ("a cut and a growth", |table| {
+                let size = table.size();
+                table.truncate(0).unwrap();
+                table.truncate(size).unwrap();
+            }),
+        ];
+        for levels in 1..=6 {
+            for (what, change) in changes {
+                let mut table = with_levels(levels);
+                table.write_at(0, &[7; 20]).unwrap();
+                let at = table.root.addr();
+                change(&mut table);
+                assert_eq!(table.root.addr(), at, "{what}: without a mark it is in place");
+
+                let snapshot = table.clone();
+                let marks = [snapshot.mark(), table.mark()];
+                assert!(same(&marks[0], &marks[1]));
+                drop(snapshot);
+                let (pages, nodes) = (table.stats().unique_pages, table.stats().unique_nodes);
+                table.write_at(0, &[7; 20]).unwrap();
+                let before = [&marks[0], &marks[1], &table.mark()].map(VersionMark::clone);
+                change(&mut table);
+                for mark in &before {
+                    assert!(!same(mark, &table.mark()), "{levels} levels, {what}");
+                }
+                assert!(marks[0].root.upgrade().is_none(), "the version is gone");
+                // The node was moved and nothing was copied: the table has
+                // what it had, and holds all of it alone.
+                if what.starts_with("a write") {
+                    let stats = table.stats();
+                    assert_eq!((stats.unique_pages, stats.unique_nodes), (pages, nodes));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_marked_version_that_grows_a_level_is_another() {
+        let mut table = with_levels(1);
+        let mut marks = vec![table.mark()];
+        for levels in 1..=6 {
+            // By a hole, and then by a page: both put a root on top.
+            for by_a_page in [false, true] {
+                let mut grown = table.clone();
+                let end = (1u64 << (levels * FANOUT_BITS)) * P;
+                if levels == 6 {
+                    // Six levels hold more than a file can.
+                    grown.write_at(MAX_PAGES * P - 1, &[1]).unwrap();
+                } else if by_a_page {
+                    grown.write_at(end, &[1]).unwrap();
+                } else {
+                    grown.truncate(end + 1).unwrap();
+                }
+                for mark in &marks {
+                    assert!(!same(mark, &grown.mark()), "{levels} levels and one more");
+                }
+                marks.push(grown.mark());
+                if by_a_page {
+                    // The root of the version before is a node of this tree
+                    // now, held by it alone, and is written there.
+                    table = grown;
+                    table.write_at(0, &[9]).unwrap();
+                    assert!(marks.iter().all(|mark| !same(mark, &table.mark())));
+                    marks.push(table.mark());
+                }
+            }
+        }
+        assert!(same(marks.last().unwrap(), &table.mark()));
+    }
+
+    #[test]
+    fn a_mark_keeps_no_node_and_no_page() {
+        for levels in 1..=6 {
+            let table = with_levels(levels);
+            let page = Arc::downgrade(table.clone().root.slot_mut(Granule(0)).as_ref().unwrap());
+            let mark = table.mark();
+            assert_eq!(table.stats().unique_nodes, unique_path(levels), "it is no holder");
+            assert!(mark.root.upgrade().is_some());
+            drop(table);
+            assert!(mark.root.upgrade().is_none(), "{levels} levels: the root is there");
+            assert!(page.upgrade().is_none(), "{levels} levels: a page is there");
+            assert!(same(&mark, &mark.clone()));
+        }
+    }
+
+    /// The nodes of [`with_levels`]: a root over two paths down to a leaf.
+    fn unique_path(levels: u32) -> usize {
+        1 + 2 * (levels as usize - 1)
+    }
+
+    #[test]
+    fn marks_are_made_and_let_go_on_several_threads_while_the_table_is_written() {
+        let rounds: u32 = if cfg!(miri) { 5 } else { 500 };
+        let mut table = with_levels(2);
+        let first = table.mark();
+        let (give, take) = std::sync::mpsc::channel::<(PageTable, VersionMark)>();
+        let take = std::sync::Mutex::new(take);
+        std::thread::scope(|scope| {
+            let (take, first) = (&take, &first);
+            for _ in 0..3 {
+                scope.spawn(move || {
+                    loop {
+                        let next = take.lock().unwrap().recv();
+                        let Ok((snapshot, mark)) = next else { break };
+                        let own = snapshot.mark();
+                        // The snapshot goes here, while the table is written.
+                        drop(snapshot);
+                        assert!(same(&own, &mark) && !same(&own, first));
+                    }
+                });
+            }
+            let mut last = first.clone();
+            for round in 0..rounds {
+                table.write_at(0, &[round as u8]).unwrap();
+                let mark = table.mark();
+                assert!(!same(&mark, &last), "round {round}");
+                give.send((table.clone(), mark.clone())).unwrap();
+                last = mark;
+            }
+            drop(give);
+        });
+    }
+
     #[derive(Debug, Clone)]
     enum Op {
         Write { table: usize, offset: u64, data: Vec<u8> },
@@ -1650,6 +1916,53 @@ mod tests {
                     prop_assert_eq!(table.size(), model.len() as u64);
                     prop_assert!(table.to_bytes() == *model, "contents diverged from model");
                 }
+            }
+        }
+
+        /// Marks of every version a history makes, of which some are kept as
+        /// snapshots and the others are gone or are written over. Of those
+        /// that are there, two marks are equal where `ptr_eq` is true. Of
+        /// those that are not, a write never gives a version that was marked,
+        /// and no mark is that of a version with other bytes.
+        #[test]
+        fn a_mark_is_of_one_version_whatever_became_of_it(
+            ops in proptest::collection::vec((op_strategy(), any::<bool>()), 1..MAX_OPS),
+        ) {
+            let mut tables: Vec<PageTable> = (0..TABLES).map(|_| PageTable::new()).collect();
+            let mut seen: Vec<(VersionMark, Option<PageTable>, Vec<u8>)> = Vec::new();
+            for (op, keep) in ops {
+                let (touched, written) = match op {
+                    Op::Write { table, offset, data } => {
+                        tables[table].write_at(offset, &data).unwrap();
+                        (table, true)
+                    }
+                    Op::Truncate { table, size } => {
+                        tables[table].truncate(size).unwrap();
+                        (table, false)
+                    }
+                    Op::Fork { src, dst } => {
+                        tables[dst] = tables[src].clone();
+                        (dst, false)
+                    }
+                    Op::Reset { table } => {
+                        tables[table] = PageTable::new();
+                        (table, false)
+                    }
+                };
+                let table = &tables[touched];
+                let (mark, bytes) = (table.mark(), table.to_bytes());
+                for (other, kept, had) in &seen {
+                    let equal = same(&mark, other);
+                    prop_assert!(!(written && equal), "a write gave a version there was");
+                    prop_assert!(!equal || bytes == *had, "one mark for two versions");
+                    if let Some(kept) = kept {
+                        prop_assert_eq!(equal, table.ptr_eq(kept));
+                    }
+                }
+                for other in &tables {
+                    prop_assert_eq!(same(&mark, &other.mark()), table.ptr_eq(other));
+                }
+                seen.push((mark, keep.then(|| table.clone()), bytes));
             }
         }
 
