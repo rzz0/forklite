@@ -1743,6 +1743,9 @@ fn the_end_of_a_last_page_is_held_by_what_was_written() -> Result<(), Error> {
     // The first page of SQLite's was written, which is sixteen of these, and
     // fifteen were missing at the end.
     assert_eq!(after.pages_not_shared_with(&base), 16 + 15);
+    // They are made for each connection. After a write there are none to make.
+    let ((), other) = base.apply(|tx| tx.execute_batch("PRAGMA user_version = 5"))?;
+    assert_eq!(other.pages_not_shared_with(&after), 16 + 15);
     let ((), next) = after.apply(|tx| tx.execute_batch("PRAGMA user_version = 6"))?;
     assert_eq!(next.pages_not_shared_with(&after), 16);
     Ok(())
@@ -2124,7 +2127,7 @@ fn a_commit_a_quota_refused_without_a_journal_gives_no_snapshot() -> Result<(), 
                     made.read(integrity_ok)?;
                     whole += 1;
                 } else {
-                    assert!(no_snapshot(made).contains("more pages than were written"), "{what}");
+                    assert!(no_snapshot(made).contains("more pages than it has"), "{what}");
                     if page_size > 4096 { inside += 1 } else { between += 1 }
                 }
             }
@@ -2132,6 +2135,75 @@ fn a_commit_a_quota_refused_without_a_journal_gives_no_snapshot() -> Result<(), 
         }
     }
     assert!(whole > 50 && inside > 50 && between > 50, "{whole}, {inside}, {between}");
+    Ok(())
+}
+
+/// A count in the header that SQLite did not go by, as it was not written with
+/// the last change, is one it goes by after a commit. The first write puts it
+/// right, and the savepoint that began the transaction takes that back. The
+/// twin is stock SQLite on a file on a disk, which is as damaged.
+#[test]
+fn a_wrong_count_that_a_savepoint_brought_back_gives_no_snapshot() -> Result<(), Error> {
+    let scratch = ScratchDirectory::new("wrong-count");
+    let taken_back = "SAVEPOINT a; UPDATE t SET v = 8; ROLLBACK TO a; RELEASE a;";
+    let corrupt = Some(rusqlite::ErrorCode::DatabaseCorrupt);
+    for (page_size, more) in [(512, 1), (4096, 1), (4096, 5000), (65_536, 1)] {
+        let what = format!("pages of {page_size}, {more} too many");
+        let mut stock = Connection::open_in_memory()?;
+        stock.execute_batch(&format!(
+            "PRAGMA page_size={page_size}; CREATE TABLE t(v); INSERT INTO t VALUES (7);"
+        ))?;
+        let mut image = stock.serialize("main")?.to_vec();
+        image[28..32].copy_from_slice(&(2_u32 + more).to_be_bytes());
+        image[92..96].fill(0xEE);
+
+        let path = scratch.0.join(format!("{page_size}-{more}.db"));
+        fs::write(&path, &image).expect("the scratch directory takes a file");
+        let file = Connection::open(&path)?;
+        assert_eq!(sum_v(&file)?, 7, "{what}");
+        file.execute_batch(taken_back)?;
+        drop(file);
+        assert_eq!(cannot_read(&Connection::open(&path)?), corrupt, "{what}");
+
+        let base = Db::import_bytes(&image, Options::default())?.head();
+        let fork = base.fork()?;
+        fork.conn().execute_batch(taken_back)?;
+        assert_eq!(cannot_read(fork.conn()), corrupt, "{what}");
+        assert!(no_snapshot(fork.snapshot()).contains("more pages than it has"), "{what}");
+        // The message says what takes it back.
+        fork.conn().execute_batch("VACUUM")?;
+        let after = fork.snapshot()?;
+        assert_eq!(after.read(sum_v)?, 7, "{what}");
+        after.read(integrity_ok)?;
+
+        // A call has a transaction, so its savepoints do not begin one, unless
+        // it ends that first.
+        let ((), after) = base.apply(|tx| tx.execute_batch(taken_back))?;
+        assert_eq!(after.read(sum_v)?, 7, "{what}");
+        after.read(integrity_ok)?;
+        let ended = format!("COMMIT; {taken_back} BEGIN;");
+        assert!(
+            no_snapshot(base.apply(|tx| tx.execute_batch(&ended)))
+                .contains("more pages than it has"),
+            "{what}"
+        );
+        let put_right = format!("COMMIT; {taken_back} VACUUM; BEGIN;");
+        let ((), after) = base.apply(|tx| tx.execute_batch(&put_right))?;
+        assert_eq!(after.read(sum_v)?, 7, "{what}");
+        after.read(integrity_ok)?;
+        let mut transaction = base.begin()?;
+        transaction.conn().expect("it is open").execute_batch(&ended)?;
+        assert!(no_snapshot(transaction.commit()).contains("more pages than it has"), "{what}");
+
+        // The connection of a `read` can do that to its own copy alone.
+        let read = base.read(|conn| {
+            conn.execute_batch(taken_back)?;
+            Ok(cannot_read(conn))
+        })?;
+        assert_eq!(read, corrupt, "{what}");
+        assert_eq!(base.read(sum_v)?, 7, "{what}");
+        assert!(base.export_bytes() == image, "{what}: the image was written to");
+    }
     Ok(())
 }
 

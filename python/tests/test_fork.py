@@ -200,7 +200,7 @@ def test_a_commit_a_quota_refused_without_a_journal_gives_no_snapshot():
     with contextlib.suppress(forklite.SqliteError):
         transaction.executescript("ROLLBACK;")
     transaction.executescript("BEGIN;")
-    refused(transaction.commit, "more pages than were written")
+    refused(transaction.commit, "more pages than it has")
     assert db.head.size_bytes == 0
     assert db.head.execute("CREATE TABLE t(v)").query("SELECT * FROM t") == []
 

@@ -101,6 +101,7 @@ file so, each held by a test in `smoke.rs`:
 | `locking_mode=EXCLUSIVE`, then `journal_mode=WAL`. SQLite takes the mode because an exclusive lock needs no shared memory, and finds at the next statement that it can open no log | The whole database, with WAL mode in the header | `journal_mode=MEMORY` or `OFF` takes it back with its rows. `DELETE`, `TRUNCATE` and `PERSIST` fail with `SQLITE_CANTOPEN`, because they want a file for the journal of that very change |
 | The backup API into a fork, from a source in WAL mode | The same | No change of the journal mode helps: the connection is not in WAL mode as far as it knows, and cannot read the header that says so |
 | `journal_mode=OFF`, and a commit is refused part way, which a page quota does in a call of `apply` or a transaction from `begin` | The first page, whose header counts every page of the transaction, and only some of the others | Nothing. The call is over, and what it wrote is lost. The snapshot it began from is as it was |
+| An image whose header counts too many pages, with a count SQLite does not go by because it was not written with the last change. `SAVEPOINT` begins a transaction, its first write is taken back with `ROLLBACK TO`, and `RELEASE` commits | The whole database. The write had put the count right, the rollback put the wrong one back, and the commit marked it as written with the last change. Stock SQLite does that to a file on a disk, and then says that it is malformed | `VACUUM` takes it back with its rows: it goes by the length of the file. Other statements that read or write fail with `SQLITE_CORRUPT`. The image reads as before |
 
 The state is refused where it is frozen and not where it comes about. A fork is
 the caller's own connection, `journal_mode=OFF` is of use on one that only
@@ -122,18 +123,24 @@ gives back the image, and not that file, if nothing was written: a database
 nobody wrote to is exported as the bytes that came in.
 
 The zeros are pages of the tree where SQLite's page is larger than 4 KiB: up to
-fifteen, for each connection that is open on such an image. A hole would read
-the same and take nothing. But a rollback writes back every page it has the
-first contents of, and under a page quota that has to need no room. It needs
-none where the bytes are there already, and some in a hole: with 65,536 byte
-pages, a commit that the quota refused could not be rolled back, and left a
+fifteen, for each connection that is open on such an image, and for each
+snapshot of what was written straight on it: two of those do not share them, and
+two snapshots of one version that was written do. They are also written again
+for each connection that is handed out: a `read` that does nothing took six to
+seven times as long on an image that ends inside a page of 64 KiB as on a whole
+one, at every call. After a write there is nothing left to make whole. A hole
+would read the same and take nothing. But a rollback writes back every page it
+has the first contents of, and under a page quota that has to need no room. It
+needs none where the bytes are there already, and some in a hole: with 65,536
+byte pages, a commit that the quota refused could not be rolled back, and left a
 damaged database for a closure that went on.
 
 It is done before SQLite writes and not after, because a commit that was refused
 part way can end inside a page too, with a page larger than 4 KiB. From the
 length alone the two are not told apart: a file that shrank and grew again can
-end where the image did. As it is, no file is short when a connection gets it,
-and every file that is short when it is done has lost something.
+end where the image did. As it is, no file is short when a connection gets it.
+One that is short when the connection is done has lost something, or has the
+wrong count of the last row above, and SQLite opens neither.
 
 The zeros are what a connection of the library reads there, before a write and
 after it. They are not always what SQLite makes of the file on a disk. The VFS
@@ -150,8 +157,10 @@ or a commit that is refused. The header can be sound afterwards and the file as
 long as it says. Of 2,000 rows, an `INSERT` that was rolled back left 34 of its
 own and `PRAGMA integrity_check` said `ok`; an `UPDATE` left most rows changed
 and the table damaged. Such a snapshot is made, and SQLite can also find its
-schema malformed and read nothing of it. To look for the damage would take a
-reading of the whole database, and would not find the first of the two.
+schema malformed and read nothing of it. The savepoint of the last row above
+does that too where the wrong count is too low, and stock SQLite finds the same
+in the file on a disk. To look for the damage would take a reading of the whole
+database, and would not find the first of them.
 
 Both `promote` and `compare_and_promote` take a snapshot of another `Db` of the
 process too. The head is then that
