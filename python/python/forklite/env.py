@@ -47,10 +47,9 @@ import traceback
 from _thread import start_new_thread
 from concurrent.futures import ThreadPoolExecutor
 from queue import Empty, SimpleQueue
-from time import perf_counter_ns
 from types import GenericAlias
 
-from . import Database, Snapshot, SqliteError
+from . import Database, Snapshot
 from . import load as _load
 from . import loads as _loads
 from ._forklite import _Counts
@@ -60,9 +59,6 @@ __all__ = ["Environment", "Episode", "Outcome"]
 # How long the thread that called `map` waits before it looks up, in seconds:
 # before Python 3.14 it takes no interrupt on Windows while it waits.
 _MOMENT = 0.05
-
-# SQLite's result codes for an error of the SQL and for a refusal.
-_SQLITE_ERROR, _SQLITE_AUTH = 1, 23
 
 
 class Environment:
@@ -629,14 +625,6 @@ class Outcome:
         return self._exception
 
 
-def _is_refusal(error):
-    # The codes of SQLite: a function that is refused has that of a misspelt
-    # one, and only the message, which SQLite begins with these words, tells.
-    return error.code == _SQLITE_AUTH or (
-        error.code == _SQLITE_ERROR and str(error).startswith("not authorized to use function")
-    )
-
-
 class Episode:
     """A line of snapshots that starts at the base of its environment, or
     where another episode was if it is a branch of that one.
@@ -671,19 +659,19 @@ class Episode:
         was, with nothing of what it wrote. One that writes nothing leaves
         the episode at the same snapshot.
         """
-        began = perf_counter_ns()
-        transaction, refused = None, False
+        began = self._counts.now()
+        transaction = None
         try:
             with self._current.begin() as transaction:
                 rows = transaction.query(statement, params)
-            self._current = transaction.snapshot
-            return rows
-        except SqliteError as error:
-            refused = _is_refusal(error)
-            raise
+            after = transaction.snapshot
         finally:
-            given = transaction is not None and transaction._given
-            self._counts.add(given, given and refused, perf_counter_ns() - began)
+            self._counts.add(transaction, began)
+        # The last thing, with no call after it: Python raises an interrupt,
+        # or an exception that another thread sends, when a call returns, and
+        # one that is raised here is to find the episode where it was.
+        self._current = after
+        return rows
 
     def checkpoint(self):
         """The snapshot the episode is at. It never changes, and it is kept

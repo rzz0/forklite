@@ -1,11 +1,12 @@
 //! What the calls of `Episode.sql` did, counted.
 
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use pyo3::prelude::*;
 
 use crate::lock;
+use crate::transaction::Transaction;
 
 #[derive(Clone, Copy, Default)]
 struct Counted {
@@ -23,8 +24,9 @@ struct Counted {
 /// so nobody waits for more than an addition, and neither a signal handler
 /// nor an exception that is sent to the thread can leave it taken.
 #[pyclass(module = "forklite", name = "_Counts", frozen)]
-#[derive(Default)]
 pub(crate) struct Counts {
+    /// What `now` counts from.
+    made: Instant,
     counted: Mutex<Counted>,
 }
 
@@ -32,12 +34,23 @@ pub(crate) struct Counts {
 impl Counts {
     #[new]
     fn new() -> Self {
-        Counts::default()
+        Counts { made: Instant::now(), counted: Mutex::default() }
     }
 
-    /// Adds one call: whether it handed its statement to SQLite, whether
-    /// that was refused, and how long the call took.
-    fn add(&self, given: bool, refused: bool, nanoseconds: u64) {
+    /// The clock of `add`, in nanoseconds.
+    fn now(&self) -> u64 {
+        u64::try_from(self.made.elapsed().as_nanos()).unwrap_or(u64::MAX)
+    }
+
+    /// Adds one call that began when `now` gave `began`, with what became
+    /// of the statement of its transaction, if it had one.
+    ///
+    /// All of it is in here because Python raises an interrupt, or an
+    /// exception that is sent to a thread, between two calls: one that comes
+    /// as this returns finds the call counted.
+    fn add(&self, transaction: Option<&Transaction>, began: u64) {
+        let (given, refused) = transaction.map_or((false, false), Transaction::fate);
+        let nanoseconds = self.now().saturating_sub(began);
         let mut counted = lock(&self.counted);
         counted.statements = counted.statements.saturating_add(u64::from(given));
         counted.refused = counted.refused.saturating_add(u64::from(refused));
