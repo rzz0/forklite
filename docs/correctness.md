@@ -368,10 +368,25 @@ The remedies were tried on random trees made with 0.1.1. `'rebuild'` repaired
 each of 1,966 damaged indexes and took the word out of each of 5,527.
 `'optimize'`, which a contentless table allows too, took the word out of each of
 8,292, but left 434 of 2,975 damaged indexes as they were. After either, bytes
-of the word could still be in the free space of an exported file. A `VACUUM`
-took them out in every case; `VACUUM` alone left the word in the index. The
-bytes in free space are not of this defect: a connection of its own leaves them
-as well, unless `PRAGMA secure_delete` is on.
+of the word could still be in the free space of an exported file. They are not
+of this defect: a connection of its own leaves them as well, unless
+`PRAGMA secure_delete` is on. Setting that before the `'rebuild'` is too late,
+because pages that were freed earlier are not written again: the bytes were
+still in the file in each of 1,346 trees.
+
+`VACUUM` took the bytes out in every case, but it is not harmless. It may give
+new rowids to a table without an `INTEGER PRIMARY KEY`, and an FTS5 table with
+external content goes by them. With gaps in the rowids, `'rebuild'` and then
+`VACUUM` left 462 of 466 such tables with wrong rows. `PRAGMA integrity_check`
+said `ok` of each; the `'integrity-check'` command finds it when it is given the
+rank 1. A second `'rebuild'` put all of them right. It cannot do that for a
+contentless table, or for an ordinary one that holds the rowids of another
+table, and there no check tells. So the changelog says who must not run
+`VACUUM`. `VACUUM` alone left the word in the index. The advice as it stands
+there was followed on 4,319 random trees and 48 made by hand, with both
+versions: each word found its own row and no other, the index was sound and
+without the deleted word, and where the advice allows the `VACUUM`, the word was
+gone from the file as well.
 
 `PRAGMA integrity_check` looks into FTS5 since SQLite 3.44.0, by its release
 notes. Of the same damaged files 3.38.2 says `ok`, and 3.49.1 and 3.53.4 report
