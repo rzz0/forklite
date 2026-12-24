@@ -32,6 +32,7 @@ from there.
 
 :meth:`Environment.map` gives an :class:`Outcome` for each item, a value or
 what is left of an exception, so a call that fails does not end the others.
+With a :class:`Keep` it writes the states of those that failed to files.
 
 The SQL of an episode is held to what its database was opened with: the
 policy, the limits on what a statement returns, the deadline and the page
@@ -59,8 +60,9 @@ from . import Database, Error, Snapshot
 from . import load as _load
 from . import loads as _loads
 from ._forklite import _Counts
+from ._writer import Writer as _Writer
 
-__all__ = ["Environment", "Episode", "Outcome"]
+__all__ = ["Environment", "Episode", "Keep", "Outcome"]
 
 # How long the thread that called `map` waits before it looks up, in seconds:
 # before Python 3.14 it takes no interrupt on Windows while it waits.
@@ -270,6 +272,7 @@ class Environment:
         on_outcome=None,
         cancel=None,
         keep_exceptions=False,
+        keep=None,
     ):
         """Calls `task(episode, item)` for each of `items`, with a new
         episode for each, on `workers` threads, and returns an `Outcome` for
@@ -327,6 +330,16 @@ class Environment:
         other. With `keep_exceptions` the outcome holds the exception as well,
         and so the frames of its traceback and what is in them, the episode
         among it.
+
+        `keep` is a `Keep`, which writes the snapshot the episode of a call is
+        at to a file when the call ends, for the outcomes it is asked for. It
+        does so on the thread that ran the call and before `on_outcome`, which
+        finds the path in the outcome. A slow write holds that thread and
+        nothing else. An `Exception` of the write or of the `when` of the
+        `Keep` is told in the outcome, as `keep_error`, and stops nothing. So
+        is one that another thread sends while one of the two runs. One that
+        is not an `Exception` stops the calls as one of a call does, and that
+        call has its outcome.
         """
         if not callable(task):
             raise TypeError(f"the task is called for each item, and {type(task).__name__} is not")
@@ -336,6 +349,8 @@ class Environment:
             )
         if cancel is not None and not isinstance(cancel, threading.Event):
             raise TypeError(f"cancel is a threading.Event or None, not {type(cancel).__name__}")
+        if keep is not None and not isinstance(keep, Keep):
+            raise TypeError(f"keep is a Keep or None, not {type(keep).__name__}")
         if workers is None:
             workers = self._database.pool_size or 1
         else:
@@ -532,6 +547,8 @@ class Environment:
         def call(index, item, episode):
             try:
                 outcomes[index] = _outcome(task, episode, item, keep_exceptions)
+                if keep is not None:
+                    keep._see(outcomes[index], index, episode, keep_exceptions)
                 if on_outcome is not None:
                     on_outcome(outcomes[index], item, index, episode)
             except BaseException as error:
@@ -617,17 +634,106 @@ def _name(kind):
     return type.__dict__["__qualname__"].__get__(kind)
 
 
+def _words(error):
+    """The message of an exception, and its text as Python prints it."""
+    # Both run code of the class of the error, which may fail too.
+    try:
+        # A string of Python: `str()` lets one of a class of its own by.
+        message = str.__str__(str(error))
+    except Exception:
+        message = "<the exception has no message: its str() failed>"
+    try:
+        return message, "".join(traceback.format_exception(error))
+    except Exception:
+        return message, f"{_name(type(error))}: {message}\n"
+
+
+class Keep:
+    """Which states of the calls of `Environment.map` are kept in files, and
+    what was kept.
+
+    `when(outcome)` says whether the state of that call is kept. Without it
+    those are kept whose outcome is not `ok`. It is called on the thread of
+    the call, and two of these can run at once.
+
+    The state is the snapshot the episode of the call is at when the call
+    ends. It is written to `state.db` in a new directory of its own below
+    `directory`, which is made if it is not there. That of the item at index 3
+    is `item-000003`, or `item-000003-2` and so on if something has that name:
+    nothing that is there is replaced or removed. The file is the database,
+    all of it, and nothing says beside it what was run.
+
+    At most `max_files` files are written, and `max_bytes` bytes, each file
+    counted with the `size_bytes` of its snapshot. A state that is over what
+    is left is left out. The budget is of this object: two calls of `map` that
+    are given it share it, and what was in the directory is not in it.
+    """
+
+    __slots__ = ("_when", "_writer")
+
+    def __init__(self, directory, when=None, max_files=20, max_bytes=268_435_456):
+        if when is not None and not callable(when):
+            raise TypeError(f"when is called for each outcome, and {type(when).__name__} is not")
+        max_files, max_bytes = operator.index(max_files), operator.index(max_bytes)
+        if max_files < 0 or max_bytes < 0:
+            raise ValueError(
+                f"max_files and max_bytes are zero or more, not {max_files} and {max_bytes}"
+            )
+        self._when = when
+        self._writer = _Writer(directory, max_files, max_bytes)
+
+    @property
+    def written(self):
+        """The paths of the files that were written, in a tuple."""
+        return tuple([path for path, _ in self._writer.written])
+
+    @property
+    def bytes_written(self):
+        """The size of those files together."""
+        return sum([size for _, size in self._writer.written])
+
+    @property
+    def left_out(self):
+        """How many states were not written because they were over what was
+        left of the budget."""
+        return self._writer.left_out
+
+    def _see(self, outcome, index, episode, keep_exceptions):
+        told = []
+        try:
+            if not outcome.ok if self._when is None else self._when(outcome):
+                self._writer.write(f"item-{index:06}", episode.checkpoint(), told)
+        except Exception as error:
+            try:
+                outcome._keep_error = _words(error)[1]
+            finally:
+                # The `when` may raise the exception the outcome keeps.
+                if not keep_exceptions:
+                    _drop_tracebacks(error)
+        finally:
+            if told:
+                outcome._kept = told[0]
+
+
 class Outcome:
     """What became of one item of `Environment.map`: the value its call
     returned, or the exception it raised. `ok` says which.
 
     Outcomes are made by `map`. One holds the value as the call returned it,
-    and of an exception its type and two texts. It holds nothing else: not
-    the item, not the episode and, unless `map` was told `keep_exceptions`,
-    not the exception.
+    and of an exception its type and two texts, and what a `Keep` did, in a
+    path and a text. It holds nothing else: not the item, not the episode and,
+    unless `map` was told `keep_exceptions`, not the exception.
     """
 
-    __slots__ = ("_error_message", "_error_text", "_error_type", "_exception", "_value")
+    __slots__ = (
+        "_error_message",
+        "_error_text",
+        "_error_type",
+        "_exception",
+        "_keep_error",
+        "_kept",
+        "_value",
+    )
 
     __class_getitem__ = classmethod(GenericAlias)
 
@@ -635,18 +741,10 @@ class Outcome:
         self._value = value
         self._exception = error if keep_exception else None
         self._error_type = self._error_message = self._error_text = None
+        self._kept = self._keep_error = None
         if error is not None:
             self._error_type = type(error)
-            # Both run code of the class of the error, which may fail too.
-            try:
-                # A string of Python: `str()` lets one of a class of its own by.
-                self._error_message = str.__str__(str(error))
-            except Exception:
-                self._error_message = "<the exception has no message: its str() failed>"
-            try:
-                self._error_text = "".join(traceback.format_exception(error))
-            except Exception:
-                self._error_text = f"{_name(type(error))}: {self._error_message}\n"
+            self._error_message, self._error_text = _words(error)
 
     def __repr__(self):
         if self.ok:
@@ -688,6 +786,19 @@ class Outcome:
         """The exception the call raised with its traceback, as Python prints
         it, or `None`."""
         return self._error_text
+
+    @property
+    def kept(self):
+        """The path of the file the state of the call was kept in, or `None`
+        if it was not."""
+        return self._kept
+
+    @property
+    def keep_error(self):
+        """What went wrong as the state was to be kept, in the `when` or in
+        the write, with its traceback as Python prints it, or `None`. A state
+        that was left out for the budget is no error."""
+        return self._keep_error
 
     @property
     def exception(self):

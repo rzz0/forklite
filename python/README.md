@@ -481,7 +481,8 @@ failures = [outcome.error_message for outcome in outcomes if not outcome.ok]
 |---|---|
 | `Environment` | A database and a base: `database`, `base`, `episode()` for a new episode, `run`, `map`. `Environment(database, base=None)` is of a database you opened; `Environment.load(path)` and `Environment.loads(data)` open one, and `Environment.restore(state, base)` gives [an episode at a state that was saved](#a-state-and-the-base-it-had) |
 | `Episode` | A line of snapshots, from the base or from where another episode was: `sql`, `checkpoint`, `branch`, `rewind`, `reset`, `diff`, `stats`, and `environment` |
-| `Outcome` | What became of one item of `map`: `ok`, `value`, `error_type`, `error_message`, `error_text`, `exception` |
+| `Outcome` | What became of one item of `map`: `ok`, `value`, `error_type`, `error_message`, `error_text`, `exception`, and `kept` and `keep_error` with a `Keep` |
+| `Keep` | Where `map` writes the states of the calls that failed, and what it wrote: `written`, `bytes_written`, `left_out`. See [below](#keeping-the-states-of-the-calls-that-failed) |
 
 **What holds the SQL is the database.** An episode runs its statements under
 the policy, the limits, the deadline and the quota its database was opened
@@ -661,6 +662,11 @@ episode.sql("INSERT INTO notes VALUES (?)", ("new",))
 changes = episode.diff()              # from state.db, and not from app.db
 ```
 
+A file in WAL mode is refused at `load` with `InvalidImageError`. `save`
+writes none, but another tool that sets `PRAGMA journal_mode=WAL` on
+`state.db` makes it one. `PRAGMA journal_mode=DELETE`, run there, takes it
+back.
+
 The file is an image of the database at that one snapshot, the bytes that
 `to_bytes()` gives, and holds nothing else:
 
@@ -680,8 +686,75 @@ The file is an image of the database at that one snapshot, the bytes that
 A file this program did not write is loaded in the same way, and the policy
 given at `load` holds its schema too. A view or a trigger that does what the
 policy refuses does not stop the `load`: the statement that uses it raises
-`SqliteError`, as said
-[above](#what-sql-may-do-and-how-much-it-returns).
+`SqliteError`. What a table of such a file can have in it that is refused is
+said [above](#what-sql-may-do-and-how-much-it-returns).
+
+### Keeping the states of the calls that failed
+
+`map` writes nothing to a file unless it is given a `Keep`. With one it saves
+the state each call that failed had come to, to be looked at later:
+
+<!-- example: keep-failures -->
+```python
+from forklite.env import Environment, Keep
+
+def attempt(episode, statements):     # called once for each item
+    for statement in statements:
+        episode.sql(statement)
+
+written = [
+    ["DELETE FROM users WHERE id = 1"],
+    ["UPDATE users SET name = 'Ada' WHERE id = 1", "SELECT * FROM missing"],
+]
+env = Environment.load("app.db")
+keep = Keep("failures", max_files=10)
+outcomes = env.map(attempt, written, keep=keep)
+
+for outcome in outcomes:
+    if outcome.kept:                  # the path of failures/item-000001/state.db
+        failed = Environment.load(outcome.kept)
+        changes = env.base.diff(failed.base)
+```
+
+`Keep(directory, when=None, max_files=20, max_bytes=268_435_456)`:
+
+- **Which states**: those of the outcomes that are not `ok`, or those for
+  which `when(outcome)` is true. The state is the snapshot the episode of the
+  call is at when the call ends, so a statement that failed left nothing in
+  it. A call that ends `map`, by an exception that is not an `Exception`, has
+  no outcome and is not kept.
+- **Where**: in `state.db`, in a new directory of its own below `directory`,
+  which is made if it is not there. The name says the place of the item and
+  nothing of its value: `item-000001` is the second item, and
+  `item-000001-2` is another one at that place, of a later `map` or of
+  another process. No file or directory that is there is replaced or removed,
+  and several processes can keep into one directory.
+- **How much**: `max_files` files at most and `max_bytes` bytes, 256 MiB
+  unless told, each file counted with the `size_bytes` of its snapshot. A
+  state that is over what is left is not written, and a smaller one after it
+  still can be. The budget is of the `Keep` and not of the directory: two
+  calls of `map` share that of one `Keep`, and each process has its own.
+- **What it did**: `written` has the paths, `bytes_written` the size of the
+  files together, and `left_out` how many states the budget left out. An
+  `Outcome` has the path as `kept`, or `None`.
+- **What goes wrong** with a write, or in `when`, does not stop the calls or
+  take the place of the error of the task: its text is the `keep_error` of
+  the outcome. So is that of an exception another thread sends while one of
+  the two runs. A `SystemExit`, or another that is not an `Exception`, stops
+  the calls as one of a task does.
+- **When**: on the thread that ran the call, before `on_outcome`, which finds
+  `kept` in the outcome. The call is not over for `map` until the file is
+  written, and a slow write holds its own thread and nothing else. Two calls
+  of `when` can run at once.
+
+**The file is the database, all of it**, with every row the call did not
+touch: the states kept of personal data are personal data. No SQL text and no
+parameter is written beside it. What `error_text` and `keep_error` say stays
+in the outcome.
+
+A file is whole or absent, as `save` has it. A process that is killed as it
+writes can leave a directory with no `state.db` in it, and an unfinished
+`.tmp` file.
 
 #### A state and the base it had
 

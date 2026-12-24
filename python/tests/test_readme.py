@@ -165,13 +165,16 @@ def test_the_example_of_an_option_runs(marker, said, tmp_path, monkeypatch):
     assert (db.deadline, db.quota_pages) == said
 
 
+# A statement that is stopped by `max_rows`, whatever that is.
+ENDLESS = "WITH n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n) SELECT i FROM n"
+
 # What another process says of the state it opened, after the example.
-OPENED = """
+OPENED = f"""
 import forklite
 
 db = env.database
 try:
-    episode.sql("WITH n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n LIMIT 1001) SELECT i FROM n")
+    episode.sql("{ENDLESS}")
 except forklite.LimitError as error:
     limit = str(error)
 tables = [(t.name, t.deleted, [r.values for r in t.inserted], t.updated) for t in changes.tables]
@@ -206,11 +209,44 @@ def test_a_state_kept_in_a_file_is_opened_by_another_process(tmp_path, monkeypat
     # Every option of the first environment holds in the second.
     db = first.database
     assert options[:3] == (db.policy, db.deadline, db.quota_pages) == ("dml_ddl", 5.0, 1_024)
-    assert "1000 rows" in options[3]
+    with pytest.raises(forklite.LimitError) as limit:
+        episode.sql(ENDLESS)
+    assert options[3] == str(limit.value) and "rows" in options[3]
     # It has the row that was kept, and that is its base: the diff has the row
     # written after, and not the table that the first episode made.
     assert notes == base == [("kept",)]
     assert changes == ((), (), [("notes", (), [("new",)], ())])
+
+
+def test_a_kept_state_that_another_tool_put_in_wal_mode_is_refused(tmp_path, monkeypatch):
+    ran("keep-a-state", tmp_path, monkeypatch)
+    for mode in ("wal", "delete"):
+        stock = sqlite3.connect("state.db")
+        assert stock.execute(f"PRAGMA journal_mode={mode}").fetchone() == (mode,)
+        stock.close()
+        if mode == "wal":
+            with pytest.raises(forklite.InvalidImageError, match="WAL"):
+                forklite.env.Environment.load("state.db")
+    opened = forklite.env.Environment.load("state.db")
+    assert opened.base.query("SELECT body FROM notes") == [("kept",)]
+
+
+def test_the_example_of_the_failures_that_are_kept_runs(tmp_path, monkeypatch):
+    names = ran("keep-failures", tmp_path, monkeypatch)
+    fine, failed = names["outcomes"]
+    assert (fine.ok, fine.kept, fine.keep_error) == (True, None, None)
+    # Where the comment of the example says, and nothing else is there.
+    assert "failures/item-000001/state.db" in example("keep-failures")
+    path = tmp_path / "failures" / "item-000001" / "state.db"
+    assert (failed.ok, failed.kept, failed.keep_error) == (False, str(path), None)
+    assert [one for one in (tmp_path / "failures").rglob("*") if one.is_file()] == [path]
+    keep = names["keep"]
+    assert (keep.written, keep.left_out) == ((str(path),), 0)
+    assert keep.bytes_written == path.stat().st_size
+    # What the statement before the one that failed did is in the state.
+    (users,) = names["changes"].tables
+    assert [row.values for row in users.updated] == [(1, "Ada")]
+    assert (users.deleted, users.inserted) == ((), ())
 
 
 def test_a_kept_state_carries_no_option_no_base_and_no_checkpoint(tmp_path, monkeypatch):
@@ -268,7 +304,7 @@ def test_the_schema_of_a_file_is_held_to_the_policy_given_at_load(tmp_path):
 
 def test_every_example_is_run():
     # By the tests above, so this one says something in a run of the whole file.
-    assert ASKED == set(examples())
+    assert ASKED == set(examples()), "holds in a run of the whole file, and of no part of it"
 
 
 def test_the_readme_names_every_class_and_function():
@@ -279,7 +315,8 @@ def test_the_readme_names_every_class_and_function():
     for name in forklite.env.__all__:
         assert f"`{name}`" in text, name
     # And every member of the classes of `forklite.env`.
-    for cls in (forklite.env.Environment, forklite.env.Episode, forklite.env.Outcome):
+    env = forklite.env
+    for cls in (env.Environment, env.Episode, env.Keep, env.Outcome):
         for member in vars(cls):
             if not member.startswith("_"):
                 forms = (f"`{member}`", f"`{member}(", f".{member}`", f".{member}(")

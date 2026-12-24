@@ -78,7 +78,23 @@ class Environment:
         on_outcome: Callable[[Outcome[T], Item, int, Episode], object] | None = None,
         cancel: Event | None = None,
         keep_exceptions: bool = False,
+        keep: Keep | None = None,
     ) -> list[Outcome[T]]: ...
+
+class Keep:
+    def __init__(
+        self,
+        directory: str | PathLike[str],
+        when: Callable[[Outcome], object] | None = None,
+        max_files: int = 20,
+        max_bytes: int = 268_435_456,
+    ) -> None: ...
+    @property
+    def written(self) -> tuple[str, ...]: ...
+    @property
+    def bytes_written(self) -> int: ...
+    @property
+    def left_out(self) -> int: ...
 
 # Made by `Environment.map` and not by a program, so no `__init__` is here.
 class Outcome(Generic[T]):
@@ -92,6 +108,10 @@ class Outcome(Generic[T]):
     def error_message(self) -> str | None: ...
     @property
     def error_text(self) -> str | None: ...
+    @property
+    def kept(self) -> str | None: ...
+    @property
+    def keep_error(self) -> str | None: ...
     @property
     def exception(self) -> Exception | None: ...
 
