@@ -985,8 +985,9 @@ pub fn all() -> Vec<Step> {
                 env: &[(crate::python::TESTS_THE_WHEEL, "1")],
             },
             modes: &[Mode::Python],
-            // The slowest green run seen: 133 s.
-            limit: minutes(10),
+            // The slowest green run seen: 199 s. Ten minutes would do by that, but
+            // a slow runner took 282 s for a run in which one test failed.
+            limit: minutes(15),
         },
     ]
 }
