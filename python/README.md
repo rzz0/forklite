@@ -1065,8 +1065,8 @@ other = episode.diff()
 - **It is a database and not the run.** This does not run the test again as it
   ran: its inputs, the order of the tests, the clock and what its code spoke to
   are not in the files.
-- **They are two databases** and share no page, so `diff` reads every table and
-  is held to the smaller of [their limits](#what-differs-between-two-snapshots).
+- **They are two databases**, so `diff` is held to the smaller of
+  [their limits](#what-differs-between-two-snapshots).
 - **No option is in them**, and no setting of the fork the test had, such as
   `PRAGMA foreign_keys = OFF`. Give them again. The two loads differ in their
   defaults: `Environment.load` holds SQL to the policy `"dml"`, a deadline and a
@@ -1078,8 +1078,8 @@ other = episode.diff()
 ### States made from other states
 
 Tests that start where the orders are paid need not make the schema, the
-customers and the orders again. Each of these states is a snapshot, made once
-from the one before it. As fixtures of pytest, in a `conftest.py`:
+customers and the orders again. Each of these states is a snapshot, made from
+the one before it. As fixtures of pytest, in a `conftest.py`:
 
 <!-- example: states-from-states -->
 ```python
@@ -1133,14 +1133,14 @@ def test_cleanup(database, paid):         # for SQL nobody read
 - **No test spoils a state for another**, on one thread or on many: a snapshot
   never changes. So a fixture of any scope can hold it.
 - **The rest is pytest's.** A fixture takes its parent, and a state no test asks
-  for is not made. With `params` a state and those below it are made once for
-  each: both tests here run twice.
+  for is not made. With `params` a state and those below it are made for each
+  value: both tests here run twice. pytest holds one value at a time, so a state
+  is made again if the order of the tests goes back to its value.
 - **A state is a value.** What is done to its parent later gives another
   snapshot, and does not reach the state. Make it again from that one.
 - **What a state costs** is the pages it does not share with its parent. It
   lives as long as something holds it, such as its fixture, and does not need
-  its parent for that. `live_pages` of `database.stats()` counts the pages of
-  4 KiB of the whole process.
+  its parent for that.
 - **An episode** is held to what `database` was opened with, here a deadline and
   the policy `"dml_ddl"`. The `base` has to be a snapshot of that database.
 
@@ -1218,7 +1218,7 @@ def test_rename(name):
 
 To try every order of a few actions, make a node of each state: a snapshot. A
 child is what one action makes of its parent, on a fork, and a rule is asked at
-each. For SQL the author wrote:
+each. For SQL the author wrote, as a statement that fails ends this search:
 
 <!-- example: a-search-on-forks -->
 ```python
@@ -1248,7 +1248,7 @@ for _ in range(3):
     ]
     found += [path for path, node in below if node.query(broken)]
     level = [(path, node) for path, node in below if not node.query(broken)]
-shortest = found[0]                       # ("ship", "cancel")
+shortest = found[0] if found else None    # ("ship", "cancel")
 ```
 
 For SQL nobody read, episodes hold each statement to the policy and the limits
@@ -1288,9 +1288,10 @@ found_too = [path for done in walks for path in done.result()]
   `database.stats()` is the total, of the whole process.
 - **It does not know a state it has seen.** Two paths can lead to the same rows,
   and `same_as` is false of two nodes that were written apart. A `diff` tells,
-  and reads every table. Two things are cheaper: `same_as` is true of a child
-  and its parent if the action wrote nothing, and a query of the rows the
-  actions touch, if you know which these are, gives a key for a `set`.
+  and reads every table. Two things are cheaper. `same_as` can be true of a
+  child and its parent, after an action that changed nothing, and then they are
+  one state. And if you know which rows the actions touch, a query of these is a
+  key for a `set`, with an `ORDER BY` and as a `tuple`: `query` gives a list.
 - **On threads** the children of one node can be made at once, each on a fork of
   its own. An episode is for one thread at a time, so each has a `branch()`.
 
