@@ -171,9 +171,9 @@ def test_every_snapshot_is_of_the_database_it_came_from_and_of_no_other(tmp_path
 
 
 def test_a_snapshot_another_database_promoted_is_of_that_database():
-    # `promote` takes a snapshot of any database today, and gives its
-    # contents the options of the database that promoted it. The mark says
-    # the same: what comes out is of the database that promoted.
+    # `promote` takes a snapshot of any database, and gives its contents the
+    # options of the database that promoted it. The mark says the same: what
+    # comes out is of the database that promoted.
     one = forklite.loads(image(), max_rows=1)
     two = forklite.Database(max_rows=2)
     foreign = one.head
@@ -191,6 +191,42 @@ def test_a_snapshot_another_database_promoted_is_of_that_database():
     assert not two.compare_and_promote(replaced, foreign)
     assert two.compare_and_promote(head, one.head.execute("DELETE FROM users"))
     assert two.head.is_of(two) and not two.head.is_of(one)
+
+
+def test_a_promoted_snapshot_is_held_to_what_its_new_database_was_opened_with():
+    # In both directions: the snapshot the caller has stays with the
+    # database it was of, and what `promote` makes of it does not.
+    too_long = (
+        "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 100000) "
+        "SELECT count(*) FROM c"
+    )
+    for option, call, code in (
+        ({"policy": "read_only"}, lambda s: s.execute("DELETE FROM users"), sqlite3.SQLITE_AUTH),
+        ({"deadline": 0}, lambda s: s.query(too_long), sqlite3.SQLITE_INTERRUPT),
+        ({"quota_pages": 0}, lambda s: s.execute("DELETE FROM users"), sqlite3.SQLITE_FULL),
+    ):
+        free = forklite.loads(image(), policy="trusted")
+        bound = forklite.loads(image(), **option)
+        from_free, from_bound = free.head, bound.head
+        assert bound.compare_and_promote(from_bound, from_free)
+        free.promote(from_bound)
+        for snapshot in (bound.head, from_bound):
+            with pytest.raises(forklite.SqliteError) as refused:
+                call(snapshot)
+            assert refused.value.code == code, option
+        for snapshot in (free.head, from_free):
+            call(snapshot)
+
+
+def test_a_comparison_is_of_versions_and_not_of_databases():
+    one, two = forklite.loads(image()), forklite.loads(image())
+    foreign, own = one.head, two.head
+    # The contents are equal, and the versions are two.
+    assert not two.compare_and_promote(foreign, foreign) and two.head.same_as(own)
+    assert two.compare_and_promote(own, foreign)
+    # The head is that version now, also as a snapshot of the other database.
+    assert not foreign.is_of(two) and two.compare_and_promote(foreign, own)
+    assert two.head.same_as(own) and one.head.same_as(foreign)
 
 
 def test_the_same_contents_are_not_the_same_database():

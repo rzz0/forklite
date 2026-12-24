@@ -257,11 +257,12 @@ Severity, in one table:
 
 A snapshot keeps its parent's id unless the transaction that produced it left
 the schema cookie different from the cookie it started with; then it gets an id
-no other snapshot has. When the schema has a virtual table it gets one also if
-the transaction changed the file in any way, and every snapshot of a fork gets
-one, changed or not. A pooled connection remembers the id whose schema it
-parsed, takes the id of a child it made, and is pointed only at snapshots that
-carry the id it has.
+no other snapshot has, of this database or of another in the process, whose
+snapshots can be promoted here. When the schema has a virtual table it gets one
+also if the transaction changed the file in any way, and every snapshot of a
+fork gets one, changed or not. A pooled connection remembers the id whose schema
+it parsed, takes the id of a child it made, and is pointed only at snapshots
+that carry the id it has.
 
 Assumptions, the last two only for a schema with a virtual table:
 

@@ -77,6 +77,39 @@ why.
   Existing snapshots and forks keep their own roots, so no connection ever
   sees a root change underneath it.
 
+Both take a snapshot of another `Db` of the process too. The head is then that
+version, with the same pages, and it is a snapshot of the database that
+promoted:
+
+- **Whose options hold.** The head, what is made from it, the head that was
+  replaced and the one `HeadMoved` gives run on the connections of the
+  database that promoted: its `on_connect`, pool, policy, deadline and page
+  quota, and its counters in `Stats`. The snapshot the caller passed, and what
+  is made from it, stay with the database they were of. Either database can be
+  dropped first: the head keeps pages of the other, and none of its
+  connections nor its hook.
+- **The schema** comes as it is, also one that no statement under the policy
+  could have written. What a statement can do through it is what it can do on
+  the same image imported under that policy ("Policy" below).
+- **Which version.** `compare_and_promote` compares versions, as
+  `Snapshot::ptr_eq` does. An `expected` of another database is the head when
+  the head is that version, and a head that went elsewhere and came back is
+  the expected one again. Two imports of one image are two versions. Nothing
+  in Rust says which database a snapshot is of; the Python package has
+  `Snapshot.is_of`.
+- **Not promised.** Nothing in the snapshot is read or checked. A schema SQLite
+  cannot read is found by the first call on the head. Rows that break a foreign
+  key, let in where `on_connect` had turned the check off, are there, and
+  nothing says so. A
+  function, a collation or a module that `on_connect` registers for a schema
+  has to be registered by the database that takes it in, and be the same one.
+  Without the collation of an index, a statement that needs it fails; with
+  another of that name, SQLite can look in the wrong place and miss rows.
+
+Schema ids are handed out once in the process, and not once for each database,
+so a pool that serves versions of several does not take one schema for
+another.
+
 `Snapshot::diff` says what differs between two snapshots: the rows of
 `sqlite_schema`, and for each table the rows inserted, deleted and updated,
 by key (`forklite/src/diff.rs`). Two snapshots of one length that share
@@ -715,6 +748,7 @@ Measured on a table of 4,000 rows in 269 pages (`tests/quota.rs`):
 |---|---|
 | `tests/differential.rs` | random SQL against each fork and against a twin made by a real copy; 10,240 random steps in the long run. The SQL is that of `tests/common/mod.rs`, which the model tests run too: rows of every size up to several overflow pages, statements that fail halfway on a unique index, savepoints rolled back, changes of schema, and tables of three shapes (keyed by the rowid, stored by their key with no rowid, with no key), rows inserted under keys that were freed, `REPLACE`, large values replaced by others of their length, `DELETE` of a whole table, and triggers that write to other tables. A table is compared with its rowids where it has them. Removing either the cache invalidation or the clean-connection check makes it fail. One run is under the policy that allows the most, `DmlDdl`, and the long run takes one seed in seven a second time under it: every statement of that SQL is one the policy allows, so a script does under the policy what it does on a twin that has none, statement by statement. There the integrity check is made on a new connection, because a policy refuses it to a pooled call. With `hex` or the savepoints refused by the policy that run fails |
 | `tests/model.rs` | random lists of the public operations against the same twins: `apply` that succeeds and that fails, `read` that writes and leaves its connection dirty, forks kept open with transactions left open on them, snapshots and forks of forks, `promote`, `compare_and_promote`, export and import, and transactions handed out by `Snapshot::begin`: kept open across other operations, ended by their own statements, committed, abandoned, and two at once on one snapshot that each change the schema, as two forks do too. A failure shrinks to the operations that cause it and its seed is recorded in `proptest-regressions/model.txt`. 256 cases, 16 in the quick verification |
+| `tests/promotion.rs`, a snapshot of another database | whose hook, policy, deadline, quota, pool and counters hold, in both directions; 19 statements through schemas made with no policy, under every policy, against the same image imported; schemas with an equal cookie and other root pages; and random walks of three databases that promote each other, are written to and are dropped, against stock databases |
 | `tests/model_concurrent.rs` | eight threads, each deriving children from shared snapshots through `apply` and through forks and checking them, and the parent again, against its own copy of a twin; the first turns all on one snapshot, with pools of 0, 1, 3 and 16 connections; then the same run on the library with a mechanism taken away, which has to fail. Runs under ThreadSanitizer in CI |
 | `tests/faults.rs` | the cases of `tests/model.rs`, drawn from a fixed seed, on the library with one mechanism taken away at a time: the cache reset, the schema identity, the clean-connection check, the rowid reset, the unbinding of an idle connection, the `expected` of `compare_and_promote`, the new schema id after a schema change in `apply` and in a fork, the refusal to freeze a fork in a write transaction. Each must fail within a fixed number of cases, and with nothing taken away the same cases pass |
 | `tests/cost.rs` | what operations cost, on counters and at two database sizes with the same bounds: a head, a clone and a fork allocate nothing; a read leaves nothing behind; a one-row step costs at most two pages and two paths of the page tree, a ten-row step eleven; a read 300 steps from the base reads the pages a read one step from it does; a thousand steps and reads open no connection, and neither do a thousand transactions that were handed out, committed or abandoned; a schema change opens one; a diff of a snapshot with itself, with a clone or with what a transaction that wrote nothing gave opens no connection and reads no page, and a diff of two snapshots that differ opens one and leaves nothing; a diff of two snapshots with most pages rewritten and no row changed is empty, and looks into the nodes of the page trees on the way to the first page and no other; a thousand live snapshots cost what they changed and nothing once dropped. With connections opened on every call, or left bound while idle, or with an abandoned transaction that is not rolled back, it fails. Needs the cargo feature `probe` |
