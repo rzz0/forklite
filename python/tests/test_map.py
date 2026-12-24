@@ -1587,6 +1587,72 @@ def test_a_start_that_came_to_nothing_is_made_again(lost, monkeypatch):
     assert values(outcomes) == [0] * 4
 
 
+class Late(queue.SimpleQueue):
+    """That of Python 3.11 and 3.12 at its worst, on any version.
+
+    There a `get` with a timeout waits without end if its time was over as it
+    began, unless one before it found the queue empty and nothing was put in
+    since. Here the time always is."""
+
+    def __init__(self):
+        super().__init__()
+        self.found_empty = False
+
+    def put(self, token):
+        self.found_empty = False
+        super().put(token)
+
+    def get(self, block=True, timeout=None):
+        if timeout and not self.found_empty:
+            timeout = None
+        try:
+            return super().get(block, timeout)
+        except queue.Empty:
+            self.found_empty = True
+            raise
+
+
+def test_the_caller_looks_up_though_the_time_was_over_as_its_wait_began(monkeypatch):
+    looked = threading.Event()
+    asked = itertools.count(1)
+    caller = []
+
+    class Asked(threading.Event):
+        def is_set(self):
+            # Before each of the two items there is room for, and before the
+            # first wait. After that only if a wait came to its end.
+            if threading.get_ident() in caller and next(asked) == 4:
+                looked.set()
+            return False
+
+    def task(_episode, item):
+        held(looked)
+        return item
+
+    def call():
+        caller.append(threading.get_ident())
+        return Environment.loads(IMAGE).map(task, range(3), 1, cancel=Asked())
+
+    monkeypatch.setattr("forklite.env.SimpleQueue", Late)
+    assert values(within(call)) == [0, 1, 2]
+
+
+def test_a_thread_that_ends_untold_is_found_though_the_time_was_over(monkeypatch):
+    def call():
+        # The threads of `map` do nothing, and end while they are waited for.
+        monkeypatch.setattr(threading.Thread, "run", lambda _thread: never.wait(0.2))
+        try:
+            return Environment.loads(IMAGE).map(lambda _episode, item: item, range(3), 1)
+        finally:
+            monkeypatch.undo()
+
+    never = threading.Event()
+    monkeypatch.setattr("forklite.env.SimpleQueue", Late)
+    with pytest.raises(RuntimeError, match="ended as it began") as failed:
+        within(call)
+    assert failed.value.outcomes == []
+
+
 def test_a_start_that_is_slow_starts_one_thread(monkeypatch):
     slow, ended = threading.Event(), queue.SimpleQueue()
     asked, seen = [], set()
@@ -1794,9 +1860,13 @@ class Interrupted(Environment):
         self.begun.append(item)
         if len(self.begun) == self.workers:
             self.all_begun.set()
-        if self.after != "hook" or item != 1:
-            held(self.go)
-        self.over.append(item)
+        try:
+            if self.after != "hook" or item != 1:
+                held(self.go)
+        finally:
+            # Over too if that wait ran out: the outcome says so, and `map`
+            # did not leave before it.
+            self.over.append(item)
         return item
 
     def hook(self, _outcome, item, _index, _episode):
@@ -1827,7 +1897,9 @@ class Interrupted(Environment):
     def profile(self, frame, event, arg):
         if event == "c_call" and arg.__name__ == "get" and self.failed:
             self.waits += 1
-            if self.raised or self.waits == 2:
+            # A wait that finds nothing is two calls of `get`: this is the
+            # first of the second wait.
+            if self.raised or self.waits == 3:
                 self.go.set()
         if event.endswith("call") and 0 < self.raised < len(self.wanted):
             # What a trace raises ends the trace, and another is to come.

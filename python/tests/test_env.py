@@ -1499,17 +1499,24 @@ class Interrupted:
 
     def sql(self, statement):
         """What the call raised, or `None`."""
-        before = sys.gettrace(), sys.getprofile()
-        sys.setprofile(self.profile)
-        sys.settrace(self.trace)
-        try:
-            self.episode.sql(statement)
-        except BaseException as error:
-            return error
-        finally:
-            sys.settrace(before[0])
-            sys.setprofile(before[1])
-        return None
+        raised = [None]
+
+        def call(_barrier):
+            sys.setprofile(self.profile)
+            sys.settrace(self.trace)
+            try:
+                self.episode.sql(statement)
+            except BaseException as error:
+                raised[0] = error
+            finally:
+                sys.settrace(None)
+                sys.setprofile(None)
+
+        # On a thread of its own: one that is interrupted in this way can keep
+        # an exception that was put away as the one it handles, and every later
+        # failure on it is shown as if it came of that one.
+        side_by_side(call)
+        return raised[0]
 
 
 @pytest.mark.parametrize(
