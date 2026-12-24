@@ -2649,6 +2649,26 @@ fn a_limit_that_on_connect_sets_is_no_more_in_the_way_of_a_diff_for_its_statisti
     Ok(())
 }
 
+/// What a diff asks of all tables at once is a short statement, and no more in
+/// the way of such a hook than the others.
+#[test]
+fn a_limit_on_the_length_of_a_statement_that_takes_a_diff_takes_its_list_of_tables()
+-> Result<(), Error> {
+    let short: ConnectHook = Arc::new(|conn| {
+        conn.set_limit(Limit::SQLITE_LIMIT_SQL_LENGTH, 100)?;
+        Ok(())
+    });
+    let first = image_from("CREATE TABLE old(v)")?;
+    let second = image_from("CREATE TABLE new(v); INSERT INTO new VALUES (1)")?;
+    let of = |hook: Option<&ConnectHook>| {
+        hooked(&first, hook)?.head().diff(&hooked(&second, hook)?.head())
+    };
+    let whole = of(None)?;
+    assert_eq!((whole.schema_removed.len(), whole.tables.len()), (1, 1));
+    assert_eq!(of(Some(&short))?, whole);
+    Ok(())
+}
+
 // ---------------------------------------------------------------------
 // `Snapshot::diff_summary`, `Snapshot::diff_coverage` and
 // `Snapshot::diff_preview`.

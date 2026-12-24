@@ -138,6 +138,11 @@ moving to a new major version of `rusqlite` counts as a breaking change.
   that bounds the size of the answer: it is told of each row before the row
   is copied, and can end the call. The Python package holds `diff` to
   `max_rows` and `max_bytes` with it.
+- The time of `Snapshot::diff` follows the number of tables and no longer its
+  square: SQLite is asked for the list of them once in a call and not once for
+  each. With 2,000 tables a diff took some thirty times as long. The rows of two
+  schemas are matched in one pass as well, also where a schema written to by hand
+  has thousands of rows under one name. The answers are the same.
 - `Snapshot::diff_summary` counts the rows `diff` would list, table by
   table, and keeps none. It lists each table it did not compare with the
   reason, a virtual table and its shadow tables among them, and is then not
