@@ -623,7 +623,8 @@ at `load`, as for any other file.
   image, or it is at the old one or free, as it was. Files that no name is at
   can be left. The next `put` or `remove` of the name takes them away, and
   `remove` does so for a name that is not there too. An `OSError` of `put`
-  says that the name is as it was.
+  says that the name is as it was, and `put` then takes away what it wrote, if
+  it has a turn for that.
 - **A path is of one `put`** and is never written again. Once the name is
   replaced or removed, the file is gone: `load` raises `FileNotFoundError`, and
   another `get` has the new path. A database that was loaded is not touched, as
@@ -634,16 +635,22 @@ at `load`, as for any other file.
   the file is closed. Open an image to read: what writes to it changes it for
   everyone.
 - **Threads and processes** of one machine can use a directory at once. A call
-  waits for its turn, which is short, as images are written outside of it. The
-  turn is a lock of the system on `catalog.lock`, and a process that ends has
-  it no more, however it ends. A call that has no turn for a minute raises
-  `TimeoutError`. Of two that put one name without `replace`, one is refused.
+  waits for its turn, which is short, as images are written outside of it. A
+  `put` lists the directory in its turn: on one machine that took 5 ms with
+  1,000 images and 50 ms with 20,000. The turn is a lock of the system on
+  `catalog.lock`, and a process that ends has it no more, however it ends. One
+  case is different: if it is killed in its turn, on Linux or macOS, a child
+  that it forked in that turn has the lock until the child ends too. A call
+  that has no turn for a minute raises `TimeoutError`. Of two that put one name
+  without `replace`, one is refused.
 - **The files of others**: the catalog takes for its own `catalog.lock`, which
   is to stay where it is, and `image-<name>.json`, `image-<name>.<digits>` and
   `image-<name>.<digits>.tmp`, with 16 hexadecimal digits. It changes and
-  removes nothing else, nor an `image-<name>.json` that it did not write. A
-  file of yours in the directory of an image stays there, and `remove` then
-  raises `OSError` when the name and the image are gone.
+  removes nothing else, nor an `image-<name>.json` that it did not write, nor
+  an `image-<name>.<digits>` that is a file or a link to a directory, a
+  junction of Windows too: that stays, with all it leads to, and `remove` takes
+  no notice of it. A file of yours in the directory of an image stays there,
+  and `remove` then raises `OSError` when the name and the image are gone.
 
 Use a local drive: a network drive was not tried, and not all of them have
 such locks. That an image outlives a loss of power is not promised, as for
