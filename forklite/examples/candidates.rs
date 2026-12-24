@@ -329,20 +329,12 @@ fn try_all(base: &Snapshot) -> Vec<Trial> {
     })
 }
 
-fn options() -> Options {
-    Options {
-        on_connect: Some(std::sync::Arc::new(|conn: &Connection| {
-            conn.execute_batch("PRAGMA foreign_keys = ON")
-        })),
-        ..Options::default()
-    }
-}
-
 const MIB: f64 = 1024.0 * 1024.0;
 
 fn main() -> Result<(), Error> {
     let orders = std::env::args().nth(1).and_then(|arg| arg.parse().ok()).unwrap_or(200_000);
-    let db = Db::new(options())?;
+    // The bundled SQLite enforces foreign keys without being asked.
+    let db = Db::new(Options::default())?;
     let started = Instant::now();
     let base = seed(&db, &generate(orders))?;
     db.promote(&base);
@@ -393,7 +385,7 @@ mod tests {
     use super::*;
 
     fn small() -> (Db, Snapshot, Vec<Order>) {
-        let db = Db::new(options()).unwrap();
+        let db = Db::new(Options::default()).unwrap();
         let orders = generate(400);
         let base = seed(&db, &orders).unwrap();
         (db, base, orders)
