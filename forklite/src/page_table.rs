@@ -1634,6 +1634,53 @@ mod tests {
         }
     }
 
+    /// What a value gives to a hasher, as it is: two that differ here have
+    /// two hashes, but for a collision of the hasher.
+    #[derive(Default)]
+    struct Given(Vec<u8>);
+
+    impl Hasher for Given {
+        fn write(&mut self, bytes: &[u8]) {
+            self.0.extend_from_slice(bytes);
+        }
+
+        fn finish(&self) -> u64 {
+            unreachable!("what was given is what is looked at")
+        }
+    }
+
+    /// Equal marks have one hash whatever it is made of, also of nothing. But
+    /// a map by marks would then look through all of them each time.
+    #[test]
+    fn the_hash_of_a_mark_is_of_the_root_and_of_the_size() {
+        fn hashes(marks: &[VersionMark]) -> usize {
+            let given = marks.iter().map(|mark| {
+                let mut state = Given::default();
+                mark.hash(&mut state);
+                state.0
+            });
+            given.collect::<std::collections::HashSet<_>>().len()
+        }
+        // One size and many roots, which are all alive, so no two are at one
+        // address.
+        let tables: Vec<PageTable> = (0..100).map(|_| with_levels(1)).collect();
+        let marks: Vec<VersionMark> = tables.iter().map(PageTable::mark).collect();
+        assert!(tables.iter().all(|table| table.size() == tables[0].size()));
+        assert_eq!(hashes(&marks), 100, "the root is not in the hash");
+        // One root and many sizes: a hole at the end of all it has room for.
+        let full = (1u64 << FANOUT_BITS) * P;
+        let mut table = with_levels(1);
+        table.truncate(full).unwrap();
+        let at = table.root.addr();
+        let cut = |by| {
+            table.truncate(full - by).unwrap();
+            assert_eq!(table.root.addr(), at, "the root was copied");
+            table.mark()
+        };
+        let marks: Vec<VersionMark> = (0..100).map(cut).collect();
+        assert_eq!(hashes(&marks), 100, "the size is not in the hash");
+    }
+
     /// What marks are for. The table is the only holder of the version that
     /// was marked, so without the mark its root is written where it is, and
     /// the next version has the address of the one that is gone.
