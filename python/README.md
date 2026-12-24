@@ -7,6 +7,7 @@ what the library is and where it is not the right tool.
 
 **Status: not released.** The names below may still change.
 
+<!-- example: first-look -->
 ```python
 import forklite
 
@@ -168,6 +169,7 @@ SQL of one call on a `Snapshot` has, and of one `Transaction` from its
 nanoseconds or more, some 584 years, raises `ValueError`: the library does
 not count that far, and no deadline is said with `None`.
 
+<!-- example: deadline -->
 ```
 db = forklite.load("app.db", deadline=2.0)
 ```
@@ -201,6 +203,7 @@ its snapshot, and those of one `Transaction` from its `begin` to its end.
 The files are the private copy the call writes and what SQLite keeps in
 temporary files for it. `None`, the default, is no quota.
 
+<!-- example: quota -->
 ```
 db = forklite.load("app.db", quota_pages=16_384)    # 64 MiB
 ```
@@ -297,6 +300,7 @@ and an episode is a line of snapshots of its own: what one episode does no
 other sees, and going back is free. So is a second episode that starts where
 one is, to try another continuation of the same state.
 
+<!-- example: episodes -->
 ```python
 from forklite.env import Environment
 
@@ -450,6 +454,61 @@ ran 7,650 statements a second and one thread 1,308. For a one-row update,
 16 threads ran 69,000 a second, 4 threads 173,000 and one thread 132,000.
 With `pool_size=0` every statement opens a connection and reads the schema:
 19,000 one-row updates a second on its one thread.
+
+### Keeping a state in a file
+
+A snapshot is gone when the process ends. To keep the state an episode is in,
+save its checkpoint:
+
+<!-- example: keep-a-state -->
+```python
+from forklite.env import Environment
+
+options = {"policy": "dml_ddl", "max_rows": 1_000, "deadline": 5.0, "quota_pages": 1_024}
+
+env = Environment.load("app.db", **options)
+episode = env.episode()
+episode.sql("CREATE TABLE notes(body TEXT)")
+episode.sql("INSERT INTO notes VALUES (?)", ("kept",))
+episode.checkpoint().save("state.db")
+```
+
+Another process, or the same one later, opens the file as it opens any other:
+
+<!-- example: open-a-state -->
+```python
+from forklite.env import Environment
+
+options = {"policy": "dml_ddl", "max_rows": 1_000, "deadline": 5.0, "quota_pages": 1_024}
+
+env = Environment.load("state.db", **options)    # the options, given again
+episode = env.episode()               # starts at what was saved
+notes = episode.sql("SELECT body FROM notes")
+episode.sql("INSERT INTO notes VALUES (?)", ("new",))
+changes = episode.diff()              # from state.db, and not from app.db
+```
+
+The file is an image of the database at that one snapshot, the bytes that
+`to_bytes()` gives, and holds nothing else:
+
+- **No option is in it**: no policy, no limit, no deadline and no quota. Give
+  each again at `load`. One that is left out has the default of
+  `Environment.load`, whatever the first database was opened with.
+- **It has no base other than itself.** What was saved is the base of the
+  environment that opens it, so `reset()` goes back to that and `diff()` is
+  from that: what the first episode had changed before is not in the answer.
+  To compare with the old base, load that as well:
+  `Environment.load("app.db").base.diff(episode.checkpoint())`.
+- **No other checkpoint is in it**, and one of the first environment is of
+  another database: `rewind` refuses it with `ValueError`.
+- **`save` replaces a file that is there** and does not ask, whole or not at
+  all, as said [above](#the-objects).
+
+A file this program did not write is loaded in the same way, and the policy
+given at `load` holds its schema too. A view or a trigger that does what the
+policy refuses does not stop the `load`: the statement that uses it raises
+`SqliteError`, as said
+[above](#what-sql-may-do-and-how-much-it-returns).
 
 ## Three things to know
 
