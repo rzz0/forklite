@@ -1,5 +1,6 @@
 """A branch of a snapshot with a connection of its own."""
 
+import contextlib
 import gc
 import sqlite3
 
@@ -167,7 +168,7 @@ def test_a_fork_that_rolled_back_without_a_journal_gives_no_snapshot():
 def test_a_fork_in_wal_mode_gives_a_snapshot_once_it_is_taken_out_of_it(db):
     with db.head.fork() as fork:
         fork.executescript("PRAGMA locking_mode=EXCLUSIVE; PRAGMA journal_mode=WAL;")
-        refused(fork.snapshot, "`PRAGMA journal_mode=MEMORY` on the same fork")
+        refused(fork.snapshot, "`PRAGMA journal_mode=MEMORY` on the same connection")
         refused(fork.fork, "WAL mode")
         fork.executescript("PRAGMA journal_mode=MEMORY; DELETE FROM users WHERE id = 1;")
         after = fork.snapshot()
@@ -184,6 +185,24 @@ def test_a_script_that_ends_its_transaction_in_wal_mode_gives_no_snapshot(db):
     transaction.executescript(script)
     refused(transaction.commit, "WAL mode")
     assert db.head.query(NAMES) == BASE
+
+
+def test_a_commit_a_quota_refused_without_a_journal_gives_no_snapshot():
+    db = forklite.Database(policy="trusted", quota_pages=8)
+    transaction = db.head.begin()
+    transaction.executescript(
+        "COMMIT; PRAGMA journal_mode=OFF; BEGIN; CREATE TABLE t(v);"
+        "INSERT INTO t VALUES (zeroblob(60000));"
+    )
+    with pytest.raises(forklite.SqliteError, match="full"):
+        transaction.executescript("COMMIT;")
+    # SQLite may have ended the transaction with the error, or not.
+    with contextlib.suppress(forklite.SqliteError):
+        transaction.executescript("ROLLBACK;")
+    transaction.executescript("BEGIN;")
+    refused(transaction.commit, "more pages than were written")
+    assert db.head.size_bytes == 0
+    assert db.head.execute("CREATE TABLE t(v)").query("SELECT * FROM t") == []
 
 
 def test_a_fork_of_a_fork_starts_from_what_was_committed(db):

@@ -895,44 +895,89 @@ fn is_wal(header: &[u8]) -> bool {
 
 /// What [`frozen`] says of a file that has bytes and no header.
 const NO_HEADER: &str = "SQLite left no header in this database, so nothing could open a snapshot \
-     of it. A rollback with `PRAGMA journal_mode=OFF` does that. Discard the fork, and roll back \
-     only where there is a journal";
+     of it. A rollback with `PRAGMA journal_mode=OFF` does that. What was written is lost; roll \
+     back only where there is a journal";
 
 /// What [`frozen`] says of a file whose header says WAL mode.
 const LEFT_IN_WAL: &str = "this database was put in WAL mode, in which nothing could open a \
-     snapshot of it. If a pragma did that, `PRAGMA journal_mode=MEMORY` on the same fork takes it \
-     back. If the backup API copied it from a database in WAL mode, run `PRAGMA \
+     snapshot of it. If a pragma did that, `PRAGMA journal_mode=MEMORY` on the same connection \
+     takes it back: on that of a fork now, on that of a call or a transaction only before it \
+     ends. If the backup API copied it from a database in WAL mode, run `PRAGMA \
      journal_mode=DELETE` on that one and copy it into a new fork";
 
-/// The length a file of `held` bytes has to be given, when it ends inside
-/// the last page its header counts.
+/// What [`frozen`] says of a file whose header counts more than it has.
+const CUT_SHORT: &str = "the header of this database counts more pages than were written, so \
+     nothing could open a snapshot of it. A commit that is refused part way, by a page quota for \
+     one, does that with `PRAGMA journal_mode=OFF`. What was written is lost; keep the journal \
+     where a write can be refused";
+
+/// An image that ends inside its last page, and the file a connection gets
+/// for it. See [`to_open`].
+struct PartImage {
+    /// The bytes that were imported.
+    image: PageTable,
+    /// The same with the last page whole. Kept so that the file is known
+    /// again while nothing was written to it: what is held here is shared, so
+    /// a write to the file gives it another root.
+    opened: PageTable,
+}
+
+/// The file a connection is to have for `table`, and more of it where that is
+/// not `table` itself.
 ///
-/// An import takes such a file while the header has no count that SQLite goes
-/// by. The first transaction that writes puts one there, and SQLite leaves the
-/// end where it was, unless it writes the last page too. A file that lacks a
-/// whole page is another matter, and one that SQLite does not open.
-fn whole_length(header: &[u8], held: u64) -> Option<u64> {
-    let said = length_in_header(header)?;
-    let page = u64::from(page_size_in_header(*header.get(16..)?.first_chunk()?)?);
-    let missing = said.checked_sub(held)?;
-    (missing > 0 && missing < page).then_some(said)
+/// It is another for an image that ends inside a page. Either its header has
+/// no length that SQLite goes by, and SQLite takes the page as one it has; or
+/// there are bytes after the last page, and SQLite takes their place when the
+/// database grows. A transaction that writes then counts the page in the
+/// header, but SQLite does not always write it, and makes a file longer only
+/// where a whole page is missing. So the connection gets the file with that
+/// page whole, and zeros in the rest of it.
+///
+/// That also keeps two things apart in [`frozen`]. A file that is shorter than
+/// its header says when a connection is done with it was never so from the
+/// start: something was not written.
+fn to_open(table: PageTable) -> (PageTable, Option<Box<PartImage>>) {
+    match with_last_page_whole(&table) {
+        Some(opened) => (opened.clone(), Some(Box::new(PartImage { image: table, opened }))),
+        None => (table, None),
+    }
+}
+
+/// `table` with its last page whole, if it ends inside one.
+fn with_last_page_whole(table: &PageTable) -> Option<PageTable> {
+    let mut field = [0; 2];
+    table.read_at(16, &mut field);
+    let page = u64::from(page_size_in_header(field)?);
+    let size = table.size().checked_next_multiple_of(page)?;
+    if size == table.size() {
+        return None;
+    }
+    let mut whole = table.clone();
+    // The granules that are missing, fifteen at most, are written and not left
+    // as a hole. A rollback writes back every page it has the contents of, and
+    // under a page quota that needs no room where the bytes are there already,
+    // but in a hole it does. The largest table ends where a page does, so
+    // there is room for them.
+    let in_part = table.size().checked_next_multiple_of(u64::try_from(PAGE_SIZE).ok()?)?;
+    let missing = usize::try_from(size.saturating_sub(in_part)).ok()?;
+    whole.write_at(in_part, &vec![0; missing]).ok()?;
+    whole.truncate(size).ok()?;
+    Some(whole)
 }
 
 /// What `file` holds, to make a snapshot of. Every version that SQLite wrote
 /// comes through here before anyone is given it.
 ///
-/// Where the file ends inside its last page the snapshot has the rest of the
-/// page, which is zeros: SQLite reads them so. They are a hole in the tree and
-/// take no memory. The tree gets no level for them, as each ends where a page
-/// of SQLite's does, so two snapshots of one state still share their root. The
-/// file itself stays as SQLite left it.
+/// `part` is the second of what [`to_open`] gave for this file. If nothing was
+/// written since, the answer is the bytes that were imported.
 ///
 /// Fails when the header shows that SQLite could not open the snapshot. It
 /// is looked at as [`check_image`] looks at that of an image. A header that
-/// is sound is no promise about the pages after it: a rollback without a
-/// journal can leave any of them as the transaction wrote them.
-fn frozen(file: &ForkFile) -> Result<PageTable, Error> {
-    let mut table = file.table.lock().clone();
+/// is sound is no promise about the pages after it: without a journal, a
+/// rollback or a commit that is refused can leave any of them as they were
+/// before the transaction, as it wrote them, or in part.
+fn frozen(file: &ForkFile, part: Option<&PartImage>) -> Result<PageTable, Error> {
+    let table = file.table.lock().clone();
     // Nothing was written yet, so there is no header to look at.
     if table.size() == 0 {
         return Ok(table);
@@ -945,8 +990,13 @@ fn frozen(file: &ForkFile) -> Result<PageTable, Error> {
     if is_wal(&header) {
         return Err(Error::InvalidImage(LEFT_IN_WAL));
     }
-    if let Some(whole) = whole_length(&header, table.size()) {
-        table.truncate(whole).map_err(|_| Error::TooLarge)?;
+    if length_in_header(&header).is_some_and(|said| said > table.size()) {
+        return Err(Error::InvalidImage(CUT_SHORT));
+    }
+    if let Some(part) = part
+        && part.opened.ptr_eq(&table)
+    {
+        return Ok(part.image.clone());
     }
     Ok(table)
 }
@@ -1101,6 +1151,9 @@ struct Lease {
     // Declared first so the connection closes before the file is released.
     conn: Connection,
     file: Arc<ForkFile>,
+    /// The snapshot the lease is bound to, where it is an image `file` was
+    /// given another length than: see [`to_open`].
+    part: Option<Box<PartImage>>,
     /// The schema this connection has parsed, or will parse on first use.
     /// `None` when it matches no snapshot.
     schema_id: Option<SchemaId>,
@@ -1133,7 +1186,7 @@ impl Lease {
         if self.conn.transaction_state(None::<&str>)? == TransactionState::Write {
             return Err(Error::TransactionOpen);
         }
-        let mut table = frozen(&self.file)?;
+        let mut table = frozen(&self.file, self.part.as_deref())?;
         let (cookie, counter) = cookie_and_counter(&table);
         let identity = shared.opts.experiment().schema_identity;
         debug_assert_eq!(self.schema_id, Some(base));
@@ -1305,6 +1358,7 @@ impl Shared {
     /// the same schema, or a new one.
     fn checkout(&self, snapshot: &Snapshot) -> Result<Lease, Error> {
         let experiment = self.opts.experiment();
+        let (table, part) = to_open(snapshot.table.clone());
         let pooled = {
             let _probe = probe::span(Phase::PoolTake);
             let mut idle = self.pool.idle.lock();
@@ -1325,9 +1379,8 @@ impl Shared {
         if let Some(mut lease) = pooled {
             {
                 let _probe = probe::span(Phase::Rebind);
-                lease
-                    .file
-                    .rebind(snapshot.table.clone(), experiment.cache_reset == CacheReset::Counter);
+                lease.file.rebind(table, experiment.cache_reset == CacheReset::Counter);
+                lease.part = part;
             }
             if experiment.cache_reset == CacheReset::FileControl {
                 let _probe = probe::span(Phase::CacheReset);
@@ -1398,7 +1451,7 @@ impl Shared {
             }
             None => None,
         };
-        let (conn, file, own, clock) = match self.connect(snapshot, slot.as_ref()) {
+        let (conn, file, own, clock) = match self.connect(table, slot.as_ref()) {
             Ok(connected) => connected,
             Err(e) => {
                 // The call ends here, with no connection. It had a quota
@@ -1412,6 +1465,7 @@ impl Shared {
         Ok(Lease {
             conn,
             file,
+            part,
             schema_id: Some(snapshot.schema_id),
             cookie,
             counter,
@@ -1422,16 +1476,15 @@ impl Shared {
         })
     }
 
-    /// Opens a connection on `snapshot` for a pooled call, and puts on it
+    /// Opens a connection on `table` for a pooled call, and puts on it
     /// what a pooled connection carries: the policy, and the clock of the
     /// deadline.
     fn connect(
         &self,
-        snapshot: &Snapshot,
+        table: PageTable,
         slot: Option<&vfs::Slot>,
     ) -> Result<(Connection, Arc<ForkFile>, Own, Clock), Error> {
-        let (mut conn, file, _) =
-            open_connection(snapshot.table.clone(), &self.opts, self.opts.policy, slot, None)?;
+        let (mut conn, file, _) = open_connection(table, &self.opts, self.opts.policy, slot, None)?;
         // From here on SQLite asks the policy about every statement it
         // compiles on this connection, but for those the library says are
         // its own. What `open_connection` ran, the caller's `on_connect`
@@ -1516,6 +1569,7 @@ impl Shared {
         // cache is purged at the next checkout, whichever way is configured.
         if !self.opts.has(Fault::BoundWhileIdle) {
             lease.file.rebind(PageTable::new(), false);
+            lease.part = None;
         }
         // Nor pages of its own: a temporary file it still has open would
         // take them from the quota of every call it served from here on.
@@ -1612,11 +1666,13 @@ impl Db {
     /// database is read; `PRAGMA integrity_check` looks for it.
     ///
     /// An old file can have no length in its header that SQLite goes by, and
-    /// is taken as long as it is. If it ends inside its last page SQLite reads
-    /// the rest of that page as zeros. The head has the bytes of the image and
-    /// no more, and so does [`Snapshot::export_bytes`]. The first write gives
-    /// the header a length, and the snapshot after it has the last page whole,
-    /// with those zeros.
+    /// is taken as long as it is. If it ends inside its last page, a
+    /// connection reads the rest of that page as zeros. The head has the bytes
+    /// of the image and no more, and so does [`Snapshot::export_bytes`]. The
+    /// first write gives the header a length, and the snapshot after it has
+    /// the last page whole, with those zeros. An image with a few bytes after
+    /// its last page is kept as it is too, until the first write makes them a
+    /// whole page.
     pub fn import_bytes(image: &[u8], opts: Options) -> Result<Db, Error> {
         check_image(image)?;
         let table = PageTable::from_bytes(image).map_err(|_| Error::TooLarge)?;
@@ -1759,12 +1815,14 @@ impl Snapshot {
     /// For one unit of work, [`Snapshot::apply`] is faster because it reuses
     /// connections.
     pub fn fork(&self) -> Result<Fork, Error> {
+        let (table, part) = to_open(self.table.clone());
         let (conn, file, id) =
-            open_connection(self.table.clone(), &self.shared.opts, Policy::Trusted, None, None)?;
+            open_connection(table, &self.shared.opts, Policy::Trusted, None, None)?;
         LIVE_FORKS.fetch_add(1, Ordering::Relaxed);
         Ok(Fork {
             conn,
             file,
+            part,
             shared: self.shared.clone(),
             id: ForkId(id),
             schema: Cell::new((schema_cookie(&self.table), self.schema_id)),
@@ -1777,8 +1835,9 @@ impl Snapshot {
     ///
     /// The connection may be a reused one. `f` must not change connection
     /// settings (pragmas, registered functions); use [`Snapshot::fork`] for
-    /// that. If it does, and leaves a database that nothing could open, the
-    /// call fails as [`Fork::snapshot`] does, with [`Error::InvalidImage`].
+    /// that. If it does, and the header of what it leaves shows that nothing
+    /// could open it, the call fails as [`Fork::snapshot`] does, with
+    /// [`Error::InvalidImage`].
     pub fn apply<T>(
         &self,
         f: impl FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<T>,
@@ -2232,7 +2291,7 @@ impl Snapshot {
     /// times `PRAGMA page_size`. An imported image can be longer, and can
     /// end inside its last page when its header has no count of pages that
     /// SQLite goes by. What counts here is the bytes there are. A snapshot of
-    /// what was written to such an image has its last page whole.
+    /// what was written to an image is a number of whole pages.
     ///
     /// Not part of the stable API.
     #[doc(hidden)]
@@ -2498,6 +2557,9 @@ pub struct Fork {
     // Declared first so the connection closes before the file is released.
     conn: Connection,
     file: Arc<ForkFile>,
+    /// The snapshot the fork was made of, where it is an image `file` was
+    /// given another length than: see [`to_open`].
+    part: Option<Box<PartImage>>,
     shared: Arc<Shared>,
     id: ForkId,
     /// Schema cookie and schema id as of the last snapshot taken.
@@ -2536,7 +2598,7 @@ impl Fork {
     ///
     /// Fails with [`Error::InvalidImage`] too, when the header of the
     /// database shows that nothing could open the snapshot. The fork itself
-    /// then reads nothing either. Three things are known to leave it so:
+    /// then reads nothing either. Four things are known to leave it so:
     ///
     /// - A transaction that is rolled back after `PRAGMA journal_mode=OFF`,
     ///   in a database nothing was written to before, when it was larger than
@@ -2548,13 +2610,20 @@ impl Fork {
     /// - The backup API with a source in WAL mode, which copies the mode as
     ///   well. No journal mode set on the fork takes that back. Run `PRAGMA
     ///   journal_mode=DELETE` on the source and copy it into a new fork.
+    /// - A commit that is refused part way, with `PRAGMA journal_mode=OFF`,
+    ///   when the header was written and pages it counts were not. A page
+    ///   quota refuses writes, and a fork has none: this is known of
+    ///   [`Snapshot::apply`] and of a transaction that was handed out, and
+    ///   what they wrote is lost.
     ///
     /// **Other damage of `journal_mode=OFF` is not noticed.** SQLite does
     /// not say what is in a database after a rollback without a journal, of
-    /// a transaction or of one statement that failed. Where the database had
-    /// content its header stays sound, and the snapshot is made with some of
-    /// what was rolled back in it, or with damaged tables. `PRAGMA
-    /// integrity_check` can say `ok` of such a database.
+    /// a transaction or of one statement that failed, or after a commit that
+    /// was refused. Where the header can be read and the file is as long as
+    /// it says, the snapshot is made, with some of what was undone in it,
+    /// without some of what was not, or with damaged tables or a damaged
+    /// schema, of which SQLite then reads nothing. `PRAGMA integrity_check`
+    /// can also say `ok` of such a database.
     ///
     /// O(1), but for a look at the schema: a fork that does not know yet
     /// whether its schema has a virtual table reads the rows of
@@ -2576,7 +2645,7 @@ impl Fork {
         {
             return Err(Error::TransactionOpen);
         }
-        let mut table = frozen(&self.file)?;
+        let mut table = frozen(&self.file, self.part.as_deref())?;
         let (known_cookie, mut schema_id) = self.schema.get();
         let cookie = schema_cookie(&table);
         let identity = opts.experiment().schema_identity;
@@ -2707,6 +2776,26 @@ mod tests {
             )
             .unwrap();
         fork
+    }
+
+    /// The image a lease was bound to has the pages of the snapshot, so it
+    /// goes when the lease does no work.
+    #[test]
+    #[cfg_attr(miri, ignore = "calls into SQLite, which Miri cannot run")]
+    fn an_idle_connection_holds_no_image_that_ended_inside_a_page() {
+        let mut image = plain().into_snapshot().unwrap().export_bytes();
+        image[28..32].fill(0);
+        image.pop();
+        let db = Db::import_bytes(&image, Options::default()).unwrap();
+        let shared = &db.inner.shared;
+        let lease = shared.checkout(&db.head()).unwrap();
+        assert!(lease.part.as_ref().is_some_and(|part| part.image.ptr_eq(&db.head().table)));
+        shared.checkin(lease);
+        // Once more, with the connection the pool has now.
+        assert_eq!(db.head().apply(|_| Ok(())).unwrap().1.export_bytes(), image);
+        let idle = shared.pool.idle.lock();
+        assert_eq!(idle.len(), 1);
+        assert!(idle.iter().all(|lease| lease.part.is_none()));
     }
 
     #[test]
