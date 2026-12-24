@@ -1,4 +1,4 @@
-"""The first rows of a statement: `query_preview`.
+"""The first rows of a statement: `query_preview`, and `sql_preview` of an episode.
 
 Generated statements and limits are held to three oracles: to `query` on the
 same snapshot with no limit, cut by a model of the rule; to `diff_preview`,
@@ -9,6 +9,8 @@ connection, the statements SQLite calls read-only and that do something all the
 same, and what a statement finds after its first row.
 """
 
+import inspect
+import json
 import sqlite3
 from contextlib import closing
 
@@ -17,6 +19,18 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 import forklite
+from forklite.env import Environment, Episode
+from test_record import (
+    GROUPS,
+    IMAGE,
+    Interrupted,
+    assert_drawn,
+    assert_whole,
+    drawings,
+    fields,
+    moves,
+    outcome_of,
+)
 
 SCHEMA = """
 CREATE TABLE t(id INTEGER PRIMARY KEY, a, b);
@@ -38,10 +52,9 @@ ENDLESS = (
 NOT_UTF8 = "CAST(x'ff' AS TEXT)"
 
 
-def image(*scripts, rows=()):
+def image(rows=()):
     with closing(sqlite3.connect(":memory:")) as conn:
-        for script in (SCHEMA, *scripts):
-            conn.executescript(script)
+        conn.executescript(SCHEMA)
         with conn:
             conn.executemany("INSERT INTO t VALUES (?, ?, ?)", rows)
         return conn.serialize()
@@ -351,7 +364,8 @@ def test_a_statement_that_writes_and_fails_raises_however_few_rows_are_asked(sql
         for where in (db.head, tx):
             with pytest.raises(forklite.SqliteError, match=said) as error:
                 where.query_preview(sql, max_rows=most)
-            assert outcome(where.query, sql) == (type(error.value), str(error.value), error.value.code)
+            of_query = outcome(where.query, sql)
+            assert of_query == (type(error.value), str(error.value), error.value.code)
         # As with any statement that fails, the transaction goes on.
         assert tx.is_open
     assert dump(tx.snapshot) == before
@@ -394,7 +408,9 @@ def test_a_statement_that_reads_does_not_come_to_a_failure_past_the_limit():
             base.query_preview(sql, max_rows=most)
 
 
-@pytest.mark.parametrize("change", ["ADD COLUMN c DEFAULT 5", "RENAME COLUMN a TO c", "DROP COLUMN a"])
+@pytest.mark.parametrize(
+    "change", ["ADD COLUMN c DEFAULT 5", "RENAME COLUMN a TO c", "DROP COLUMN a"]
+)
 @pytest.mark.parametrize("limits", [{}, {"max_rows": 1}, {"max_rows": 0}])
 def test_the_columns_are_those_the_table_has_now(change, limits):
     # The statement is in the cache of the connection as it was compiled
@@ -552,17 +568,16 @@ EFFECTS = [
 @pytest.mark.parametrize("sql", EFFECTS)
 @pytest.mark.parametrize("policy", ["trusted", "dml_ddl"])
 def test_a_statement_with_an_effect_leaves_what_it_leaves_after_query(sql, policy):
-    script = """
-    PRAGMA auto_vacuum = 2; VACUUM;
-    CREATE VIRTUAL TABLE words USING fts4(word);
-    INSERT INTO words VALUES ('one'), ('two'); INSERT INTO words VALUES ('three');
-    """
     rows = [(n, n, "x" * 500) for n in range(400)]
-    with closing(sqlite3.connect(":memory:")) as conn:
-        conn.deserialize(image(script, rows=rows))
-        conn.execute("DELETE FROM t WHERE id > 40")
-        conn.commit()
-        data = conn.serialize()
+    with forklite.loads(image(rows=rows)).fork() as fork:
+        # Pages that are free, for `incremental_vacuum`, and an index in two parts.
+        fork.executescript(
+            "PRAGMA auto_vacuum = 2; VACUUM;"
+            "DELETE FROM t WHERE id > 40;"
+            "CREATE VIRTUAL TABLE words USING fts4(word);"
+            "INSERT INTO words VALUES ('one'), ('two'); INSERT INTO words VALUES ('three');"
+        )
+        data = fork.snapshot().to_bytes()
 
     def left(name, **limits):
         """What a call leaves in its transaction and on its connection."""
@@ -573,7 +588,8 @@ def test_a_statement_with_an_effect_leaves_what_it_leaves_after_query(sql, polic
         after = outcome(tx.query, "SELECT count(*), total(length(b)) FROM t")
         ended = outcome(tx.commit)
         content = ended.to_bytes() if isinstance(ended, forklite.Snapshot) else ended
-        settings = [outcome(db.head.query, f"PRAGMA {one}") for one in ("cache_size", "foreign_keys")]
+        names = ("cache_size", "foreign_keys")
+        settings = [outcome(db.head.query, f"PRAGMA {one}") for one in names]
         read = outcome(getattr(db.head, name), sql, **limits)
         failed_read = read if isinstance(read, tuple) else None
         return failed, after, content, settings, failed_read, pool(db)
@@ -588,14 +604,15 @@ def test_an_index_is_merged_only_if_the_statement_gets_to_the_call():
     # which SQLite calls read-only. No policy lets it through but "trusted",
     # and there a call for a row that is not read is not made. What is found by
     # the index is the same.
-    script = "CREATE VIRTUAL TABLE words USING fts4(word);"
+    table = "CREATE VIRTUAL TABLE words USING fts4(word)"
+    data = forklite.Database(policy="trusted").head.execute(table).to_bytes()
     sql = "SELECT CASE rowid WHEN 5 THEN optimize(words) END FROM words"
     for policy in ("read_only", "dml", "dml_ddl"):
-        head = forklite.loads(image(script), policy=policy).head
+        head = forklite.loads(data, policy=policy).head
         for name in ("query", "query_preview"):
             with pytest.raises(forklite.SqliteError, match="not authorized to use function"):
                 getattr(head, name)(sql)
-    base = forklite.loads(image(script), policy="trusted").head
+    base = forklite.loads(data, policy="trusted").head
     for n in range(1, 6):
         base = base.execute("INSERT INTO words(rowid, word) VALUES (?, ?)", (n, f"word{n}"))
     parts = {}
@@ -661,3 +678,241 @@ def test_what_is_past_the_limit_is_neither_done_nor_refused(sql):
             assert tx.query("SELECT count(*) FROM many") == [(3000,)]
         assert tx.snapshot.same_as(db.head)
         assert db.stats()["pool_discarded"] == 0
+
+
+# ---------------------------------------------------------------------------
+# An episode, and its record.
+
+
+@settings(max_examples=120, deadline=None)
+@given(
+    content=st.lists(st.tuples(VALUES, VALUES), max_size=6),
+    steps=st.lists(
+        st.tuples(st.sampled_from(READS + WRITES), st.integers(0, 7), st.integers(0, 300)),
+        max_size=6,
+    ),
+)
+def test_an_episode_moves_as_with_sql(content, steps):
+    data = image(rows=[(n, *values) for n, values in enumerate(content, 1)])
+    env = Environment.loads(data, policy="dml_ddl")
+    episode, plain = env.episode(), env.episode()
+    record = episode.record()
+    with closing(twin(env.base)) as conn:
+        for sql, max_rows, max_bytes in steps:
+            here = episode.checkpoint()
+            wanted = outcome(plain.sql, sql)
+            made = outcome(episode.sql_preview, sql, max_rows=max_rows, max_bytes=max_bytes)
+            event = record.events[-1]
+            if isinstance(wanted, tuple):
+                # A table that is there already, or a key.
+                assert made == wanted and episode.checkpoint().same_as(here)
+                assert (event.ended, event.finished) == ("error", None)
+                with pytest.raises(sqlite3.Error):
+                    conn.execute(sql).fetchall()
+                continue
+            given, finished = first_of(wanted, max_rows, max_bytes)
+            assert repr(made.rows) == repr(given) and made.finished is finished
+            assert (event.ended, event.finished) == ("done", finished)
+            conn.execute(sql).fetchall()
+            assert dump(episode.checkpoint()) == list(conn.iterdump())
+            if sql in READS:
+                assert episode.checkpoint().same_as(here)
+    assert episode.checkpoint().to_bytes() == plain.checkpoint().to_bytes()
+    assert_whole(record)
+
+
+def test_an_episode_stops_a_long_answer_and_goes_on():
+    episode = Environment.loads(image(rows=numbered(3)), deadline=10.0).episode()
+    here = episode.checkpoint()
+    preview = episode.sql_preview(ENDLESS, max_rows=10)
+    assert type(preview) is forklite.QueryPreview
+    assert preview.rows == tuple((n,) for n in range(1, 11)) and not preview.finished
+    assert episode.checkpoint().same_as(here)
+    assert len(episode.sql_preview(ENDLESS).rows) == 100
+    named = episode.sql_preview("DELETE FROM t WHERE id > :n RETURNING id", {"n": 1}, max_rows=0)
+    assert (named.columns, named.rows, named.finished) == (("id",), (), False)
+    assert episode.sql("SELECT id FROM t") == [(1,)]
+    assert [str(inspect.signature(one)) for one in (Episode.sql_preview, Episode.sql)] == [
+        "(self, statement, params=None, *, max_rows=100, max_bytes=1048576)",
+        "(self, statement, params=None)",
+    ]
+
+
+@pytest.mark.parametrize("most", range(5))
+def test_a_statement_that_fails_leaves_an_episode_where_it_was(most):
+    env = Environment.loads(image(rows=numbered(4)))
+    not_utf8 = f"UPDATE t SET a = 0 RETURNING {NOT_UTF8}"
+    later = "INSERT INTO child(later) VALUES (1), (2), (99) RETURNING id"
+    for sql in [sql for sql, _ in FAILS] + [later, not_utf8]:
+        episode, plain = env.episode(), env.episode()
+        for one in (episode, plain):
+            one.sql("UPDATE t SET b = 'moved' WHERE id = 1")
+        here = episode.checkpoint()
+        made = outcome(episode.sql_preview, sql, max_rows=most)
+        if sql == not_utf8 and most == 0:
+            # No text of it is handed back.
+            assert made.rows == () and episode.sql("SELECT sum(a) FROM t") == [(0,)]
+            continue
+        assert made == outcome(plain.sql, sql) and isinstance(made, tuple)
+        assert episode.checkpoint().same_as(here)
+
+
+@pytest.mark.parametrize(("options", "ends"), GROUPS, ids=["deadline", "others"])
+def test_each_way_a_statement_ends_is_that_of_sql(options, ends):
+    # The statements of test_record.py, with the counts and the events of the
+    # one held to those of the other. Only one over a limit ends otherwise.
+    env = Environment.loads(IMAGE, **options)
+    plain, episode = env.episode(), env.episode()
+    records = [one.record() for one in (plain, episode)]
+    for sql, params, ended, *_ in ends:
+        wanted = outcome_of(plain.sql, sql, params)
+        here = episode.checkpoint()
+        made = outcome_of(episode.sql_preview, sql, params)
+        events = [fields(record.events[-1]) for record in records]
+        if ended == "limit":
+            assert not made.finished, sql
+            assert (events[1]["ended"], events[1]["finished"]) == ("done", False)
+            assert (events[1]["error"], events[1]["message"]) == (None, None)
+            # To where the other still is, if it was a write.
+            episode.rewind(here)
+            continue
+        if ended == "done":
+            assert list(made.rows) == wanted and made.finished
+        else:
+            assert made == wanted and episode.checkpoint().same_as(here), sql
+        for event in events:
+            assert event.pop("seconds") >= 0
+            assert event["finished"] is (True if ended == "done" else None), sql
+            # One made a state in the meantime that the other did not.
+            event["moved"] = event.pop("left") != event.pop("reached")
+        assert events[0] == events[1], sql
+    for record in records:
+        assert_whole(record)
+    seen, its = plain.stats(), episode.stats()
+    assert (seen["statements"], seen["refused"]) == (its["statements"], its["refused"])
+    assert sum(event.seconds for event in records[1].events if event.kind == "sql") == (
+        pytest.approx(its["sql_seconds"])
+    )
+
+
+@pytest.mark.parametrize("sql", LATE)
+def test_an_episode_does_not_come_to_a_refusal_past_the_limit(sql):
+    # An environment is never under "trusted", so to an episode the statements
+    # are only ever refused.
+    episode = Environment.loads(worth_an_analyze()).episode()
+    record = episode.record()
+    here = episode.checkpoint()
+    refused = outcome(episode.sql, sql)
+    assert refused[:2] == (forklite.SqliteError, "not authorized")
+    assert outcome(episode.sql_preview, sql, max_rows=1) == refused
+    assert episode.sql_preview(sql, max_rows=0).rows == ()
+    assert episode.checkpoint().same_as(here)
+    ends = [(event.ended, event.finished) for event in record.events]
+    assert ends == [("refused", None), ("refused", None), ("done", False)]
+    assert (episode.stats()["statements"], episode.stats()["refused"]) == (3, 2)
+
+
+def test_a_limit_a_preview_cannot_have_is_an_event_and_no_statement():
+    episode = Environment.loads(image()).episode()
+    record = episode.record()
+    for limits, error in (
+        ({"max_rows": -1}, OverflowError),
+        ({"max_bytes": None}, TypeError),
+        ({"max_rows": "3"}, TypeError),
+    ):
+        with pytest.raises(error):
+            episode.sql_preview("DELETE FROM t", **limits)
+        event = record.events[-1]
+        assert (event.ended, event.error, event.counted) == ("error", error.__name__, False)
+        assert event.finished is None
+    assert episode.stats()["statements"] == 0
+
+
+def test_a_record_and_its_drawings_say_that_rows_were_cut():
+    episode = Environment.loads(image(rows=numbered(3))).episode()
+    record = episode.record()
+    episode.sql_preview("SELECT id FROM t", max_rows=2)
+    episode.sql_preview("DELETE FROM t WHERE id > ? RETURNING id", (1,), max_rows=1)
+    episode.sql_preview("SELECT 'long'", max_bytes=8)
+    episode.sql_preview("SELECT id FROM t")
+    episode.sql("SELECT id FROM t")
+    with pytest.raises(forklite.SqliteError):
+        episode.sql_preview("SELEC")
+    episode.branch()
+    episode.reset()
+    assert [(one.kind, one.ended, one.finished) for one in record.events] == [
+        ("sql", "done", False),
+        ("sql", "done", False),
+        ("sql", "done", False),
+        ("sql", "done", True),
+        ("sql", "done", True),
+        ("sql", "error", None),
+        ("branch", None, None),
+        ("reset", None, None),
+    ]
+    assert moves(record)[1] == ("sql", 1, 1, 2)
+    assert "ended='done', finished=False" in repr(record.events[0])
+    data = json.loads(json.dumps(record.to_dict()))
+    assert data["format"] == 1
+    assert [one["finished"] for one in data["events"]] == [False] * 3 + [True] * 2 + [None] * 3
+    assert_whole(record)
+    assert_drawn(record)
+    for _, events, _ in drawings(record):
+        said = [(label[2], failed) for _, label, _, _, failed in events]
+        assert said == [
+            ("sql done, rows cut", False),
+            ("sql with parameters done, rows cut", False),
+            ("sql done, rows cut", False),
+            ("sql done", False),
+            ("sql done", False),
+            ("sql error", True),
+            ("branch makes episode 2", False),
+            ("reset", False),
+        ]
+    # As the two formats have it, with no border.
+    assert '    e1["event 1<br/>episode 1<br/>sql done#44; rows cut"]\n' in record.to_mermaid()
+    dot = r'    e1 [shape=box, color=black, label="event 1\nepisode 1\nsql done&#44; rows cut\n'
+    assert dot in record.to_dot()
+
+
+@pytest.mark.parametrize("sql", ["DELETE FROM t RETURNING id", "SELECT id FROM t", "SELEC"])
+def test_an_interrupt_at_any_step_leaves_the_episode_where_it_was(sql):
+    env = Environment.loads(IMAGE)
+
+    def preview(episode):
+        return episode.sql_preview(sql, max_rows=3)
+
+    # Once with no interrupt: Python 3.12 can trace no step the first time.
+    Interrupted(0).call(preview, env.episode())
+    place, events = 0, set()
+    while True:
+        place += 1
+        episode = env.episode()
+        record = episode.record()
+        call = Interrupted(place)
+        made, error = call.call(preview, episode)
+        assert_whole(record)
+        if call.left > 0:
+            break
+        assert type(error) is KeyboardInterrupt, place
+        assert episode.checkpoint().same_as(env.base), place
+        assert len(record.events) <= 1, place
+        events.add(len(record.events))
+        # The next event says where the episode is, whatever that one came to.
+        episode.branch()
+        assert record.events[-1].left == 1
+    assert events == {0, 1} and place > 5
+    assert env.database.stats()["pool_discarded"] == 0
+    assert (made is None) == (sql == "SELEC") and len(record.events) == 1
+    assert episode.checkpoint().same_as(env.base) == (not sql.startswith("DELETE"))
+
+
+def test_a_preview_does_not_go_through_the_sql_of_a_subclass():
+    class Refuses(Episode):
+        def sql(self, statement, params=None):
+            raise AssertionError
+
+    episode = Refuses(Environment.loads(image(rows=numbered(3))))
+    record = episode.record()
+    assert episode.branch().sql_preview("SELECT count(*) FROM t").rows == ((3,),)
+    assert moves(record) == [("branch", 1, 1, 1), ("sql", 2, 1, 1)]

@@ -950,13 +950,48 @@ class Episode:
         was, with nothing of what it wrote. One that writes nothing leaves
         the episode at the same snapshot.
         """
+        rows, after = self._statement(statement, params)
+        # The last thing, with no call after it: Python raises an interrupt,
+        # or an exception that another thread sends, when a call returns, and
+        # one that is raised here is to find the episode where it was. So a
+        # record has the event before the episode moves. It can then have one
+        # of a move that was not made, and lacks none of a move that was.
+        self._current = after
+        return rows
+
+    def sql_preview(self, statement, params=None, *, max_rows=100, max_bytes=1_048_576):
+        """As `sql`, but returns the first rows and says whether they are all
+        of them, as a `QueryPreview`: what `Snapshot.query_preview` gives.
+
+        Only the rows handed back are cut. A statement that writes runs to its
+        end, and the episode moves to where `sql` would move it. One that
+        SQLite says only reads is stopped at the limit, and what it would do
+        or fail at past it does not happen.
+
+        It does not call `sql`: a subclass with a `sql` of its own has to have
+        this one too.
+        """
+        preview, after = self._statement(statement, params, (max_rows, max_bytes))
+        self._current = after  # the last thing, as in `sql`
+        return preview
+
+    def _statement(self, statement, params, limits=None):
+        """Runs a statement on the snapshot the episode is at, counts it and
+        puts it in the record. Returns what it gave, with `limits` a preview,
+        and the snapshot after it, which the caller moves the episode to."""
         record = self._record
         here = self._current
         began = self._counts.now()
         transaction = after = None
         try:
             with here.begin() as transaction:
-                rows = transaction.query(statement, params)
+                if limits is None:
+                    rows = transaction.query(statement, params)
+                else:
+                    max_rows, max_bytes = limits
+                    rows = transaction.query_preview(
+                        statement, params, max_rows=max_rows, max_bytes=max_bytes
+                    )
             after = transaction.snapshot
         finally:
             counts = self._counts.add(transaction, began)
@@ -974,6 +1009,7 @@ class Episode:
                             params,
                             counts,
                             sys.exception() if after is None else None,
+                            after is not None and (limits is None or rows.finished),
                         ),
                     )
                 except (MemoryError, RecursionError):
@@ -984,13 +1020,7 @@ class Episode:
                     record._left_out.add()
             # Nor is the snapshot, which a traceback that is kept would keep.
             here = None
-        # The last thing, with no call after it: Python raises an interrupt,
-        # or an exception that another thread sends, when a call returns, and
-        # one that is raised here is to find the episode where it was. So a
-        # record has the event before the episode moves. It can then have one
-        # of a move that was not made, and lacks none of a move that was.
-        self._current = after
-        return rows
+        return rows, after
 
     def checkpoint(self):
         """The snapshot the episode is at. It never changes, and it is kept
@@ -1066,6 +1096,7 @@ class Episode:
 
         Each call of `sql`, `rewind`, `reset` and `branch` that does what it
         is there for is an event; of `sql`, each call whatever became of it. A
+        call of `sql_preview` is one of `sql`, here and in the record. A
         `rewind` that raises, as to a snapshot of another database, is none.
         The record has the states the events left and reached as numbers, and
         for each state the one it was made from. It keeps no snapshot: a state
@@ -1102,14 +1133,17 @@ class Episode:
         """What the episode did so far, and how far it is from the base, as a
         `dict` with four keys.
 
+        A call of `sql_preview` counts as one of `sql` does.
+
         `statements` is how many calls of `sql` handed their statement to
         SQLite, whatever became of it: one that fails, is refused, is stopped
         by the deadline or is over a limit or the quota counts as one that
         returns does. A call that raises before that does not count: its
         statement is not a `str` or has a NUL character, its parameters are
-        not a sequence or a mapping of values SQLite has, or there was no
-        connection to be had. Too few or too many parameters are found by
-        asking SQLite, so that call counts.
+        not a sequence or a mapping of values SQLite has, a limit of a preview
+        is not a number it can be, or there was no connection to be had. Too
+        few or too many parameters are found by asking SQLite, so that call
+        counts.
 
         `refused` is how many of `statements` the policy refused: those that
         raised `SqliteError` with the code `SQLITE_AUTH`, or with the message
