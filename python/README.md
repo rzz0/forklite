@@ -1012,7 +1012,8 @@ def test_rename(forklite_fork):
   at that file. Write the `=`: after a space pytest takes the next word for the
   directory. With no directory they go to `forklite` in pytest's temporary
   directory, and stay as long as pytest's own settings keep that: it can be gone
-  as the run ends, or with the next. Name a directory for files that matter.
+  as the run ends, or with the next. Name a directory for files that matter. To
+  keep nothing leave the line out: `false` is an error.
 - **What is written**: a directory for each failure, with `before.db`,
   `after.db` and `failure.json`. The last has the id of the test, the versions
   and the time, and is there only if the other two are whole. Nothing that is
@@ -1022,8 +1023,9 @@ def test_rename(forklite_fork):
   expects is not kept.
 - **The state after** is what was committed when the fork is closed. A
   write transaction that is still open is rolled back, and `failure.json` says
-  so. If the test closed the fork itself, or the run was stopped before a test
-  that had failed was over, nothing is kept, and the end of the run says that.
+  so. If the test closed the fork itself, or a failed test ended before its fork
+  was closed, as after an interrupt, nothing is kept, and the end of the run says
+  that.
 - **How much**: 20 failures and 256 MiB in a run, before and after together, as
   for a `Keep`. How many were left out is said at the end of the run.
 - **A write that fails** changes no result of a test. It is told at the end of

@@ -74,6 +74,12 @@ def pytest_configure(config):
             return
         if config.inipath is not None:
             start = config.inipath.parent
+    if isinstance(directory, str) and directory.lower() in ("true", "false"):
+        # The file gives text, and one who writes `false` wants nothing kept.
+        raise pytest.UsageError(
+            f"forklite_keep is a directory or nothing, not {directory!r}: "
+            "to keep no failures leave it out"
+        )
     if directory in (True, ""):
         if not config.pluginmanager.hasplugin("tmpdir"):
             raise pytest.UsageError(
@@ -128,7 +134,7 @@ class _Keeper:
 
     def begins(self, request):
         # Unless the fork is closed before the test is over for pytest.
-        self._states = "the run was stopped before the test ended"
+        self._states = "the fork was not closed when the test ended"
         if self._directory is None and self._temporary is None:
             self._temporary = request.getfixturevalue("tmp_path_factory")
 
