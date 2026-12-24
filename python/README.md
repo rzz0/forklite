@@ -280,7 +280,8 @@ whole answer or none of it:
   table that is new when what `ANALYZE` left makes it prefer another index to
   the key. The rows are counted before they are sorted, so the other
   two limits bound the sort, as they bound the making of the Python objects,
-  which comes after the deadline.
+  which comes after the deadline. Nor is SQLite stopped while it compiles the
+  views of the database, which has no useful bound: see below.
 - Of the snapshots of two databases the smaller of each limit holds, and
   `None` is no limit.
 
@@ -291,7 +292,8 @@ one with a table of 2000 columns.
 
 ### How much differs, and what a diff looks at
 
-`first.diff_summary(second)` counts what `diff` would list and keeps no row.
+`first.diff_summary(second)` counts what `diff` would list and keeps no row,
+so its memory does not follow what changed.
 `first.diff_coverage(second)` says which tables `diff` compares, and reads no
 row of a table for it.
 
@@ -341,10 +343,11 @@ header. Both calls then answer at once and list nothing: `tables` is empty
 because everything is covered, and not because nothing was compared. It says
 nothing about what is not in the image, such as the settings of a connection.
 
-Both calls have the `deadline`, as `diff` has it, and like `diff` they can be
-late where there are thousands of views: SQLite is not stopped while it lists
-the tables, which took 0.1 s with 5,000 views and two seconds with 20,000.
-They return no rows, so `max_rows` and `max_bytes` do not hold them. A
+Both calls have the `deadline`, as `diff` has it. For SQL that may create
+views, as under `"dml_ddl"`, it is no useful bound on any of the three: SQLite
+compiles every view to list the tables and is not stopped, and a dozen views
+that each join the one before with itself took over a second. Neither call
+returns or keeps a row, so `max_rows` and `max_bytes` do not hold them. A
 coverage does not look into the rows, so it does not foresee a diff that
 raises for what is in one, such as text that is not UTF-8. The Rust crate
 counts neither as part of its stable API yet.
