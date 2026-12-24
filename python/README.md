@@ -573,7 +573,7 @@ failures = [outcome.error_message for outcome in outcomes if not outcome.ok]
 | Object | What it is |
 |---|---|
 | `Environment` | A database and a base: `database`, `base`, `episode()` for a new episode, `run`, `map`. `Environment(database, base=None)` is of a database you opened; `Environment.load(path)` and `Environment.loads(data)` open one, and `Environment.restore(state, base)` gives [an episode at a state that was saved](#a-state-and-the-base-it-had) |
-| `Episode` | A line of snapshots, from the base or from where another episode was: `sql`, `checkpoint`, `branch`, `rewind`, `reset`, `diff`, `stats`, `record`, and `environment` |
+| `Episode` | A line of snapshots, from the base or from where another episode was: `sql`, `sql_preview`, `checkpoint`, `branch`, `rewind`, `reset`, `diff`, `stats`, `record`, and `environment` |
 | `Outcome` | What became of one item of `map`: `ok`, `value`, `error_type`, `error_message`, `error_text`, `exception`, and `kept` and `keep_error` with a `Keep` |
 | `Keep` | Where `map` writes the states of the calls that failed, and what it wrote: `written`, `bytes_written`, `left_out`. See [below](#keeping-the-states-of-the-calls-that-failed) |
 
@@ -598,6 +598,15 @@ at the same snapshot. `sql` does not say how many rows a statement changed;
 each statement, not of the episode: an episode of many statements can run
 for longer than the deadline, and the snapshots it leaves behind are in no
 count. `diff()` has the deadline and the limits as `Snapshot.diff` has them.
+
+**`sql_preview`** is `sql` for a statement whose answer may be long: it takes
+`max_rows` and `max_bytes` too and returns a `QueryPreview`, the
+[first rows](#the-first-rows-of-a-statement) and whether they are all of them.
+The episode moves as with `sql`: every change of a statement that writes is
+made, however few of its rows are handed back. Only one that SQLite says only
+reads is stopped, and does nothing past the limit, as said there. In `stats()`
+and in a record it is a call of `sql`. It does not call `sql`, so a subclass
+that has a `sql` of its own needs one of this too.
 
 **A checkpoint is a `Snapshot`**, the one the episode is at, and it can be
 used as any other. `rewind` takes any snapshot of the same database: one
@@ -783,6 +792,7 @@ is a number, a text, a boolean or `None`:
 | `statement` | Its text, whole, or `None` if what was given is no `str` |
 | `has_params` | Whether it was given parameters. They are not kept: neither a value, nor a name, nor how many there were |
 | `ended` | `done`, `refused` by the policy, `deadline`, `quota`, `limit` for `max_rows` or `max_bytes`, or `error` for any other failure |
+| `finished` | Whether the call had all the rows, with all their values: `False` only for a `sql_preview` that cut them, `None` if the statement did not end `done` |
 | `error`, `code` | The name of the class of the exception and, of a `SqliteError`, its `code` |
 | `message` | What the exception said, if the package raised it and the statement had no parameters. With parameters it is `None`, because the message can hold the value of one |
 | `seconds`, `counted` | What the call added to `sql_seconds` of `stats()`, and whether it is one of the `statements` there |
@@ -830,7 +840,8 @@ Each state is a node, and each event is there once. One that went to another
 state is an arrow, dashed or dotted for a `rewind` or a `reset`. Any other is a
 box beside the state it was at: a statement that wrote nothing, a `branch`, and
 a statement that failed, which has a red border, how it ended and what the
-error said. A box says how many events were left out, if any were.
+error said. Of a statement whose rows were cut it says "done, rows cut". A box
+says how many events were left out, if any were.
 
 A label has a statement on one line and at most `max_text` characters of it.
 The same goes for the name of an error and for its message. No text of a

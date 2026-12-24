@@ -56,7 +56,8 @@ def _said(place, event):
         what = f"branch makes episode {event['branch']}"
     elif what == "sql":
         given = " with parameters" if event["has_params"] else ""
-        what = f"sql{given} {event['ended']}"
+        cut = ", rows cut" if event["finished"] is False else ""
+        what = f"sql{given} {event['ended']}{cut}"
     return [f"event {place}", f"episode {event['episode']}", what]
 
 

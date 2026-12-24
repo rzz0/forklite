@@ -103,7 +103,8 @@ class RecordedState(_Entry):
 
 class RecordedEvent(_Entry):
     """A call of `sql`, `rewind`, `reset` or `branch` of an episode of a
-    `Record`."""
+    `Record`. One of `sql_preview` is one of `sql` here, and `finished` is what
+    tells of the rows it gave."""
 
     __slots__ = (
         "_kind",
@@ -114,6 +115,7 @@ class RecordedEvent(_Entry):
         "_statement",
         "_has_params",
         "_ended",
+        "_finished",
         "_error",
         "_code",
         "_message",
@@ -153,6 +155,13 @@ class RecordedEvent(_Entry):
         pages than the quota has. `limit`: it returned more rows or bytes than
         the database hands over. `error`: it failed in another way. `None` for
         another event.""",
+    )
+    finished = _value(
+        "finished",
+        """Whether the call had all the rows of the statement, with all their
+        values. It is false only of a `sql_preview` that left out a row or cut a
+        value. `None` for a statement that did not end `done`, and for another
+        event.""",
     )
     error = _value("error", "The name of the class of the exception `sql` raised, or `None`.")
     code = _value("code", "The `code` of the `SqliteError` that `sql` raised, or `None`.")
@@ -302,8 +311,8 @@ class Record:
         to it, dotted for a `rewind` or a `reset`. Any other event is a box
         beside the state it was at, with a red border if the statement failed.
         It is said of each which event it is, of which episode, what it did
-        and how it ended. If events were left out of the record, a box says
-        how many.
+        and how it ended, also when its rows were cut. If events were left out
+        of the record, a box says how many.
 
         A label shows a statement on one line and no more than `max_text`
         characters of it, and as many of the name of an error and of its
@@ -338,7 +347,7 @@ class Record:
         # other question.
         while not self._left_out.read() and (place := self._catch_up()) <= self._max_events:
             if told is None:
-                told = self._told(*call) if call else (None,) * 8
+                told = self._told(*call) if call else (None,) * 9
             entry = self._entry(place, kind, episode, left, reached, told)
             # Before the event is in the log: nothing after it is to fail.
             made = entry[0].branch
@@ -384,16 +393,18 @@ class Record:
         event = RecordedEvent(kind, episode, left_number, number, made, *told)
         return event, branch, tuple(brought), episodes, states
 
-    def _told(self, statement, params, counts, error):
+    def _told(self, statement, params, counts, error, finished):
         """What an event says of a call of `sql`, in its order. `counts` is
         what `_Counts.add` returned, and `error` is what the call raises, or
-        `None`."""
+        `None`. If it raises nothing, `finished` says whether its rows are
+        whole."""
         given, refused, seconds = counts
         # One that is empty, and of these classes themselves, is no parameters.
         empty = any(type(params) is one for one in (tuple, list, dict)) and not params
         has_params = params is not None and not empty
         ended, name, code, message = "done", None, None, None
         if error is not None:
+            finished = None
             kind = type(error)
             # Not by its metaclass, which may have something else in its place.
             name = str.__str__(type.__dict__["__name__"].__get__(kind))
@@ -414,7 +425,7 @@ class Record:
         # A string of Python: one of a class of its own is let by, and brings
         # what it has with it.
         text = str.__str__(statement) if issubclass(type(statement), str) else None
-        return text, has_params, ended, name, code, message, seconds, given
+        return text, has_params, ended, finished, name, code, message, seconds, given
 
 
 def _message(kind, args):

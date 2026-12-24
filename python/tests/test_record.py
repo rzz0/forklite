@@ -113,14 +113,16 @@ def assert_same(found, wanted):
 # What a drawing is made of, with a label as the only thing that varies. Of a
 # label only these characters are let by as they are, so one that was to be
 # written by its number and was not is no line of a drawing. A node of Mermaid
-# has none of those numbers, for what they give is read once more there.
+# has none of those numbers, for what they give is read once more there. The one
+# that is there is that of a comma, in words of the package.
 PLAIN = r"(?:[A-Za-z0-9 ]|<br/>)*"
+CUT = r"(?: done#44; rows cut)?"
 MERMAID = r"(?:[A-Za-z0-9 ]|#[0-9]+;|<br/>)*"
 DOT = r"(?:[A-Za-z0-9 ]|&#[0-9]+;|\\\\|\\n)*"
 MERMAID_LINES = {
     "state": rf's(?P<node>\d+)\(\["(?P<label>{PLAIN})"\]\)',
     "moved": rf's(?P<left>\d+) (?P<style>-->|-\.->)\|"(?P<label>{MERMAID})"\| s(?P<reached>\d+)',
-    "stayed": rf'e(?P<node>\d+)\["(?P<label>{PLAIN})"\](?P<failed>:::failed)?',
+    "stayed": rf'e(?P<node>\d+)\["(?P<label>{PLAIN}{CUT})"\](?P<failed>:::failed)?',
     "beside": rf's(?P<left>\d+) -\.-(?:\|"(?P<label>{MERMAID})"\|)? e(?P<node>\d+)',
     "left out": rf'out\["(?P<label>{PLAIN})"\]',
 }
@@ -249,7 +251,8 @@ def assert_drawn(record, most=60):
         said = [f"event {place}", f"episode {event['episode']}"]
         if event["kind"] == "sql":
             given = "sql with parameters " if event["has_params"] else "sql "
-            said.append(given + event["ended"])
+            cut = ", rows cut" if event["finished"] is False else ""
+            said.append(given + event["ended"] + cut)
             text = event["statement"]
             said.append("no text" if text is None else in_a_label(text, most))
             if event["error"] is not None:

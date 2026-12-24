@@ -312,6 +312,8 @@ moving to a new major version of `rusqlite` counts as a breaking change.
   raises and returns nothing. A statement that SQLite says only reads is
   stopped at the limit, and does and fails at nothing past it. Any other runs
   to its end. `query` answers as it did.
+  `Episode.sql_preview` is the same for an episode, and the event of a record
+  says with `finished` whether the rows were whole.
 - Tests: every cell of the variant matrix is compared with its record on each
   run, and the long differential run takes its first seed from
   `FORKLITE_FIRST_SEED`.

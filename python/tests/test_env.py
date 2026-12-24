@@ -1477,20 +1477,21 @@ class Interrupted:
 
     def __init__(self, episode, place):
         self.episode, self.left = episode, place
-        self.takes = self.asked = False
+        self.takes, self.asked = {}, False
 
     def trace(self, frame, event, _arg):
-        if frame.f_code is not Episode.sql.__code__:
+        # The method, and the body it shares with `sql_preview`.
+        if frame.f_code not in (Episode.sql.__code__, Episode._statement.__code__):
             return None
         frame.f_trace_opcodes = True
         if event == "opcode":
             # Before a step: what counts is the one that was made.
-            if self.takes:
+            if self.takes.get(frame):
                 self.left -= 1
                 if self.left == 0:
                     raise KeyboardInterrupt
             step = dis.opname[frame.f_code.co_code[frame.f_lasti]]
-            self.takes = step.startswith(self.STEPS)
+            self.takes[frame] = step.startswith(self.STEPS)
         return self.trace
 
     def profile(self, _frame, event, arg):
@@ -1511,6 +1512,7 @@ class Interrupted:
             finally:
                 sys.settrace(None)
                 sys.setprofile(None)
+                self.takes.clear()
 
         # On a thread of its own: one that is interrupted in this way can keep
         # an exception that was put away as the one it handles, and every later
