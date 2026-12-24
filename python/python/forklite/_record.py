@@ -6,7 +6,7 @@ holds nothing of an episode: it is told what happened, in marks and values.
 
 import operator
 
-from . import Error, LimitError, SqliteError
+from . import Error, LimitError, SqliteError, _drawing
 from ._forklite import _Tally
 
 # How many characters of a text a `repr` shows.
@@ -50,6 +50,17 @@ class _Entry:
         values = ((name[1:], getattr(self, name)) for name in self.__slots__)
         shown = (f"{name}={_shown(value)}" for name, value in values if value is not None)
         return f"{type(self).__name__}({', '.join(shown)})"
+
+
+def _fields(entry):
+    return {name[1:]: getattr(entry, name) for name in entry.__slots__}
+
+
+def _length(max_text):
+    max_text = operator.index(max_text)
+    if max_text < 0:
+        raise ValueError("max_text is the number of characters to show, not less than 0")
+    return max_text
 
 
 class RecordedEpisode(_Entry):
@@ -253,6 +264,66 @@ class Record:
         recursion left to add it. After the first of these nothing is added to
         the record, and no episode or state that came later is in it."""
         return self._left_out.read()
+
+    def to_dict(self):
+        """The record as a new `dict`, for `json.dumps` or for code of your
+        own. `format` is 1, the number of this layout. `episodes`, `states`,
+        `events` and `left_out` are what the properties of these names say,
+        each entry a `dict` with the names of its properties.
+
+        All of it is of one moment, also while other threads add to the
+        record. It has each statement whole. Treat it as you treat the data.
+
+        `json.loads` gives back an equal one, but for one kind of text: JSON
+        cannot tell the two halves of a surrogate pair from the character
+        they stand for. SQLite takes no statement that has them.
+        """
+        # An event can be added while another is counted as left out. So the
+        # length of the log is read between two counts that are the same.
+        while True:
+            left_out = self._left_out.read()
+            size = len(self._log)
+            if self._left_out.read() == left_out:
+                break
+        entries = [self._log[place] for place in range(size)]
+        return {
+            "format": 1,
+            "episodes": [_fields(entry[1]) for entry in entries if entry[1] is not None],
+            "states": [_fields(state) for entry in entries for state, _mark in entry[2]],
+            "events": [_fields(entry[0]) for entry in entries[1:]],
+            "left_out": left_out,
+        }
+
+    def to_mermaid(self, *, max_text=60):
+        """The record as the text of a flowchart of Mermaid, made from what
+        `to_dict` gives.
+
+        Each state is a node. An event that went to another state is an arrow
+        to it, dotted for a `rewind` or a `reset`. Any other event is a box
+        beside the state it was at, with a red border if the statement failed.
+        It is said of each which event it is, of which episode, what it did
+        and how it ended. If events were left out of the record, a box says
+        how many.
+
+        A label shows a statement on one line and no more than `max_text`
+        characters of it, and as many of the name of an error and of its
+        message. No text gets out of its label. The drawing has what the
+        labels show, so treat it as you treat the data.
+
+        Mermaid itself draws no more than 50,000 characters, which some 300
+        ordinary statements can fill, and no more than 500 lines between
+        nodes, unless the page that has it allows more.
+        """
+        most = _length(max_text)
+        return _drawing.mermaid(self.to_dict(), most)
+
+    def to_dot(self, *, max_text=60):
+        """The record as the text of a graph of Graphviz, in the language
+        DOT. It says what `to_mermaid` says, in as many nodes and arrows. Of
+        a character above U+FFFF, such as an emoji, it shows the escape
+        Python has for it, for Graphviz cannot read its number."""
+        most = _length(max_text)
+        return _drawing.dot(self.to_dict(), most)
 
     def _entries(self):
         return [self._log[place] for place in range(len(self._log))]

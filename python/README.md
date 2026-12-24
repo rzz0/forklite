@@ -694,9 +694,66 @@ is a number, a text, a boolean or `None`:
 | `message` | What the exception said, if the package raised it and the statement had no parameters. With parameters it is `None`, because the message can hold the value of one |
 | `seconds`, `counted` | What the call added to `sql_seconds` of `stats()`, and whether it is one of the `statements` there |
 
+The record can be taken as plain data, and as the text of a drawing. This goes
+on from the example above:
+
+<!-- example: record-as-files -->
+```python
+import json
+from pathlib import Path
+
+Path("episode.json").write_text(json.dumps(record.to_dict()))
+Path("episode.mmd").write_text(record.to_mermaid())     # for Mermaid
+Path("episode.dot").write_text(record.to_dot())         # for Graphviz
+```
+
+- **`to_dict()`** gives a new `dict` with `episodes`, `states`, `events` and
+  `left_out`, each entry a `dict` with the names above, and `format`, which is
+  1, the number of this layout. It is of one moment, also while other threads
+  add to the record. There is nothing in it that JSON does not have.
+- **`to_mermaid(*, max_text=60)`** and **`to_dot(*, max_text=60)`** give a
+  `str`, made of what is in that `dict` alone. The package draws nothing
+  itself: Mermaid does, which GitHub and many editors have, or Graphviz.
+
+This is `episode.mmd`, drawn where Markdown can have a drawing:
+
+<!-- example: record-in-mermaid -->
+```mermaid
+flowchart TD
+    s1(["state 1<br/>start"])
+    s2(["state 2"])
+    s3(["state 3"])
+    s1 -->|"event 1<br/>episode 1<br/>sql done<br/>DELETE FROM users WHERE id #61; 3"| s2
+    e2["event 2<br/>episode 1<br/>branch makes episode 2"]
+    s2 -.- e2
+    s2 -->|"event 3<br/>episode 2<br/>sql with parameters done<br/>UPDATE users SET name #61; #63; WHERE id #61; #63;"| s3
+    s2 -.->|"event 4<br/>episode 1<br/>rewind"| s1
+    e5["event 5<br/>episode 1<br/>sql done"]
+    s1 -.-|"SELECT count#40;#42;#41; FROM users"| e5
+    classDef failed stroke:#c00,stroke-width:3px
+```
+
+Each state is a node, and each event is there once. One that went to another
+state is an arrow, dashed or dotted for a `rewind` or a `reset`. Any other is a
+box beside the state it was at: a statement that wrote nothing, a `branch`, and
+a statement that failed, which has a red border, how it ended and what the
+error said. A box says how many events were left out, if any were.
+
+A label has a statement on one line and at most `max_text` characters of it.
+The same goes for the name of an error and for its message. No text of a
+statement or an error can get out of its label, add anything to the drawing or
+run as code: every character but the letters and digits of ASCII and the space
+is written as a number or an escape, and so is the first letter of two words
+that Mermaid reads wherever they are. Unless it is told otherwise, Mermaid
+draws 50,000 characters at the most, which some 300 ordinary statements can
+fill, and 500 lines between nodes. For a longer record use Graphviz.
+
 **A record is to be treated as the data is.** It holds each statement whole,
 with every value that is written in it, and a message can hold a value of the
 database or of the statement. `repr()` shortens the texts; the record does not.
+What is made of it is to be treated so too: `to_dict()` has all that the record
+has, and a drawing shows the first characters of each statement and message.
+The parameters are in none of them.
 
 **A state is a number and not a snapshot.** The record keeps no snapshot, no
 episode and no page alive. To go back to a state, take a `checkpoint()` when

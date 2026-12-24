@@ -5,12 +5,16 @@ its own, and is told by `same_as`, on snapshots it holds for that one question,
 whether a statement made a new one. The rest is by hand: each way a statement
 ends, what is not kept, what a record holds alive, threads, and an interrupt
 at every step.
+
+A drawing is read back by a parser that knows the few lines a drawing is made
+of and the few characters a label may have, and is held to the dictionary.
 """
 
 import dis
 import gc
 import json
 import queue
+import re
 import sqlite3
 import sys
 import threading
@@ -87,7 +91,197 @@ def assert_whole(record):
         assert event.kind in ("sql", "rewind", "reset", "branch")
         assert (event.kind == "branch") == (event.branch is not None)
         assert (event.kind == "sql") == (event.ended is not None)
-    json.dumps(everything(record), allow_nan=False)
+    data = record.to_dict()
+    assert_same(data, {"format": 1, **everything(record)})
+    assert_same(json.loads(json.dumps(data, allow_nan=False)), data)
+
+
+def assert_same(found, wanted):
+    """That two values are equal. Where they are not pytest compares them
+    character by character, which is too slow for a drawing or a long text."""
+    if found == wanted:
+        return
+    while type(found) is type(wanted) and isinstance(found, (dict, list, tuple)):
+        keys = [set(one) if isinstance(one, dict) else len(one) for one in (found, wanted)]
+        if keys[0] != keys[1]:
+            break
+        each = found if isinstance(found, dict) else range(len(found))
+        found, wanted = next((found[k], wanted[k]) for k in each if found[k] != wanted[k])
+    pytest.fail(f"found {repr(found)[:1_000]}\nand not {repr(wanted)[:1_000]}")
+
+
+# What a drawing is made of, with a label as the only thing that varies. Of a
+# label only these characters are let by as they are, so one that was to be
+# written by its number and was not is no line of a drawing. A node of Mermaid
+# has none of those numbers, for what they give is read once more there.
+PLAIN = r"(?:[A-Za-z0-9 ]|<br/>)*"
+MERMAID = r"(?:[A-Za-z0-9 ]|#[0-9]+;|<br/>)*"
+DOT = r"(?:[A-Za-z0-9 ]|&#[0-9]+;|\\\\|\\n)*"
+MERMAID_LINES = {
+    "state": rf's(?P<node>\d+)\(\["(?P<label>{PLAIN})"\]\)',
+    "moved": rf's(?P<left>\d+) (?P<style>-->|-\.->)\|"(?P<label>{MERMAID})"\| s(?P<reached>\d+)',
+    "stayed": rf'e(?P<node>\d+)\["(?P<label>{PLAIN})"\](?P<failed>:::failed)?',
+    "beside": rf's(?P<left>\d+) -\.-(?:\|"(?P<label>{MERMAID})"\|)? e(?P<node>\d+)',
+    "left out": rf'out\["(?P<label>{PLAIN})"\]',
+}
+# The rules of Mermaid 11.7.0 and 12.2.0 that do not look at the place a parser
+# is at but at a whole line, or at the whole text, and so into the quotes of a
+# label: that of the lexer for a direction, the one that tells a diagram of the
+# kind C4, those that take the last `;` from a line, and that of a comment.
+MERMAID_LOOKS_FOR = [
+    r"direction\s+(?:TB|BT|RL|LR|TD)",
+    r"C4Container|C4Component|C4Dynamic|C4Deployment",
+    r"(?:style|classDef).*:\S*#.*;",
+    r"%%",
+]
+DOT_LINES = {
+    "state": rf's(?P<node>\d+) \[label="(?P<label>{DOT})"\];',
+    "moved": r"s(?P<left>\d+) -> s(?P<reached>\d+) "
+    rf'\[style=(?P<style>solid|dashed), label="(?P<label>{DOT})"\];',
+    "stayed": r"e(?P<node>\d+) \[shape=box, color=(?:black|(?P<failed>red)), "
+    rf'label="(?P<label>{DOT})"\];',
+    "beside": r"s(?P<left>\d+) -> e(?P<node>\d+) \[style=dotted, dir=none\];",
+    "left out": rf'out \[shape=box, label="(?P<label>{DOT})"\];',
+}
+
+
+def mermaid_label(text):
+    def character(number):
+        # Mermaid has these for marks of its own.
+        assert number[1] not in ("64258", "182")
+        return chr(int(number[1]))
+
+    return [re.sub(r"#(\d+);", character, line) for line in text.split("<br/>")]
+
+
+def dot_label(text):
+    def character(part):
+        if part[1] is None:
+            return {r"\\": "\\", r"\n": "\n"}[part[0]]
+        # Graphviz takes the first for the start of an escape and makes no
+        # UTF-8 of the others.
+        number = int(part[1])
+        assert number not in (0x5C, 0x7FF) and number <= 0xFFFF
+        return chr(number)
+
+    return re.sub(r"&#(\d+);|\\.", character, text).split("\n")
+
+
+def read_back(drawing, kinds, label, moves_by):
+    """The states with their labels, the events as (place, label, left,
+    reached, whether it is marked as failed), and what is said of the rest."""
+    states, events, boxes, left_out = {}, {}, {}, []
+    for line in drawing:
+        (kind, found), *more = [
+            (kind, match) for kind, each in kinds.items() if (match := re.fullmatch(each, line))
+        ] or [(None, None)]
+        assert kind is not None and not more, line[:1_000]
+        if kind == "state":
+            assert found["node"] not in states
+            states[found["node"]] = label(found["label"])
+        elif kind == "stayed":
+            assert found["node"] not in boxes
+            boxes[found["node"]] = (label(found["label"]), found["failed"] is not None)
+        elif kind == "left out":
+            left_out.append(label(found["label"]))
+        elif kind == "beside":
+            said, failed = boxes.pop(found["node"])
+            if found.groupdict().get("label") is not None:
+                said += label(found["label"])
+            left = int(found["left"])
+            assert said[0] == f"event {found['node']}"
+            assert found["node"] not in events
+            events[found["node"]] = (said, left, left, failed)
+        else:
+            said = label(found["label"])
+            place = said[0].split()[1]
+            assert place not in events
+            assert (found["style"] == moves_by) == said[2].startswith("sql")
+            events[place] = (said, int(found["left"]), int(found["reached"]), False)
+    assert not boxes and len(left_out) <= 1
+    ends = {str(state) for _, left, reached, _ in events.values() for state in (left, reached)}
+    assert ends <= set(states)
+    return (
+        {int(number): said for number, said in states.items()},
+        [(int(place), *events[place]) for place in sorted(events, key=int)],
+        left_out,
+    )
+
+
+def drawings(record, **options):
+    """What each of the two drawings of a record says."""
+    mermaid, dot = record.to_mermaid(**options), record.to_dot(**options)
+    # Nothing in it depends on how it is written to a file.
+    assert mermaid.isascii() and dot.isascii()
+    for rule in MERMAID_LOOKS_FOR:
+        assert (found := re.search(rule, mermaid)) is None, (rule, found[0][:100])
+    first, *lines, colour, end = mermaid.split("\n")
+    assert (first, end) == ("flowchart TD", "")
+    assert colour == "    classDef failed stroke:#c00,stroke-width:3px"
+    assert all(line.startswith("    ") for line in lines)
+    one = read_back([line[4:] for line in lines], MERMAID_LINES, mermaid_label, "-->")
+    first, *lines, last, end = dot.split("\n")
+    assert (first, last, end) == ("digraph record {", "}", "")
+    assert all(line.startswith("    ") for line in lines)
+    return one, read_back([line[4:] for line in lines], DOT_LINES, dot_label, "solid")
+
+
+def in_a_label(text, most):
+    """A text as a label has it."""
+    line = " ".join(text.split())
+    cut = len(line) > most
+    line = line[:most].rstrip() if cut else line
+    shown = (c if c.isprintable() else ascii(c)[1:-1] for c in line)
+    return "".join(shown) + ("\u2026" if cut else "")
+
+
+def assert_drawn(record, most=60):
+    """Every state and every event of the dictionary is once in each drawing,
+    with what it says of it."""
+    data = record.to_dict()
+    origins = {"start": ["start"], "statement": [], "elsewhere": ["from elsewhere"]}
+    wanted_states = {
+        one["number"]: [f"state {one['number']}", *origins[one["origin"]]]
+        for one in data["states"]
+    }
+    wanted = []
+    for place, event in enumerate(data["events"], 1):
+        said = [f"event {place}", f"episode {event['episode']}"]
+        if event["kind"] == "sql":
+            given = "sql with parameters " if event["has_params"] else "sql "
+            said.append(given + event["ended"])
+            text = event["statement"]
+            said.append("no text" if text is None else in_a_label(text, most))
+            if event["error"] is not None:
+                name, message = event["error"], event["message"]
+                error = [in_a_label(name, most)]
+                error += [] if event["code"] is None else [str(event["code"])]
+                error += [] if message is None else [in_a_label(message, most)]
+                said.append(" ".join(error))
+        elif event["kind"] == "branch":
+            said.append(f"branch makes episode {event['branch']}")
+        else:
+            said.append(event["kind"])
+        failed = event["ended"] not in (None, "done")
+        said = [line for line in said if line]
+        wanted.append((place, said, event["left"], event["reached"], failed))
+    count = data["left_out"]
+    left_out = [[f"{count} event{'s' if count > 1 else ''} left out"]] if count else []
+    mermaid, dot = drawings(record, **({} if most == 60 else {"max_text": most}))
+    # The characters each cannot have by their numbers are there as escapes.
+    for drawing, cannot in (
+        (mermaid, "[\ufb02\xb6]"),
+        (dot, "[\u07ff\U00010000-\U0010ffff]"),
+    ):
+        events = [
+            (place, [re.sub(cannot, escape, line) for line in said], *rest)
+            for place, said, *rest in wanted
+        ]
+        assert_same(drawing, (wanted_states, events, left_out))
+
+
+def escape(found):
+    return ascii(found[0])[1:-1]
 
 
 # ---------------------------------------------------------------------------
@@ -211,6 +405,11 @@ def test_a_record_says_what_a_model_of_the_history_says(before, history, most):
         assert record.left_out == model.left_out
     assert_whole(record)
     assert states(record) == model.states
+    data = record.to_dict()
+    assert [tuple(one.values()) for one in data["states"]] == model.states
+    assert [tuple(one.values()) for one in data["episodes"]] == model.episodes
+    assert (len(data["events"]), data["left_out"]) == (len(model.events), model.left_out)
+    assert_drawn(record)
     assert [(one.number, one.parent, one.state) for one in record.episodes] == model.episodes
     names = ("statement", "has_params", "ended", "code", "counted")
     found = [
@@ -350,6 +549,271 @@ def test_what_a_record_gives_cannot_be_set_and_is_short_to_print():
             setattr(record, name, ())
 
 
+# ---------------------------------------------------------------------------
+# The record as data and as a drawing.
+
+
+def an_episode_of_each_kind_of_event():
+    """A record with a room for ten events, and an eleventh."""
+    env = Environment.loads(IMAGE)
+    episode = env.episode()
+    record = episode.record(max_events=10)
+    start = episode.checkpoint()
+    aside = env.base.execute("DELETE FROM t WHERE id = 9")
+    episode.sql("DELETE FROM t\n  WHERE id < 3")
+    episode.sql("SELECT ? < 2", (1,))
+    with pytest.raises(forklite.SqliteError):
+        episode.sql("DROP TABLE t")
+    with pytest.raises(TypeError):
+        episode.sql(None)
+    branch = episode.branch()
+    branch.sql("UPDATE t SET v = 'a\\n'")
+    episode.rewind(start)
+    episode.rewind(start)
+    episode.rewind(aside)
+    episode.reset()
+    episode.sql(COUNT)
+    return record
+
+
+AS_MERMAID = """\
+flowchart TD
+    s1(["state 1<br/>start"])
+    s2(["state 2"])
+    s3(["state 3"])
+    s4(["state 4<br/>from elsewhere"])
+    s1 -->|"event 1<br/>episode 1<br/>sql done<br/>DELETE FROM t WHERE id #60; 3"| s2
+    e2["event 2<br/>episode 1<br/>sql with parameters done"]
+    s2 -.-|"SELECT #63; #60; 2"| e2
+    e3["event 3<br/>episode 1<br/>sql refused"]:::failed
+    s2 -.-|"DROP TABLE t<br/>SqliteError 23 MESSAGE"| e3
+    e4["event 4<br/>episode 1<br/>sql error"]:::failed
+    s2 -.-|"no text<br/>TypeError OTHER"| e4
+    e5["event 5<br/>episode 1<br/>branch makes episode 2"]
+    s2 -.- e5
+    s2 -->|"event 6<br/>episode 2<br/>sql done<br/>UPDATE t SET v #61; #39;a#92;n#39;"| s3
+    s2 -.->|"event 7<br/>episode 1<br/>rewind"| s1
+    e8["event 8<br/>episode 1<br/>rewind"]
+    s1 -.- e8
+    s1 -.->|"event 9<br/>episode 1<br/>rewind"| s4
+    s4 -.->|"event 10<br/>episode 1<br/>reset"| s1
+    out["1 event left out"]
+    classDef failed stroke:#c00,stroke-width:3px
+"""
+
+AS_DOT = r"""digraph record {
+    s1 [label="state 1\nstart"];
+    s2 [label="state 2"];
+    s3 [label="state 3"];
+    s4 [label="state 4\nfrom elsewhere"];
+    s1 -> s2 [style=solid, label="event 1\nepisode 1\nsql done\nDELETE FROM t WHERE id &#60; 3"];
+    e2 [shape=box, color=black, label="event 2\nepisode 1\nsql with parameters done\nSELECT &#63; &#60; 2"];
+    s2 -> e2 [style=dotted, dir=none];
+    e3 [shape=box, color=red, label="event 3\nepisode 1\nsql refused\nDROP TABLE t\nSqliteError 23 MESSAGE"];
+    s2 -> e3 [style=dotted, dir=none];
+    e4 [shape=box, color=red, label="event 4\nepisode 1\nsql error\nno text\nTypeError OTHER"];
+    s2 -> e4 [style=dotted, dir=none];
+    e5 [shape=box, color=black, label="event 5\nepisode 1\nbranch makes episode 2"];
+    s2 -> e5 [style=dotted, dir=none];
+    s2 -> s3 [style=solid, label="event 6\nepisode 2\nsql done\nUPDATE t SET v &#61; &#39;a\\n&#39;"];
+    s2 -> s1 [style=dashed, label="event 7\nepisode 1\nrewind"];
+    e8 [shape=box, color=black, label="event 8\nepisode 1\nrewind"];
+    s1 -> e8 [style=dotted, dir=none];
+    s1 -> s4 [style=dashed, label="event 9\nepisode 1\nrewind"];
+    s4 -> s1 [style=dashed, label="event 10\nepisode 1\nreset"];
+    out [shape=box, label="1 event left out"];
+}
+"""
+
+
+def test_each_kind_of_event_is_drawn_as_it_is_written_here():
+    record = an_episode_of_each_kind_of_event()
+    messages = [event.message for event in record.events if event.message is not None]
+    assert len(messages) == 2 and all(len(" ".join(one.split())) <= 60 for one in messages)
+    for drawn, wanted, number in (
+        (record.to_mermaid(), AS_MERMAID, "#{};"),
+        (record.to_dot(), AS_DOT, "&#{};"),
+    ):
+        for message, name in zip(messages, ("MESSAGE", "OTHER")):
+            written = re.sub("[^A-Za-z0-9 ]", lambda one: number.format(ord(one[0])), message)
+            wanted = wanted.replace(name, written)
+        assert drawn.split("\n") == wanted.split("\n")
+    assert_drawn(record)
+
+
+def test_the_dictionary_is_new_each_time_and_of_plain_types():
+    record = an_episode_of_each_kind_of_event()
+
+    def types(value):
+        yield type(value)
+        if isinstance(value, (dict, list)):
+            for each in value.values() if isinstance(value, dict) else value:
+                yield from types(each)
+
+    data = record.to_dict()
+    assert list(data) == ["format", "episodes", "states", "events", "left_out"]
+    assert (data["format"], data["left_out"]) == (1, 1)
+    assert set(types(data)) == {dict, list, str, int, float, bool, type(None)}
+    for name, cls in (
+        ("episodes", forklite.env.RecordedEpisode),
+        ("states", forklite.env.RecordedState),
+        ("events", forklite.env.RecordedEvent),
+    ):
+        public = {name for name in vars(cls) if not name.startswith("_")}
+        assert data[name] and all(set(one) == public for one in data[name])
+    whole, drawn = json.dumps(data), record.to_mermaid()
+    data["events"][0]["statement"] = "another"
+    del data["states"][1:], data["episodes"][0]["number"]
+    assert_same([json.dumps(record.to_dict()), record.to_mermaid()], [whole, drawn])
+
+
+@pytest.mark.parametrize("method", ["to_mermaid", "to_dot"])
+def test_a_label_shows_no_more_of_a_text_than_it_is_told(method):
+    episode = Environment.loads(IMAGE).episode()
+    record = episode.record()
+    draw = getattr(record, method)
+    which = ["to_mermaid", "to_dot"].index(method)
+
+    def shown(most):
+        ((_, said, *_),) = drawings(record, max_text=most)[which][1]
+        return said[3]
+
+    episode.sql("SELECT  12345,\n\t 'abc'  ")
+    line = "SELECT 12345, 'abc'"
+    for most in range(len(line)):
+        assert shown(most) == line[:most].rstrip() + "\u2026"
+    for most in (len(line), len(line) + 1, 2**70):
+        assert shown(most) == line
+    # The message and the name of the class of an error as well.
+    here = episode.checkpoint()
+    kind = type("E" * 500, (Exception,), {})
+    for error in (kind(), forklite.SqliteError("m" * 500)):
+        episode._current = Stand(here, error=error)
+        with pytest.raises(type(error)):
+            episode.sql("SELECT '" + "x" * 1_000_000 + "'")
+    drawn = draw()
+    assert max(map(len, drawn.split("\n"))) < 400
+    assert "x" * 52 in drawn and "x" * 53 not in drawn
+    assert all(one * 60 in drawn and one * 61 not in drawn for one in "Em")
+    assert "x" * 1_000_000 in draw(max_text=2_000_000)
+    assert len(record.to_dict()["events"][1]["statement"]) > 1_000_000
+    for wrong, error in ((-1, ValueError), (1.0, TypeError), ("3", TypeError), (None, TypeError)):
+        with pytest.raises(error):
+            draw(max_text=wrong)
+    with pytest.raises(TypeError):
+        draw(5)
+
+
+# What ends a label, a line, a node or the drawing in one of the formats, or
+# means something to what reads a label after that.
+HOSTILE = [
+    'a"] --> x["b',
+    'a"| s9\n    s9 -->|"b',
+    'a"]; x -> y [label="b',
+    "a\\",
+    '\\"]; x [label="',
+    r"a\nb \l \r \N \G \L \\ \\n",
+    "a\nb\r\nc\rd",
+    'a"\nclick s1 "javascript:alert(1)"',
+    "%%{init: {'securityLevel': 'loose'}}%%",
+    "a\n%% b",
+    "---\ntitle: a\n---",
+    "<script>window.pwned = 1</script>",
+    "<img src=x onerror='window.pwned = 1'>",
+    "<b>a</b><br/>b<!-- c -->",
+    "a&lt;b&#60;c&quot;&",
+    "a#quot;b#60;c#35;",
+    "\ufb02\xb0\xb060\xb6\xdf \ufb02\xb0lt\xb6\xdf",
+    "`a` **b** _c_ ~~d~~ [e](https://example.com) ![f](g)",
+    "1. a",
+    "- a",
+    "# a",
+    "> a",
+    "    a",
+    "a\n===",
+    "https://example.com www.example.com a@example.com",
+    "fa:fa-bell",
+    "$$x^2$$",
+    "style a:b#c;d",
+    "classDef a:b#c;d;",
+    "class s1 failed; style s1 fill:red; end; subgraph",
+    "INSERT INTO t(v) VALUES ('wind direction LR')",
+    "direction LR",
+    "a direction\n\t TB direction BT xdirection RLx direction direction TD",
+    "SELECT * FROM C4Container, C4Component, xC4Dynamicx, C4Deployment",
+    "C4Context",
+    "accTitle x accDescr x click s1 call x href x linkStyle 0 graph TD flowchart",
+    "}} }",
+    "a]) (b) {c} |d| /e/",
+    "\0\x01\x1b[31m\x7f\x85\xa0\xad",
+    "a\u2028b\u2029c\u200bd\ufeff",
+    "\u202eabc\u2066",
+    "\ud800",
+    "a\udfffb",
+    "\uffff\ue000\U0010ffff",
+    "\xe7\xe3o \u0301 \u07ff \u6f22\u5b57 \U0001f600",
+    "x" * 100_000,
+    '"' * 100_000,
+    " " * 100_000,
+    "",
+]
+
+
+def record_of(texts):
+    """A record that has each text as a statement that failed, in what an
+    exception said and, where Python lets it, in the name of its class."""
+    episode = Environment.loads(IMAGE).episode()
+    record = episode.record()
+    here = episode.checkpoint()
+    for text in texts:
+        error = forklite.SqliteError(text)
+        try:
+            error = type(text, (Exception,), {})()
+        except (ValueError, UnicodeEncodeError):
+            pass
+        for sent in (forklite.SqliteError(text), error):
+            episode._current = Stand(here, error=sent)
+            with pytest.raises(type(sent)):
+                episode.sql(text)
+    return record
+
+
+@pytest.mark.parametrize("text", HOSTILE, ids=range(len(HOSTILE)))
+def test_no_text_gets_out_of_its_label(text):
+    record = record_of([text])
+    (event, other) = record.to_dict()["events"]
+    assert_same([event["statement"], other["statement"], event["message"]], [text] * 3)
+    assert other["error"] == text or not text.isprintable() or not text
+    assert_whole(record)
+    for most in (60, 0, 3, 100_000):
+        assert_drawn(record, most)
+
+
+# Of these, a few in a row, and cut at any place.
+PIECES = st.one_of(
+    st.sampled_from([text for text in HOSTILE if len(text) < 1_000]),
+    st.sampled_from(["direction", " ", "LR", "TB", "TD", "C4", "Container", "Dynamic", "style"]),
+    st.sampled_from(list("\"\\#&;%{}[]()<>|`*_~$:-=./'!@\n\r\t\0nlrNGL019xa ")),
+    st.characters(),
+    st.characters(categories=["Cs", "Cc", "Cf", "Zs", "Zl", "Zp", "Co", "Cn"]),
+)
+TEXTS = st.lists(PIECES, max_size=8).map("".join)
+PAIR = re.compile("[\ud800-\udbff][\udc00-\udfff]")
+
+
+@settings(max_examples=300, deadline=None)
+@given(texts=st.lists(TEXTS, min_size=1, max_size=4), most=st.integers(0, 80))
+def test_no_text_that_is_drawn_at_random_gets_out_of_its_label(texts, most):
+    record = record_of(texts)
+    data = record.to_dict()
+    assert [one["statement"] for one in data["events"]] == [one for one in texts for _ in "ab"]
+    # JSON has one way to write the two halves of a pair and the character.
+    if not any(PAIR.search(text) for text in texts):
+        assert_same(json.loads(json.dumps(data)), data)
+    assert_same(json.loads(json.dumps(data, ensure_ascii=False)), data)
+    assert_drawn(record, most)
+
+
 def test_a_statement_of_a_class_of_its_own_is_kept_as_a_text():
     class Text(str):
         __slots__ = ("more",)
@@ -441,6 +905,10 @@ def test_each_way_a_statement_ends_is_told_and_adds_up_to_the_stats(options, end
     stats = episode.stats()
     assert sum(event.counted for event in record.events) == stats["statements"]
     assert [event.ended for event in record.events].count("refused") == stats["refused"]
+    # And each that failed is marked, whatever it failed of.
+    assert_drawn(record)
+    for _, drawn, _ in drawings(record):
+        assert [failed for *_, failed in drawn] == [each[2] != "done" for each in ends]
     seconds = [event.seconds for event in record.events]
     assert all(type(each) is float and each >= 0 for each in seconds)
     assert sum(seconds) == pytest.approx(stats["sql_seconds"])
@@ -537,7 +1005,7 @@ def test_a_record_keeps_no_snapshot_no_episode_and_no_page():
     def live():
         gc.collect()
         stats = env.database.stats()
-        return stats["live_pages"], stats["live_nodes"]
+        return stats["live_pages"], stats["live_nodes"], stats["live_forks"]
 
     before = live()
     record = episode.record()
@@ -551,16 +1019,21 @@ def test_a_record_keeps_no_snapshot_no_episode_and_no_page():
     assert live()[0] > before[0] + 500
     del branch
     episode.reset()
+    # What is made of it keeps no more than it does.
+    made = record.to_dict(), record.to_mermaid(), record.to_dot()
     assert live() == before
     assert (len(record.states), len(record.episodes)) == (81, 41)
     del episode
     # Of this test: those of others can be alive, in a traceback for one.
     found = [one for one in gc.get_objects() if type(one) is Episode]
     assert not [one for one in found if one.environment is env]
+    assert live() == before
     # And it is there when the database is not.
     del env, found
     gc.collect()
     assert_whole(record)
+    assert_drawn(record)
+    assert_same(made, (record.to_dict(), record.to_mermaid(), record.to_dot()))
 
 
 def test_an_error_is_let_go_of_at_once():
@@ -1081,6 +1554,40 @@ def test_no_event_of_many_threads_is_lost_or_told_wrong(most):
             assert len(line) == 51
 
 
+def test_what_is_made_of_a_record_is_of_one_moment_while_others_add_to_it():
+    episode = Environment.loads(IMAGE).episode()
+    record = episode.record(max_events=600)
+    done = threading.Event()
+
+    def adds(branch):
+        try:
+            for _ in range(200):
+                branch.sql("UPDATE t SET v = v + 1 WHERE id = 1")
+                branch.branch().sql(COUNT)
+                branch.reset()
+        finally:
+            done.set()
+
+    def reads():
+        seen = 0
+        while not done.is_set():
+            data = record.to_dict()
+            events, left_out = len(data["events"]), data["left_out"]
+            assert (events == 600 or not left_out) and events + left_out >= seen
+            seen = events + left_out
+            numbers = {one["number"] for one in data["states"]}
+            episodes = {one["number"] for one in data["episodes"]}
+            for event in data["events"]:
+                assert {event["left"], event["reached"]} <= numbers
+                assert event["episode"] in episodes
+            drawings(record)
+
+    one, other = episode.branch(), episode.branch()
+    on_threads(lambda: adds(one), lambda: adds(other), reads)
+    assert_whole(record)
+    assert_drawn(record)
+
+
 class Stand:
     """In the place of the snapshot an episode is at: it waits for an event
     before it gives a connection, or has none to give."""
@@ -1281,6 +1788,36 @@ def test_an_event_of_another_episode_can_come_at_any_step(room):
             assert [(event[2], event[3]) for event in found] == [(1, 2), (1, 3)]
     wanted = {0: {()}, 1: {(1,), (2,)}}.get(room, {(1, 2), (2, 1)})
     assert orders == wanted
+
+
+def test_the_dictionary_is_of_one_moment_whatever_step_an_event_comes_at():
+    # The one order that is not plain: an event is counted as left out, for
+    # want of memory, while a thread that had looked before that adds its own.
+    env = Environment.loads(IMAGE)
+    Interrupted(0).call(env.episode().record().to_dict)
+    place, found = 0, set()
+    while True:
+        place += 1
+        episode = env.episode()
+        record = episode.record()
+        episode.sql(COUNT)
+        record._left_out.add()
+        moments = [(1, 1)]
+
+        def does(record=record, moments=moments):
+            record._left_out.add()
+            moments.append((1, 2))
+            record._log.setdefault(2, record._log[1])
+            moments.append((2, 2))
+
+        call = Between(place, does)
+        data, error = call.call(record.to_dict)
+        assert error is None
+        if call.left > 0:
+            break
+        found.add((len(data["events"]), data["left_out"]))
+        assert found <= set(moments), place
+    assert found == {(1, 1), (2, 2)}
 
 
 class SentError(Interrupted):
