@@ -45,6 +45,7 @@
     clippy::cast_sign_loss
 )]
 
+mod counts;
 mod diff;
 mod fail;
 mod fork;
@@ -680,6 +681,13 @@ impl Snapshot {
         self.home.is(&database.home)
     }
 
+    /// For `Episode.stats`, and no part of the API: how many pages of 4 KiB
+    /// of this snapshot `other` does not share.
+    fn _pages_not_shared_with(&self, py: Python<'_>, other: &Snapshot) -> u64 {
+        let (snapshot, other) = (&self.snapshot, &other.snapshot);
+        py.detach(|| snapshot.pages_not_shared_with(other))
+    }
+
     fn __repr__(&self) -> String {
         format!("<forklite.Snapshot, {} pages of 4 KiB>", self.snapshot.page_count())
     }
@@ -691,6 +699,7 @@ fn _forklite(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Snapshot>()?;
     m.add_class::<Transaction>()?;
     m.add_class::<Fork>()?;
+    m.add_class::<counts::Counts>()?;
     m.add_class::<Diff>()?;
     m.add_class::<TableDiff>()?;
     m.add_class::<DiffRow>()?;

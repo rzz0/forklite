@@ -1724,6 +1724,47 @@ fn a_vacuum_to_another_page_size_is_seen_in_the_snapshot_after_it() -> Result<()
     Ok(())
 }
 
+/// The 4 KiB pages of `ours` whose bytes are not those of `theirs`.
+fn pages_that_differ(ours: &Snapshot, theirs: &Snapshot) -> u64 {
+    let (ours, theirs) = (ours.export_bytes(), theirs.export_bytes());
+    let mut theirs = theirs.chunks(4096);
+    ours.chunks(4096).filter(|page| Some(*page) != theirs.next()).count() as u64
+}
+
+#[test]
+fn a_snapshot_counts_its_own_pages_that_another_does_not_share() -> Result<(), Error> {
+    let db = Db::new(Options::default())?;
+    let fork = db.fork()?;
+    fork.conn().execute_batch(
+        "PRAGMA auto_vacuum=FULL;
+         CREATE TABLE t(id INTEGER PRIMARY KEY, v);
+         WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 200)
+         INSERT INTO t SELECT n, zeroblob(4000) FROM c;",
+    )?;
+    let base = fork.snapshot()?;
+    assert_eq!(base.pages_not_shared_with(&base.clone()), 0);
+
+    let ((), child) = base.apply(|tx| tx.execute_batch("UPDATE t SET v = 1 WHERE id = 7"))?;
+    let changed = child.pages_not_shared_with(&base);
+    assert!(changed >= 2, "{changed} pages");
+    assert!((pages_that_differ(&child, &base)..10).contains(&changed), "{changed} pages");
+
+    // The database gets shorter: of the pages that were cut off the base has
+    // each, and the child none.
+    let ((), short) = base.apply(|tx| tx.execute_batch("DELETE FROM t"))?;
+    let (left, had) = (short.page_count(), base.page_count());
+    assert!(left < 10 && had > 200, "{left} pages of {had}");
+    let changed = short.pages_not_shared_with(&base);
+    assert!((pages_that_differ(&short, &base)..=left).contains(&changed), "{changed} of {left}");
+    assert_eq!(base.pages_not_shared_with(&short), changed + had - left);
+
+    // Two databases share nothing, whatever they hold.
+    let other = Db::import_bytes(&base.export_bytes(), Options::default())?.head();
+    assert_eq!(pages_that_differ(&other, &base), 0);
+    assert_eq!(other.pages_not_shared_with(&base), had);
+    Ok(())
+}
+
 /// One row in a table `t`, in a database that is not a fork.
 fn one_row_elsewhere() -> rusqlite::Result<Connection> {
     let stock = Connection::open_in_memory()?;

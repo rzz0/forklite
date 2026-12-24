@@ -1,7 +1,7 @@
 from collections.abc import Callable, Iterable
 from os import PathLike
 from threading import Event
-from typing import Generic, Literal, Self, TypeVar
+from typing import Generic, Literal, Self, TypedDict, TypeVar
 
 from . import Database, Diff, Params, Snapshot, Value
 
@@ -9,6 +9,12 @@ T = TypeVar("T")
 Item = TypeVar("Item")
 # The policies an environment takes: every one but "trusted".
 Policy = Literal["read_only", "dml", "dml_ddl"]
+
+class Stats(TypedDict):
+    statements: int
+    refused: int
+    sql_seconds: float
+    pages_changed: int
 
 class Environment:
     def __init__(self, database: Database, base: Snapshot | None = None) -> None: ...
@@ -84,3 +90,4 @@ class Episode:
     def rewind(self, snapshot: Snapshot) -> None: ...
     def reset(self) -> None: ...
     def diff(self) -> Diff: ...
+    def stats(self) -> Stats: ...

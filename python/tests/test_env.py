@@ -14,6 +14,7 @@ import gc
 import inspect
 import queue
 import sqlite3
+import sys
 import threading
 import time
 
@@ -101,6 +102,22 @@ def twin_dump(twin):
 def at(episode):
     """What the snapshot an episode is at holds. It does not move it."""
     return dump(episode.checkpoint().query)
+
+
+def assert_pages(episode, changed):
+    """Every page that differs from the base is among the `changed`, and no
+    more are than the snapshot has. The contents say no more than that: a
+    page can be copied and hold what it held."""
+    here, base = episode.checkpoint(), episode.environment.base
+    if here.same_as(base):
+        assert changed == 0
+        return
+    ours, theirs = here.to_bytes(), base.to_bytes()
+    at_least = sum(
+        ours[start : start + 4096] != theirs[start : start + 4096]
+        for start in range(0, len(ours), 4096)
+    )
+    assert at_least <= changed <= here.page_count
 
 
 def apply(conn, diff):
@@ -269,6 +286,7 @@ class Player:
         self.kept = kept
         self.base_twin = kept[0][1]
         self.twin = deep_copy(self.base_twin)
+        self.ran = self.refused = 0
 
     def step(self, op, arg):
         episode = self.episode
@@ -288,14 +306,19 @@ class Player:
         else:
             self.diff()
         assert at(episode) == twin_dump(self.twin), (op, arg)
+        stats = episode.stats()
+        assert (stats["statements"], stats["refused"]) == (self.ran, self.refused), (op, arg)
+        assert_pages(episode, stats["pages_changed"])
 
     def statement(self, sql, params, kind, quiet):
         episode = self.episode
         before = episode.checkpoint()
+        self.ran += 1
         if kind not in ALLOWED[self.policy]:
             try:
                 rows = episode.sql(sql, params)
             except forklite.SqliteError as error:
+                self.refused += error.code == sqlite3.SQLITE_AUTH
                 if kind != "broken" and error.code != sqlite3.SQLITE_AUTH:
                     # Not refused, then: SQLite found it wrong before it asked
                     # the policy, as it does of an index that is not there.
@@ -1270,3 +1293,313 @@ def test_a_branch_is_of_the_class_of_the_episode_it_came_from():
     assert type(branch) is Noted and branch.ran == []
     assert branch.sql(COUNT) == [(ROWS - 1,)]
     assert branch.ran == [COUNT] and len(episode.ran) == 1
+
+
+# ---------------------------------------------------------------------------
+# What an episode did.
+
+
+def counts(episode):
+    stats = episode.stats()
+    return stats["statements"], stats["refused"]
+
+
+# Of the statements that fail, those SQLite never had: what was given for
+# the text or for a parameter could not be taken.
+NOT_GIVEN = [
+    ("SELECT 1\0", None),
+    (b"DELETE FROM t0", None),
+    (None, None),
+    ("SELECT \ud800", None),
+    ("DELETE FROM t0 WHERE id = ?", 7),
+    ("DELETE FROM t0 WHERE id = ?", "7"),
+    ("DELETE FROM t0 WHERE id = ?", (object(),)),
+    ("DELETE FROM t0 WHERE id = ?", (2**70,)),
+    ("DELETE FROM t0 WHERE id = ?", ("\ud800",)),
+    # Refused, had SQLite been asked.
+    ("DROP TABLE t0", 7),
+]
+# Those it had and the policy refused. The last two have the code of an
+# error of the SQL, and only their message says it.
+REFUSED = [
+    ("CREATE TABLE made(a)", None),
+    ("ATTACH DATABASE ':memory:' AS other", None),
+    ("PRAGMA journal_mode = WAL", None),
+    ("COMMIT", None),
+    # Found before the parameters are looked at.
+    ("DROP TABLE t0", (1, 2)),
+    ("SELECT load_extension('x')", None),
+    ("SELECT id FROM t0 WHERE total_changes() > ?", (0,)),
+]
+# Those that failed in another way, or did not fail.
+OTHERS = [
+    ("SELECT count(*) FROM t0", None),
+    ("DELETE FROM t0 WHERE id = 1", None),
+    ("UPDATE t0 SET v = 0 WHERE id < 0", None),
+    ("SELEC", None),
+    ("", None),
+    ("SELECT 1; SELECT 2", None),
+    ("SELECT no_such_function(1)", None),
+    ('SELECT * FROM "not authorized to use function"', None),
+    ("INSERT INTO t0(u) VALUES (?)", (5,)),
+    ("DELETE FROM t0 WHERE id = ?", None),
+    ("DELETE FROM t0 WHERE id = ?", (1, 2)),
+    ("DELETE FROM t0 WHERE id = :id", {"other": 1}),
+    (TOO_LONG, None),
+    (TOO_MUCH, None),
+    ("SELECT id FROM t0", None),
+    ("SELECT CAST(x'ff' AS TEXT)", None),
+]
+
+
+def test_a_statement_counts_once_sqlite_has_it_whatever_becomes_of_it():
+    env = Environment.loads(IMAGE, deadline=0.3, quota_pages=64, max_rows=5)
+    episode = env.episode()
+    assert episode.stats() == {
+        "statements": 0,
+        "refused": 0,
+        "sql_seconds": 0.0,
+        "pages_changed": 0,
+    }
+    raised = []
+    ran = refused = 0
+    for statements, given, no in ((NOT_GIVEN, 0, 0), (REFUSED, 1, 1), (OTHERS, 1, 0)):
+        for sql, params in statements:
+            before = episode.stats()["sql_seconds"]
+            try:
+                episode.sql(sql, params)
+            except Exception as error:
+                raised.append(error)
+            ran, refused = ran + given, refused + no
+            assert counts(episode) == (ran, refused), sql
+            # Its time counts, also when it is not a statement.
+            assert episode.stats()["sql_seconds"] > before, sql
+    assert (ran, refused) == (23, 7)
+    # Each of the ways to fail was met.
+    codes = {getattr(error, "code", type(error)) for error in raised}
+    assert codes == {
+        None,
+        TypeError,
+        ValueError,
+        OverflowError,
+        UnicodeEncodeError,
+        forklite.LimitError,
+        *SQLITE_CODES.values(),
+    }
+
+
+def test_a_savepoint_is_refused_by_a_quota_and_not_without_one():
+    for quota, refused in ((64, 1), (None, 0)):
+        episode = Environment.loads(IMAGE, quota_pages=quota).episode()
+        try:
+            episode.sql("SAVEPOINT s")
+        except forklite.SqliteError as error:
+            assert error.code == sqlite3.SQLITE_AUTH
+        assert counts(episode) == (1, refused)
+
+
+def test_an_error_that_only_says_it_is_a_refusal_is_none():
+    episode = Environment.loads(IMAGE, policy="dml_ddl").episode()
+    episode.sql(
+        "CREATE TRIGGER no BEFORE DELETE ON t0 BEGIN "
+        "SELECT RAISE(ABORT, 'not authorized to use function: x'); END"
+    )
+    with pytest.raises(forklite.SqliteError, match="^not authorized to use function"):
+        episode.sql("DELETE FROM t0")
+    assert counts(episode) == (2, 0)
+
+
+def test_a_check_that_calls_what_the_policy_refuses_is_a_refusal():
+    # It is refused when the statement runs, and not as it is compiled.
+    with forklite.Database().fork() as fork:
+        fork.execute("CREATE TABLE t(a CHECK (total_changes() >= 0))")
+        image = fork.snapshot().to_bytes()
+    episode = Environment.loads(image).episode()
+    with pytest.raises(forklite.SqliteError):
+        episode.sql("INSERT INTO t VALUES (1)")
+    assert counts(episode) == (1, 1)
+
+
+class Slow:
+    """A snapshot in the place of the one an episode is at, which takes
+    `seconds` to give a connection, or has none to give."""
+
+    def __init__(self, snapshot, seconds=0.0, error=None):
+        self.snapshot, self.seconds, self.error = snapshot, seconds, error
+
+    def begin(self):
+        time.sleep(self.seconds)
+        if self.error is not None:
+            raise self.error
+        return self.snapshot.begin()
+
+
+def test_a_call_that_had_no_connection_ran_no_statement():
+    episode = Environment.loads(IMAGE).episode()
+    here = episode.checkpoint()
+    refusal = forklite.SqliteError("not authorized")
+    refusal.code = sqlite3.SQLITE_AUTH
+    episode._current = Slow(here, 0.05, refusal)
+    with pytest.raises(forklite.SqliteError):
+        episode.sql("SELECT 1")
+    episode._current = here
+    assert counts(episode) == (0, 0)
+    assert episode.stats()["sql_seconds"] >= 0.04
+
+
+def test_the_seconds_are_those_inside_the_calls():
+    episode = Environment.loads(IMAGE, deadline=0.2).episode()
+    # The wait for the connection is in them.
+    episode._current = Slow(episode.checkpoint(), 0.1)
+    began = time.perf_counter()
+    assert episode.sql("SELECT 1") == [(1,)]
+    outside = time.perf_counter() - began
+    first = episode.stats()["sql_seconds"]
+    assert isinstance(first, float) and 0.09 <= first <= outside
+    # What is between two calls is not.
+    time.sleep(0.3)
+    assert episode.stats()["sql_seconds"] == first
+    # They add up, those of a call that fails too.
+    began = time.perf_counter()
+    with pytest.raises(forklite.SqliteError):
+        episode.sql(TOO_LONG)
+    outside = time.perf_counter() - began
+    assert 0.19 <= episode.stats()["sql_seconds"] - first <= outside
+
+
+def test_a_branch_starts_at_zero_and_going_back_keeps_what_was_done():
+    env = Environment.loads(IMAGE)
+    episode = env.episode()
+    episode.sql("UPDATE t0 SET v = -1 WHERE id = 1")
+    one_written = episode.checkpoint()
+    with pytest.raises(forklite.SqliteError):
+        episode.sql("DROP TABLE t0")
+    episode.sql("UPDATE t1 SET pad = ?", ("z" * 5_000,))
+    done = episode.stats()
+    assert (done["statements"], done["refused"]) == (3, 1)
+    assert done["pages_changed"] > ROWS
+    # The pages are of where the branch is, and nothing else came with it.
+    branch = episode.branch()
+    fresh = {"statements": 0, "refused": 0, "sql_seconds": 0.0}
+    assert branch.stats() == {**fresh, "pages_changed": done["pages_changed"]}
+    branch.sql(COUNT)
+    assert counts(branch) == (1, 0) and episode.stats() == done
+    # The page of the row and the first one, which every write changes.
+    episode.rewind(one_written)
+    assert episode.stats() == {**done, "pages_changed": 2}
+    episode.reset()
+    assert episode.stats() == {**done, "pages_changed": 0}
+    episode.sql(COUNT)
+    assert counts(episode) == (4, 1)
+    # An episode of its own, and a dict that is the caller's.
+    episode.stats()["statements"] = 99
+    assert counts(episode) == (4, 1) and counts(env.episode()) == (0, 0)
+
+
+def test_the_pages_are_from_the_base_and_not_from_the_head():
+    db = forklite.loads(IMAGE, policy="dml")
+    base = db.head.execute("UPDATE t0 SET pad = ?", ("z" * 5_000,))
+    episode = Environment(db, base).episode()
+    assert episode.stats()["pages_changed"] == 0
+    episode.sql("UPDATE t1 SET v = -1 WHERE id = 1")
+    assert episode.stats()["pages_changed"] == 2
+
+
+def test_a_change_that_is_undone_leaves_pages_that_were_written():
+    episode = Environment.loads(IMAGE).episode()
+    episode.sql("UPDATE t0 SET v = v + 1")
+    episode.sql("UPDATE t0 SET v = v - 1")
+    assert episode.diff().is_empty and episode.stats()["pages_changed"] >= 2
+
+
+def test_pages_that_only_the_base_has_are_not_pages_of_the_episode():
+    conn = sqlite3.connect(":memory:", isolation_level=None)
+    conn.execute("PRAGMA auto_vacuum = FULL")
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, pad)")
+    conn.execute(
+        "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 100) "
+        "INSERT INTO t SELECT n, zeroblob(4000) FROM c"
+    )
+    env = Environment.loads(conn.serialize())
+    episode = env.episode()
+    episode.sql("DELETE FROM t")
+    here = episode.checkpoint()
+    # The database is shorter now, and what was cut off is not counted.
+    assert here.page_count < 10 < 100 < env.base.page_count
+    changed = episode.stats()["pages_changed"]
+    assert 0 < changed
+    assert_pages(episode, changed)
+
+
+def test_no_call_of_several_threads_is_lost_from_the_counts():
+    env = Environment.loads(IMAGE)
+    episode = env.episode()
+    threads, each = 8, 1_500
+
+    def calls(barrier):
+        barrier.wait()
+        for number in range(each):
+            if number % 3 == 0:
+                with pytest.raises(forklite.SqliteError):
+                    episode.sql("DROP TABLE t0")
+            elif number % 3 == 1:
+                episode.sql("UPDATE t0 SET v = v + 1 WHERE id = 1")
+            else:
+                with pytest.raises(TypeError):
+                    episode.sql(None)
+                # A call is counted whole.
+                ran, refused = counts(episode)
+                assert refused <= ran
+
+    # A thread is made to give way as often as Python lets it: a count that is
+    # read in one step and written in another is then lost now and again.
+    interval = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)
+    try:
+        side_by_side(*[calls] * threads)
+    finally:
+        sys.setswitchinterval(interval)
+    assert counts(episode) == (threads * each * 2 // 3, threads * each // 3)
+
+
+def test_the_hook_of_a_map_can_ask_what_an_episode_did():
+    seen = {}
+
+    def note(outcome, item, index, episode):
+        seen[index] = (outcome.ok, *counts(episode))
+
+    def task(episode, statements):
+        for statement in statements:
+            episode.sql(statement)
+
+    items = [[], ["SELECT 1"] * 3, ["SELECT 1", "DROP TABLE t0", "SELECT 1"]]
+    Environment.loads(IMAGE).map(task, items, on_outcome=note)
+    assert seen == {0: (True, 0, 0), 1: (True, 3, 0), 2: (False, 2, 1)}
+
+
+def test_an_episode_of_a_subclass_counts_what_reaches_the_sql_of_its_base():
+    env = Environment.loads(IMAGE)
+
+    class Twice(Episode):
+        def sql(self, statement, params=None):
+            super().sql(statement, params)
+            return super().sql(statement, params)
+
+    class Aside(Episode):
+        def sql(self, statement, params=None):
+            return self.checkpoint().query(statement, params)
+
+    class Unmade(Episode):
+        def __init__(self, environment):
+            pass
+
+    for kind, ran in ((Noted, 1), (Twice, 2), (Aside, 0)):
+        episode = kind(env)
+        assert episode.sql(COUNT) == [(ROWS,)]
+        assert counts(episode) == (ran, 0), kind
+        assert counts(episode.branch()) == (0, 0), kind
+    # One that was never made is of no use, in this as in the rest.
+    unmade = Unmade(env)
+    for call in (lambda: unmade.sql(COUNT), unmade.checkpoint, unmade.diff, unmade.stats):
+        with pytest.raises(AttributeError):
+            call()
