@@ -1214,6 +1214,86 @@ def test_rename(name):
 - **With much data in the base**, compare two branches by a query of what the
   rules touch: `diff` reads every table, in every example.
 
+### A search over states
+
+To try every order of a few actions, make a node of each state: a snapshot. A
+child is what one action makes of its parent, on a fork, and a rule is asked at
+each. For SQL the author wrote:
+
+<!-- example: a-search-on-forks -->
+```python
+import forklite
+
+database = forklite.Database()
+base = database.head.executescript("""
+    CREATE TABLE orders(id INTEGER PRIMARY KEY, shipped INT DEFAULT 0, cancelled INT DEFAULT 0);
+    INSERT INTO orders DEFAULT VALUES;
+""")
+actions = {
+    "order": "INSERT INTO orders DEFAULT VALUES",
+    "ship": "UPDATE orders SET shipped = 1 WHERE NOT cancelled",
+    "cancel": "UPDATE orders SET cancelled = 1",      # also those that were shipped
+}
+broken = "SELECT id FROM orders WHERE shipped AND cancelled"
+
+def child(node, sql):
+    with node.fork() as db:
+        db.execute(sql)
+        return db.snapshot()
+
+found, level = [], [((), base)]           # paths, and the nodes to go on from
+for _ in range(3):
+    below = [
+        ((*path, name), child(node, sql)) for path, node in level for name, sql in actions.items()
+    ]
+    found += [path for path, node in below if node.query(broken)]
+    level = [(path, node) for path, node in below if not node.query(broken)]
+shortest = found[0]                       # ("ship", "cancel")
+```
+
+For SQL nobody read, episodes hold each statement to the policy and the limits
+of the environment. This one goes down each path to its end before the next:
+
+<!-- example: a-search-on-episodes -->
+```python
+from concurrent.futures import ThreadPoolExecutor
+from forklite.env import Environment
+
+env = Environment.loads(base.to_bytes())
+proposed = {**actions, "drop": "DROP TABLE orders"}
+
+def walk(episode, path):                  # does the last action of the path, and goes on
+    try:
+        episode.sql(proposed[path[-1]])
+    except forklite.Error:                # it was refused, or failed
+        return []
+    if episode.sql(broken):
+        return [path]
+    here, paths = episode.checkpoint(), []
+    for name in proposed if len(path) < 3 else ():
+        paths += walk(episode, (*path, name))
+        episode.rewind(here)
+    return paths
+
+start = env.episode()
+with ThreadPoolExecutor() as pool:        # a branch for each thread
+    walks = [pool.submit(walk, start.branch(), (name,)) for name in proposed]
+found_too = [path for done in walks for path in done.result()]
+```
+
+- **What the search keeps is what it costs.** A node has the pages it does not
+  share with its parent, and they go when nothing holds it. The first search
+  keeps a whole level, which grows with each step, and the second no more than
+  the nodes on the path each thread is on. `live_pages` of `database.stats()` is
+  the total, of the whole process.
+- **It does not know a state it has seen.** Two paths can lead to the same rows,
+  and `same_as` is false of the two nodes. A `diff` tells, and reads every
+  table. Two things are cheaper: `same_as` is true of a child and its parent if
+  the action wrote nothing, and a query of the rows the actions touch, if you
+  know which these are, gives a key for a `set`.
+- **On threads** the children of one node can be made at once, each on a fork of
+  its own. An episode is for one thread at a time, so each has a `branch()`.
+
 ### Code that opens its own `sqlite3` connection
 
 Such code can start from a forklite state and be compared with it afterwards.
