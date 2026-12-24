@@ -23,7 +23,7 @@ MODULES = {
     "forklite": (
         forklite,
         "__init__.pyi",
-        {"Value", "Bindable", "Params", "Policy", "Stats"},
+        {"Value", "Bindable", "Params", "Policy", "TableClass", "NotCompared", "Stats"},
         30,
         3,
     ),

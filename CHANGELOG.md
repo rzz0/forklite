@@ -138,6 +138,13 @@ moving to a new major version of `rusqlite` counts as a breaking change.
   that bounds the size of the answer: it is told of each row before the row
   is copied, and can end the call. The Python package holds `diff` to
   `max_rows` and `max_bytes` with it.
+- `Snapshot::diff_summary` counts the rows `diff` would list, table by
+  table, and keeps none. It lists each table it did not compare with the
+  reason, a virtual table and its shadow tables among them, and is then not
+  empty. `Snapshot::diff_coverage` says which tables `diff` compares, what
+  each of them is, and what no diff looks at, and reads no row of a table.
+  Both are hidden from the documentation, with their types, and not part of
+  the stable API yet. `diff` answers as it did.
 - `PageTable::changed_pages` lists the pages two tables do not share, at a
   cost that follows what was written and not the size of the file.
 - `Error` has a new variant, `MainReplaced`. `Fork::snapshot`,

@@ -234,3 +234,205 @@ impl Diff {
         )
     }
 }
+
+/// How many rows of one table differ, in a `DiffSummary`. The three counts
+/// are there when the table was compared, and are `None` when it was not.
+#[pyclass(module = "forklite", frozen)]
+pub(crate) struct TableSummary {
+    /// The name of the table.
+    #[pyo3(get)]
+    name: String,
+    /// How many keys the first snapshot has and the second does not.
+    #[pyo3(get)]
+    deleted: Option<u64>,
+    /// How many rows have a key the first snapshot does not have.
+    #[pyo3(get)]
+    inserted: Option<u64>,
+    /// How many rows have a key both have, and other values.
+    #[pyo3(get)]
+    updated: Option<u64>,
+    /// Why the table was not compared, as a word, or `None` when it was:
+    /// `virtual`, `shadow`, `unknown`, `replaced`, `removed`, `no_key` or
+    /// `refused`.
+    #[pyo3(get)]
+    not_compared: Option<String>,
+}
+
+#[pymethods]
+impl TableSummary {
+    fn __repr__(&self) -> String {
+        let said = match (self.deleted, self.inserted, self.updated) {
+            (Some(deleted), Some(inserted), Some(updated)) => {
+                format!("{deleted} deleted, {inserted} inserted, {updated} updated")
+            }
+            _ => format!("not compared, {}", self.not_compared.as_deref().unwrap_or("unknown")),
+        };
+        format!("<forklite.TableSummary, table {:?}: {said}>", self.name)
+    }
+}
+
+/// How much differs between two snapshots, from `Snapshot.diff_summary`.
+#[pyclass(module = "forklite", frozen)]
+pub(crate) struct DiffSummary {
+    /// Whether the two are one image, byte for byte. Nothing was counted
+    /// then, and `tables` is empty.
+    #[pyo3(get)]
+    same_image: bool,
+    /// How many rows of `sqlite_schema` the first has and the second does
+    /// not.
+    #[pyo3(get)]
+    schema_removed: u64,
+    /// How many the second has and the first does not.
+    #[pyo3(get)]
+    schema_added: u64,
+    /// Every table of either snapshot, by name: those that were compared,
+    /// also when no row differs, and those that were not, with the reason.
+    #[pyo3(get)]
+    tables: Py<PyTuple>,
+    /// True when the two snapshots are known to hold the same schema and the
+    /// same rows. A table that was not compared makes it false.
+    #[pyo3(get)]
+    is_empty: bool,
+    /// How many tables were not compared, for `repr`.
+    not_compared: usize,
+}
+
+impl DiffSummary {
+    /// The answer of the library, copied into Python objects.
+    pub(crate) fn new(py: Python<'_>, summary: forklite::DiffSummary) -> PyResult<Self> {
+        let is_empty = summary.is_empty();
+        let not_compared =
+            summary.tables.iter().filter(|table| table.not_compared.is_some()).count();
+        let tables = summary
+            .tables
+            .into_iter()
+            .map(|table| {
+                Py::new(
+                    py,
+                    TableSummary {
+                        name: table.name,
+                        deleted: table.deleted,
+                        inserted: table.inserted,
+                        updated: table.updated,
+                        not_compared: table.not_compared.map(|why| why.to_string()),
+                    },
+                )
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        Ok(DiffSummary {
+            same_image: summary.same_image,
+            schema_removed: summary.schema_removed,
+            schema_added: summary.schema_added,
+            tables: tuple_of(py, tables)?,
+            is_empty,
+            not_compared,
+        })
+    }
+}
+
+#[pymethods]
+impl DiffSummary {
+    fn __repr__(&self, py: Python<'_>) -> String {
+        if self.is_empty {
+            return "<forklite.DiffSummary, empty>".to_owned();
+        }
+        format!(
+            "<forklite.DiffSummary, schema rows removed: {}, added: {}, tables: {}, not compared: {}>",
+            self.schema_removed,
+            self.schema_added,
+            self.tables.bind(py).len(),
+            self.not_compared
+        )
+    }
+}
+
+/// Whether `Snapshot.diff` compares one table, in a `DiffCoverage`.
+#[pyclass(module = "forklite", frozen)]
+pub(crate) struct TableCoverage {
+    /// The name of the table.
+    #[pyo3(get)]
+    name: String,
+    /// What the table is, as a word, in the second snapshot when that has
+    /// it: `application`, `sqlite`, `virtual`, `shadow` or `unknown`.
+    #[pyo3(get)]
+    table_class: String,
+    /// The virtual table a shadow table belongs to, where one alone fits
+    /// the beginning of its name.
+    #[pyo3(get)]
+    virtual_table: Option<String>,
+    /// Whether both snapshots have the table, and not under one statement.
+    #[pyo3(get)]
+    statement_changed: bool,
+    /// Why it is not counted as compared, as a word, or `None` when it is:
+    /// `virtual`, `unknown`, `replaced`, `removed`, `no_key` or `refused`.
+    /// The coverage does not vouch for what `Snapshot.diff` does with an
+    /// `unknown` table: SQLite does not say what it is, or the schema does
+    /// not agree with SQLite.
+    #[pyo3(get)]
+    not_compared: Option<String>,
+}
+
+#[pymethods]
+impl TableCoverage {
+    fn __repr__(&self) -> String {
+        let said = self
+            .not_compared
+            .as_ref()
+            .map_or_else(|| "compared".to_owned(), |why| format!("not compared, {why}"));
+        format!("<forklite.TableCoverage, {} table {:?}: {said}>", self.table_class, self.name)
+    }
+}
+
+/// What `Snapshot.diff` looks at in two snapshots and what it does not, from
+/// `Snapshot.diff_coverage`.
+#[pyclass(module = "forklite", frozen)]
+pub(crate) struct DiffCoverage {
+    /// Whether the two are one image, byte for byte. Nothing in it is left
+    /// uncompared then, and the two lists are empty.
+    #[pyo3(get)]
+    same_image: bool,
+    /// Every table of either snapshot, by name. Empty with `same_image`,
+    /// which is full coverage and not "nothing compared".
+    #[pyo3(get)]
+    tables: Py<PyTuple>,
+    /// What no diff looks at, whatever the tables are, in words for people.
+    #[pyo3(get)]
+    outside: Py<PyTuple>,
+}
+
+impl DiffCoverage {
+    /// The answer of the library, copied into Python objects.
+    pub(crate) fn new(py: Python<'_>, coverage: forklite::DiffCoverage) -> PyResult<Self> {
+        let tables = coverage
+            .tables
+            .into_iter()
+            .map(|table| {
+                Py::new(
+                    py,
+                    TableCoverage {
+                        name: table.name,
+                        table_class: table.class.to_string(),
+                        virtual_table: table.virtual_table,
+                        statement_changed: table.statement_changed,
+                        not_compared: table.not_compared.map(|why| why.to_string()),
+                    },
+                )
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        Ok(DiffCoverage {
+            same_image: coverage.same_image,
+            tables: tuple_of(py, tables)?,
+            outside: PyTuple::new(py, coverage.outside)?.unbind(),
+        })
+    }
+}
+
+#[pymethods]
+impl DiffCoverage {
+    fn __repr__(&self, py: Python<'_>) -> String {
+        if self.same_image {
+            return "<forklite.DiffCoverage, one image>".to_owned();
+        }
+        format!("<forklite.DiffCoverage, tables: {}>", self.tables.bind(py).len())
+    }
+}

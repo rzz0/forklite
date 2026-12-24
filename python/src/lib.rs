@@ -62,7 +62,9 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyBytes, PyDict, PyList};
 
-use crate::diff::{Diff, DiffRow, SchemaRow, TableDiff};
+use crate::diff::{
+    Diff, DiffCoverage, DiffRow, DiffSummary, SchemaRow, TableCoverage, TableDiff, TableSummary,
+};
 use crate::fail::{Fail, back, through};
 use crate::fork::Fork;
 use crate::sql::{Limits, Sql};
@@ -619,6 +621,33 @@ impl Snapshot {
         Diff::new(py, diff)
     }
 
+    /// How much differs between this snapshot and `other`: for each table how
+    /// many rows `diff` would list as deleted, inserted and updated, and how
+    /// many rows of the schema. No row is kept or returned, so `max_rows` and
+    /// `max_bytes` have no say in it. The tables are read as `diff` reads
+    /// them, and the `deadline` is the time of the whole call.
+    ///
+    /// Each table that was not compared is listed with the reason, and then
+    /// `is_empty` is false: a virtual table and its shadow tables, a table
+    /// whose statement changed, one that is gone, and one that `diff` fails
+    /// at.
+    fn diff_summary(&self, py: Python<'_>, other: &Snapshot) -> PyResult<DiffSummary> {
+        let (first, second) = (&self.snapshot, &other.snapshot);
+        let summary = py.detach(|| first.diff_summary(second)).map_err(Fail::Lib)?;
+        DiffSummary::new(py, summary)
+    }
+
+    /// What `diff` with `other` looks at and what it does not: for each table
+    /// of either snapshot whether its rows are compared and why not, what the
+    /// table is, and whether its statement changed; and what no diff looks
+    /// at. No row of a table is read for it. The `deadline` is the time of
+    /// the whole call.
+    fn diff_coverage(&self, py: Python<'_>, other: &Snapshot) -> PyResult<DiffCoverage> {
+        let (first, second) = (&self.snapshot, &other.snapshot);
+        let coverage = py.detach(|| first.diff_coverage(second)).map_err(Fail::Lib)?;
+        DiffCoverage::new(py, coverage)
+    }
+
     /// The database as the bytes of a SQLite database file.
     fn to_bytes<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
         let snapshot = &self.snapshot;
@@ -712,6 +741,10 @@ fn _forklite(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<TableDiff>()?;
     m.add_class::<DiffRow>()?;
     m.add_class::<SchemaRow>()?;
+    m.add_class::<DiffSummary>()?;
+    m.add_class::<TableSummary>()?;
+    m.add_class::<DiffCoverage>()?;
+    m.add_class::<TableCoverage>()?;
     m.add_function(wrap_pyfunction!(load, m)?)?;
     m.add_function(wrap_pyfunction!(loads, m)?)?;
     m.add_function(wrap_pyfunction!(sqlite_version, m)?)?;

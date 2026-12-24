@@ -20,7 +20,8 @@ every page the statement did not write.
 ``execute`` and ``begin`` run on connections the database keeps and reuses.
 A :class:`Fork` is a branch with a connection of its own, for work that holds
 one or changes its settings. ``diff`` says what differs between two
-snapshots, as a :class:`Diff`.
+snapshots, as a :class:`Diff`; ``diff_summary`` counts it, and
+``diff_coverage`` says what a diff looks at.
 
 The SQL of those calls is held to a policy, ``"dml_ddl"`` unless the database
 is opened with another: it reads and writes the tables of the database and
@@ -39,7 +40,9 @@ from ._forklite import (
     ClosedError,
     Database,
     Diff,
+    DiffCoverage,
     DiffRow,
+    DiffSummary,
     Error,
     Fork,
     InvalidImageError,
@@ -47,7 +50,9 @@ from ._forklite import (
     SchemaRow,
     Snapshot,
     SqliteError,
+    TableCoverage,
     TableDiff,
+    TableSummary,
     Transaction,
     TransactionOpenError,
     __version__,
@@ -60,7 +65,9 @@ __all__ = [
     "ClosedError",
     "Database",
     "Diff",
+    "DiffCoverage",
     "DiffRow",
+    "DiffSummary",
     "Error",
     "Fork",
     "InvalidImageError",
@@ -68,7 +75,9 @@ __all__ = [
     "SchemaRow",
     "Snapshot",
     "SqliteError",
+    "TableCoverage",
     "TableDiff",
+    "TableSummary",
     "Transaction",
     "TransactionOpenError",
     "__version__",

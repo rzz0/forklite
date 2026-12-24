@@ -83,7 +83,10 @@ pub use db::{
     ConnectHook, Db, Error, Fork, ForkId, ForkStats, HeadMoved, Options, Snapshot, Stats,
 };
 #[doc(hidden)]
-pub use diff::{Diff, DiffRow, SchemaRow, TableDiff};
+pub use diff::{
+    Diff, DiffCoverage, DiffRow, DiffSummary, NotCompared, SchemaRow, TableClass, TableCoverage,
+    TableDiff, TableSummary,
+};
 // What untrusted SQL may do on a pooled connection. Not part of the stable
 // API.
 #[doc(hidden)]
