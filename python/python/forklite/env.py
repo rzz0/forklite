@@ -35,13 +35,19 @@ what is left of an exception, so a call that fails does not end the others.
 
 The SQL of an episode is held to what its database was opened with: the
 policy, the limits on what a statement returns, the deadline and the page
-quota. :meth:`Environment.load` and :meth:`Environment.loads` open a database
-with a deadline of 30 seconds, the policy ``"dml"`` and a quota of 16,384
-pages unless told. ``Environment(database)`` takes a database as it is and
-adds nothing: one opened with no deadline has none here.
+quota. :meth:`Environment.load`, :meth:`Environment.loads` and
+:meth:`Environment.restore` open a database with a deadline of 30 seconds, the
+policy ``"dml"`` and a quota of 16,384 pages unless told.
+``Environment(database)`` takes a database as it is and adds nothing: one
+opened with no deadline has none here.
+
+A state that was saved is opened in one of two ways. ``Environment.load(state)``
+makes it the base. ``Environment.restore(state, base)`` gives an episode at it,
+whose base is the one it had.
 """
 
 import operator
+import os
 import threading
 import traceback
 from _thread import start_new_thread
@@ -49,7 +55,7 @@ from concurrent.futures import ThreadPoolExecutor
 from queue import Empty, SimpleQueue
 from types import GenericAlias
 
-from . import Database, Snapshot
+from . import Database, Error, Snapshot
 from . import load as _load
 from . import loads as _loads
 from ._forklite import _Counts
@@ -145,6 +151,61 @@ class Environment:
                 quota_pages=quota_pages,
             )
         )
+
+    @classmethod
+    def restore(
+        cls,
+        state,
+        base,
+        *,
+        pool_size=16,
+        cache_pages=256,
+        lookaside=True,
+        policy="dml",
+        max_rows=1_000_000,
+        max_bytes=67_108_864,
+        deadline=30.0,
+        quota_pages=16_384,
+    ):
+        """An episode at `state`, in an environment of its own whose base is
+        `base`. Both are paths of database files, such as the `path` of an
+        image of `forklite.catalog`. A digest is no base: it can say whether a
+        file is the one it was taken of, and that is for the caller to check.
+
+        `diff` is then from `base` to `state`, and `reset` goes to `base`.
+        `load` is the other way to open a state: there it is the base itself.
+
+        The options are those of `load`. They hold the SQL and the schema of
+        both files, and none is read from a file. The head of the new database
+        is `base`, as after a `load` of it.
+
+        That `state` was made from `base` is not checked, nor that the two
+        are in this order: the diff is then exact as well, and is between the
+        files that were given. Two files whose text is in two encodings are
+        restored, and it is `diff` that raises.
+
+        `state` is read first. An `OSError` or an `InvalidImageError` says
+        which of the two files it is about.
+        """
+        database = _read(
+            "state",
+            state,
+            pool_size=pool_size,
+            cache_pages=cache_pages,
+            lookaside=lookaside,
+            policy=policy,
+            max_rows=max_rows,
+            max_bytes=max_bytes,
+            deadline=deadline,
+            quota_pages=quota_pages,
+        )
+        restored = database.head
+        # The head is then a snapshot of this database, under its options, and
+        # what `cls` takes for the base. The other database runs no SQL.
+        database.promote(_read("base", base).head)
+        episode = cls(database).episode()
+        episode.rewind(restored)
+        return episode
 
     @property
     def database(self):
@@ -497,6 +558,16 @@ class Environment:
         finally:
             # The frames in its traceback hold these names.
             raised = None
+
+
+def _read(which, path, **options):
+    """The database of a file. An error says which file it was, as the one
+    `load` raises does not."""
+    try:
+        return _load(path, **options)
+    except (OSError, Error) as error:
+        error.args = (f"the {which}, {os.fspath(path)!r}: {error}",)
+        raise
 
 
 def _outcome(task, episode, item, keep_exceptions):

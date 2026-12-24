@@ -479,18 +479,19 @@ failures = [outcome.error_message for outcome in outcomes if not outcome.ok]
 
 | Object | What it is |
 |---|---|
-| `Environment` | A database and a base: `database`, `base`, `episode()` for a new episode, `run`, `map`. `Environment(database, base=None)` is of a database you opened; `Environment.load(path)` and `Environment.loads(data)` open one |
+| `Environment` | A database and a base: `database`, `base`, `episode()` for a new episode, `run`, `map`. `Environment(database, base=None)` is of a database you opened; `Environment.load(path)` and `Environment.loads(data)` open one, and `Environment.restore(state, base)` gives [an episode at a state that was saved](#a-state-and-the-base-it-had) |
 | `Episode` | A line of snapshots, from the base or from where another episode was: `sql`, `checkpoint`, `branch`, `rewind`, `reset`, `diff`, `stats`, and `environment` |
 | `Outcome` | What became of one item of `map`: `ok`, `value`, `error_type`, `error_message`, `error_text`, `exception` |
 
 **What holds the SQL is the database.** An episode runs its statements under
 the policy, the limits, the deadline and the quota its database was opened
-with. `Environment.load` and `Environment.loads` take the options of
-`forklite.load` and open a database with a deadline of 30 seconds, the policy
-`"dml"` and a quota of 16,384 pages (64 MiB) unless told. The 30 seconds are
-a round number with no measurement behind it. `Environment(database)` takes a
-database as it is and adds nothing: a plain `forklite.Database()` handed to
-it has no deadline, no quota and the policy `"dml_ddl"`. A database under
+with. `Environment.load`, `Environment.loads` and `Environment.restore` take
+the options of `forklite.load` and open a database with a deadline of 30
+seconds, the policy `"dml"` and a quota of 16,384 pages (64 MiB) unless told.
+The 30 seconds are a round number with no measurement behind it.
+`Environment(database)` takes a database as it is and adds nothing: a plain
+`forklite.Database()` handed to it has no deadline, no quota and the policy
+`"dml_ddl"`. A database under
 `"trusted"` is refused with `ValueError`, however it was opened.
 
 **`sql` runs one statement** with its parameters, returns its rows as `query`
@@ -669,8 +670,8 @@ The file is an image of the database at that one snapshot, the bytes that
 - **It has no base other than itself.** What was saved is the base of the
   environment that opens it, so `reset()` goes back to that and `diff()` is
   from that: what the first episode had changed before is not in the answer.
-  To compare with the old base, load that as well:
-  `Environment.load("app.db").base.diff(episode.checkpoint())`.
+  To have the old base again, give its file as well, as
+  [below](#a-state-and-the-base-it-had).
 - **No other checkpoint is in it**, and one of the first environment is of
   another database: `rewind` refuses it with `ValueError`.
 - **`save` replaces a file that is there** and does not ask, whole or not at
@@ -681,6 +682,54 @@ given at `load` holds its schema too. A view or a trigger that does what the
 policy refuses does not stop the `load`: the statement that uses it raises
 `SqliteError`, as said
 [above](#what-sql-may-do-and-how-much-it-returns).
+
+#### A state and the base it had
+
+`Environment.load(state)` makes a state the base. To have it as it was, an
+episode that is some way from its base, restore it from the two files:
+
+<!-- example: restore-a-state -->
+```python
+from forklite.env import Environment
+
+options = {"policy": "dml_ddl", "max_rows": 1_000, "deadline": 5.0, "quota_pages": 1_024}
+
+episode = Environment.restore("state.db", "app.db", **options)    # the state, then its base
+notes = episode.sql("SELECT body FROM notes")
+changes = episode.diff()              # from app.db to state.db
+env = episode.environment             # a new one, whose base is app.db
+episode.reset()                       # back to app.db
+```
+
+What is restored is a database: the agent that worked on it, its process and
+the services it talked to are not.
+
+- **The options** are those of `Environment.load`, with the same defaults, and
+  hold the SQL and the schema of both files. None is read from a file.
+- **The environment** is one like any other, of a database of its own. Its base
+  is the head of that database, as after a `load` of the base, and `rewind`
+  takes the checkpoints of that database and of no other.
+- **Both are paths**: of an image of a [catalog](#a-catalog-of-images-forklitecatalog)
+  it is `image.path`. A digest is no base. It proves which image it was and
+  gives none of it back. If you kept the digest of the base, compare the file
+  with it before you restore: `Image.sha256` is of the bytes of its file, and the
+  catalog says [how to check it](#a-catalog-of-images-forklitecatalog).
+- **Whether the two belong together is not checked**, and cannot be told from
+  the files. With the two arguments swapped the episode is at the old base and
+  its diff is the way back, with no error. With a state that was not made from
+  that base the diff is as exact as any, and is between the two files given.
+- **A file that cannot be read** raises `OSError`, and one that is not a
+  database, is cut short or is in WAL mode raises `InvalidImageError`. The
+  message begins with `the state` or `the base` and the path. The state is read
+  first, so of two bad files it is the one named. A file of no bytes is an
+  empty database, here as at `load`.
+- **Two text encodings**: `restore` takes them, and `diff()` raises
+  `SqliteError`, as said [above](#what-differs-between-two-snapshots). All the
+  rest of the episode works, so it is not refused before a diff is asked for.
+  Two page sizes are no obstacle to either.
+- **What it costs**: both images are in memory whole and share no page, also
+  where the two files are equal. So `diff()` reads every table of both, and
+  `pages_changed` of `stats()` counts all the pages of the state.
 
 ## Three things to know
 
@@ -836,5 +885,7 @@ and returns for it (`tests/test_values.py`), and every diff by applying it to
 such a copy of the first snapshot, which must then hold what the copy of the
 second holds (`tests/test_diff.py`). Every episode is compared with a copy
 of its own after each step, taken alone, in turns with others, on threads
-and beside those made of it (`tests/test_env.py`). `FORKLITE_FIRST_SEED` moves
+and beside those made of it (`tests/test_env.py`). Every episode that is
+restored is compared with the one that was saved and with what `sqlite3` reads
+in the two files (`tests/test_restore.py`). `FORKLITE_FIRST_SEED` moves
 the seeds of the first.

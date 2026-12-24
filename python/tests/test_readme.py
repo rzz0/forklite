@@ -222,9 +222,27 @@ def test_a_kept_state_carries_no_option_no_base_and_no_checkpoint(tmp_path, monk
     assert again.diff().is_empty and not episode.diff().is_empty
     with pytest.raises(ValueError, match="another database"):
         again.rewind(episode.checkpoint())
-    # The old base is loaded as well to compare with it, as the text says.
-    old = forklite.env.Environment.load("app.db").base
-    assert [row.name for row in old.diff(again.checkpoint()).schema_added] == ["notes"]
+
+
+def test_the_example_of_a_restored_state_runs(tmp_path, monkeypatch):
+    first = ran("keep-a-state", tmp_path, monkeypatch)["episode"]
+    names = {}
+    exec(example("restore-a-state"), names)
+    env, episode, changes = names["env"], names["episode"], names["changes"]
+    assert names["notes"] == [("kept",)]
+    # What the first episode had changed is in the answer.
+    assert [row.name for row in changes.schema_added] == ["notes"]
+    (notes,) = changes.tables
+    assert (notes.name, [row.values for row in notes.inserted]) == ("notes", [("kept",)])
+    # It is back at the old base, and that is the base of the environment.
+    assert env is episode.environment and env.base.same_as(episode.checkpoint())
+    assert env.base.to_bytes() == first.environment.base.to_bytes()
+    db = env.database
+    assert (db.policy, db.deadline, db.quota_pages) == ("dml_ddl", 5.0, 1_024)
+    with pytest.raises(forklite.LimitError):
+        episode.sql(
+            "WITH n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n LIMIT 1001) SELECT i FROM n"
+        )
 
 
 def test_the_schema_of_a_file_is_held_to_the_policy_given_at_load(tmp_path):
