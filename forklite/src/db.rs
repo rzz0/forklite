@@ -20,6 +20,8 @@ use crate::page_table::{self, PAGE_SIZE, PageTable};
 use crate::policy::{Own, Policy};
 use crate::probe::{self, Phase};
 
+mod replace;
+
 const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 /// Header value at bytes 18 and 19 that marks a WAL-mode database.
 const WAL_FORMAT: u8 = 2;
@@ -1778,17 +1780,101 @@ impl Snapshot {
     /// The bytes are copied to the file 256 KiB at a time, so the call holds
     /// a buffer of that size at most and no second copy of the database.
     ///
-    /// The file is created or replaced with plain writes, which is not
-    /// atomic: a crash or an error part-way leaves a truncated file. Do not
-    /// point this at a database that another connection or process has open;
-    /// write to a new name and rename it into place.
+    /// Three things a caller may want of an export are not the same:
+    ///
+    /// - **It is asked for.** A file is written when this is called and at no
+    ///   other time. A version nobody exported is gone when the process ends.
+    /// - **It is atomic.** What is at `path` is replaced whole or not at all.
+    ///   The bytes go to a new file in the same directory, which is then
+    ///   renamed to `path`. Whoever reads `path` meanwhile reads the old
+    ///   file or the new one. After an error the old one is as it was, and
+    ///   if the process is killed one of the two is there, whole.
+    /// - **It is not promised to be durable.** The bytes are synced to the
+    ///   disk before the rename, and on Unix the directory after it, but
+    ///   after a loss of power the export may not have happened.
+    ///
+    /// The directory must let the process make a file in it and delete it, and
+    /// have room for the old file and the new one. On Windows a directory that
+    /// lets files be made and not deleted is refused before anything is
+    /// written. On Unix the system says so only at the rename: the call then
+    /// fails, and leaves a file that is empty. A file there that is named
+    /// `fork<four digits>.tmp` is one of those, or is left of a process that
+    /// was killed, or on Windows of an export that failed while another
+    /// program had it open, and can be deleted.
+    ///
+    /// # What is refused
+    ///
+    /// The call fails, and what is there stays, when `path` is
+    ///
+    /// - a symbolic link, or on Windows a junction. Only the last component
+    ///   of the path is looked at. This is a rule about what is replaced, and
+    ///   no defence against a program that puts a link there meanwhile;
+    /// - a directory, a device, a pipe or a socket, or a path that ends as
+    ///   that of a directory does, in a separator;
+    /// - a file this process may not write, one marked read-only included,
+    ///   nor on Windows or macOS delete, or in a sticky directory such as
+    ///   `/tmp` a file of another user;
+    /// - on Windows, a file with a `~` in its name, such as `app.db~`, on a
+    ///   volume that does not tell the names of its files. It could be the
+    ///   short name of another;
+    /// - a name with a `-wal` file beside it, or a `-journal` file that is
+    ///   not empty, which SQLite could apply to the new file. If nothing has
+    ///   the old database open, read it once with SQLite, which applies them
+    ///   to it, and delete what is still there, such as the journal that
+    ///   `journal_mode=PERSIST` keeps;
+    /// - a single file mounted into a container, or on Windows an alternate
+    ///   stream of a file. The system does not rename over these. Mount the
+    ///   directory, or write what [`export_bytes`](Snapshot::export_bytes)
+    ///   returns.
+    ///
+    /// Every export to a volume that cannot sync a file fails, as one without
+    /// `F_FULLFSYNC` on macOS or without `fsync` on Linux.
+    ///
+    /// # What the new file is
+    ///
+    /// Another file than the one that was there. A second name of the old
+    /// one, a hard link, keeps the old contents. On Windows the file keeps
+    /// the name it has in its directory, if `path` gives it in other letters
+    /// or by its short name.
+    ///
+    /// On Unix the new file has the mode of the old one, and its owner and
+    /// group where the process may give them. Where it may not give the
+    /// group, the group gets no access, and the others get no more than the
+    /// group had. Where it may give the owner and not set the mode after
+    /// that, as with `CAP_CHOWN` and without `CAP_FOWNER`, the call fails.
+    ///
+    /// The rest is that of any file the process makes in the directory: on
+    /// Unix other attributes, such as the label of SELinux; on Windows the
+    /// owner, who else may open it, and attributes such as hidden or
+    /// encrypted. The alternate streams of the old file are lost.
+    ///
+    /// **An access list set on the old file is lost** on both, and the call
+    /// cannot tell that there was one. On Unix the group of the file may then
+    /// read what the list kept from it. To keep a database private with a
+    /// list, set it on a directory and keep the database there.
+    ///
+    /// # When something else has the file open
+    ///
+    /// Do not replace a database that another connection or process has
+    /// open. The journal and the log are looked for before the export is
+    /// written and again before the rename, but an open connection need not
+    /// have one, or makes it later.
+    ///
+    /// On Unix the call then succeeds, and the other connection still has the
+    /// old file, which no longer has a name. With a rollback journal on disk
+    /// its next write fails with `SQLITE_READONLY_DBMOVED`. With
+    /// `journal_mode=MEMORY` or `OFF`, or if it began to write after the last
+    /// look, **its commits succeed and are lost without an error**. In WAL
+    /// mode they go to `<path>-wal`, which SQLite then applies to the new
+    /// file. A connection of this process can also lose its locks on the old
+    /// file, even if the call fails, because the call opens and closes it.
+    ///
+    /// On Windows the call fails unless the file was opened to be shared for
+    /// writing and for deletion, which SQLite does not do. There, too,
+    /// opening `path` or exporting to it at the moment another export
+    /// replaces it can fail, and succeeds when it is tried again.
     pub fn export_file(&self, path: impl AsRef<Path>) -> Result<(), Error> {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "writing the file is what this function is for"
-        )]
-        let mut file = std::fs::File::create(path)?;
-        Ok(write_pieces(&self.table, &mut file)?)
+        Ok(replace::replace(path.as_ref(), |file| write_pieces(&self.table, file))?)
     }
 }
 
