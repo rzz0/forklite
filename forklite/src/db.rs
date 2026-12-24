@@ -1844,6 +1844,14 @@ impl Snapshot {
     ///   one it was, is given whole: every row it has is in `inserted`. A
     ///   table that is gone is in `schema_removed` alone.
     /// - A virtual table is not compared. Its shadow tables are.
+    /// - A table the diff has to read is one row of `sqlite_schema` and one
+    ///   table SQLite lists, under one name. Where a schema that was written
+    ///   to by hand has two rows for a table, or its name in another case,
+    ///   the call fails and says so: SQLite can then read the table by another
+    ///   row in one snapshot than in the other. The call fails so in any
+    ///   schema where an authorizer that `on_connect` left hides the tables
+    ///   from their list, by the answer `Ignore`. The type of the row may be
+    ///   in any case, as SQLite takes it.
     /// - Two snapshots whose text encodings differ (`PRAGMA encoding`) are
     ///   not compared: SQLite attaches no database of another encoding, and
     ///   the call fails with its error. Two snapshots of one [`Db`] can
@@ -2874,6 +2882,35 @@ mod tests {
         let diff = unlisted("CREATE VIEW w AS SELECT 1").unwrap();
         assert_eq!((diff.schema_removed.len(), diff.schema_added.len()), (1, 1));
         assert!(unlisted("CREATE TABLE new(v)").is_err());
+    }
+
+    /// An authorizer that answers `Ignore` has what it is asked about read as
+    /// NULL, and so hides the tables from the list a diff goes by. No diff
+    /// then says that nothing differs.
+    #[test]
+    #[cfg_attr(miri, ignore = "calls into SQLite, which Miri cannot run")]
+    fn a_diff_does_not_pass_over_tables_that_an_authorizer_hides_from_their_list() {
+        let both = (
+            snapshot_of("CREATE TABLE t(v); INSERT INTO t VALUES (1)"),
+            snapshot_of("CREATE TABLE t(v); INSERT INTO t VALUES (2)"),
+        );
+        for hidden in ["schema", "name", "type"] {
+            let hides = |conn: &mut Connection| {
+                conn.authorizer(Some(move |asked: AuthContext<'_>| match asked.action {
+                    AuthAction::Read { table_name: "pragma_table_list", column_name }
+                        if column_name == hidden =>
+                    {
+                        Authorization::Ignore
+                    }
+                    _ => Authorization::Allow,
+                }))
+            };
+            let failed = diff_after(&both, hides).unwrap_err().to_string();
+            assert!(failed.contains("table t cannot be compared"), "{hidden}: {failed}");
+            let ask = |conn: &Connection| diff::cover(conn, &Clock::started(None), true);
+            let coverage = asked_after(&both, hides, ask).unwrap();
+            assert_eq!(coverage.tables[0].not_compared, Some(diff::NotCompared::Unknown));
+        }
     }
 
     fn snapshot_of(sql: &str) -> Snapshot {

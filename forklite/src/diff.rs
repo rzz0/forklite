@@ -43,6 +43,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::hash::{BuildHasher, RandomState};
 
+use rusqlite::config::DbConfig;
 use rusqlite::types::{Value, ValueRef};
 use rusqlite::{Connection, Row, Rows, Statement, ffi};
 
@@ -159,9 +160,12 @@ pub enum TableClass {
     /// a shadow table does, and the virtual table cannot be opened on this
     /// connection, for one because its module is not registered. Or the
     /// tables SQLite lists and the rows of `sqlite_schema` do not agree: they
-    /// have to be one to one, the row with the type `table` and the name as
-    /// SQLite lists it. SQLite takes a type in capitals too, and one of two
-    /// rows for one table, which only a schema written to by hand has.
+    /// have to be one to one, the row with the type `table`, in any case, and
+    /// the name as SQLite lists it. SQLite takes a name in another case too,
+    /// and one of two rows for one table, which only a schema written to by
+    /// hand has. In any schema an authorizer that `on_connect` left hides
+    /// tables from the list by the answer `Ignore`, and they do not agree
+    /// then either.
     ///
     /// Types and names are what is looked at, and not what a statement makes.
     /// With `PRAGMA writable_schema` on, which `on_connect` can leave, SQLite
@@ -199,8 +203,9 @@ pub enum NotCompared {
     /// [`TableClass::Unknown`]. A coverage does not vouch for what
     /// [`Snapshot::diff`](crate::Snapshot::diff) does with such a table. It
     /// gives the rows of one that may be a shadow table. Where the schema and
-    /// SQLite do not agree, it can pass over the table, compare it by another
-    /// statement than SQLite reads it by, or fail.
+    /// SQLite do not agree it fails, unless it does not read the table by the
+    /// schema that is at odds: a table that is gone it does not read, and of
+    /// one whose statement changed only what the second snapshot has.
     Unknown,
     /// Its statement is not the one it was, so its columns and its key may
     /// not be either. [`Snapshot::diff`](crate::Snapshot::diff) gives every
@@ -540,6 +545,13 @@ struct Object {
     rowid: i64,
 }
 
+impl Object {
+    /// Whether the row is for a table. SQLite takes the type in any case.
+    fn is_a_table(&self) -> bool {
+        folded(&self.names.0) == "table"
+    }
+}
+
 /// The objects of the schema of database `of`, by type and name.
 fn objects(conn: &Connection, of: &str) -> rusqlite::Result<Vec<Object>> {
     conn.prepare(&format!(
@@ -723,32 +735,28 @@ struct Schemas {
     removed: Vec<SchemaRow>,
     /// See [`Diff::schema_added`].
     added: Vec<SchemaRow>,
-    /// The name of each table of the second snapshot, and whether the first
-    /// has it under the same statement.
-    tables: Vec<(String, bool)>,
+    /// The objects of both, without the copies of their rows.
+    matched: Matched,
 }
 
 /// Compares the two schemas.
 fn schemas(conn: &Connection, held: &mut Held<'_>) -> rusqlite::Result<Schemas> {
-    let Matched { before, after, in_first, in_second, copied } = matched(conn)?;
+    let mut matched = matched(conn)?;
+    let copied = matched.copied.take();
+    let Matched { before, after, in_first, in_second, .. } = &matched;
     let (removed, added) = if let Some((before, after)) = copied {
         let mut only = |of: Vec<SchemaRow>, same: &BTreeSet<i64>| {
             let rows = of.into_iter().zip(0..).filter(|(_, at)| !same.contains(at));
             rows.map(|(row, _)| held.copied(&row).map(|()| row)).collect::<rusqlite::Result<_>>()
         };
-        (only(before, &in_first)?, only(after, &in_second)?)
+        (only(before, in_first)?, only(after, in_second)?)
     } else {
         (
-            changed(conn, "main", &before, &in_first, held)?,
-            changed(conn, SECOND, &after, &in_second, held)?,
+            changed(conn, "main", before, in_first, held)?,
+            changed(conn, SECOND, after, in_second, held)?,
         )
     };
-    let tables = after
-        .into_iter()
-        .filter(|object| object.names.0 == "table")
-        .map(|object| (object.names.1, in_second.contains(&object.rowid)))
-        .collect();
-    Ok(Schemas { removed, added, tables })
+    Ok(Schemas { removed, added, matched })
 }
 
 /// How the rows of one table are told apart and read.
@@ -1250,18 +1258,19 @@ fn asked(
 /// Compares the database `main` of `conn`, the first snapshot, with its
 /// database [`SECOND`], as long as `held` lets it.
 pub(crate) fn compare(conn: &Connection, held: &mut Held<'_>) -> rusqlite::Result<Diff> {
-    let Schemas { removed, added, tables: names } = schemas(conn, held)?;
-    // With no table there is nothing to ask about.
-    let [_, listed] =
-        if names.is_empty() { Default::default() } else { listed(conn, &held.clock)? };
+    let Schemas { removed, added, matched } = schemas(conn, held)?;
+    let listed = if may_have_tables(conn, &matched.after)? {
+        listed(conn, &held.clock)?
+    } else {
+        Default::default()
+    };
     let mut tables = Vec::new();
-    for (name, unchanged) in names {
+    for Agreed { name, listed, unchanged } in agreed(&held.clock, &matched, &listed)? {
         // The statements about a small table are over before SQLite asks
         // the clock, and there can be any number of small tables.
         held.clock.check()?;
-        let listed = listed.get(&name).ok_or(rusqlite::Error::QueryReturnedNoRows)?;
         let Asked { shape, deleted, inserted, updated, .. } =
-            match asked(conn, &name, listed, unchanged)? {
+            match asked(conn, name, listed, unchanged)? {
                 Ok(asked) => asked,
                 Err(NotCompared::Virtual) => continue,
                 Err(_) => {
@@ -1279,7 +1288,7 @@ pub(crate) fn compare(conn: &Connection, held: &mut Held<'_>) -> rusqlite::Resul
         let (inserted, updated) = (answer(Some(&inserted))?, answer(updated.as_ref())?);
         if !(deleted.is_empty() && inserted.is_empty() && updated.is_empty()) {
             tables.push(TableDiff {
-                name,
+                name: name.to_owned(),
                 key: shape.key,
                 columns: shape.columns,
                 deleted,
@@ -1288,8 +1297,58 @@ pub(crate) fn compare(conn: &Connection, held: &mut Held<'_>) -> rusqlite::Resul
             });
         }
     }
-    tables.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(Diff { schema_removed: removed, schema_added: added, tables })
+}
+
+/// Whether SQLite can list a table for the schema with these `objects`, by
+/// their types. With `PRAGMA writable_schema` on, which `on_connect` can
+/// leave, a row of any type can make one.
+fn may_have_tables(conn: &Connection, objects: &[Object]) -> rusqlite::Result<bool> {
+    Ok(objects.iter().any(Object::is_a_table)
+        || conn.db_config(DbConfig::SQLITE_DBCONFIG_WRITABLE_SCHEMA)?)
+}
+
+/// A table of the second snapshot, for a diff to read.
+struct Agreed<'a> {
+    name: &'a str,
+    listed: &'a Listed,
+    /// Whether the first has it under the same statement.
+    unchanged: bool,
+}
+
+/// The tables of the second snapshot, by name. It fails where a diff would
+/// have to read a table by a schema that does not say which one it is: one
+/// for one the rows of `sqlite_schema` have to be the tables SQLite `listed`,
+/// in the second snapshot, and in the first where its rows are read too. A
+/// difference would otherwise be left out and nobody told.
+fn agreed<'a>(
+    clock: &Clock,
+    schemas: &'a Matched,
+    [first, second]: &'a [BTreeMap<String, Listed>; 2],
+) -> rusqlite::Result<Vec<Agreed<'a>>> {
+    let mut names = BTreeMap::new();
+    name_tables(&mut names, 0, clock, &schemas.before, first)?;
+    name_tables(&mut names, 1, clock, &schemas.after, second)?;
+    let mut out = Vec::new();
+    for (name, [before, after]) in names {
+        if !after.is_there() {
+            continue;
+        }
+        let unchanged = schemas.has_all(&after);
+        let of = match (after.known(), before.known()) {
+            (None, _) => Err("second"),
+            (_, None) if unchanged => Err("first"),
+            (Some(listed), _) => Ok(Agreed { name, listed, unchanged }),
+        };
+        out.push(of.map_err(|which| {
+            failure(format!(
+                "table {name} cannot be compared: the rows of sqlite_schema in the {which} \
+                 snapshot and the tables SQLite lists there do not agree on it, one row for one \
+                 table and both with one name"
+            ))
+        })?);
+    }
+    Ok(out)
 }
 
 /// Whether SQLite would not take a statement, as against having failed at
@@ -1427,53 +1486,67 @@ fn classed(
     Ok(out)
 }
 
+impl Matched {
+    /// Whether the first schema has every row of a table of the second.
+    fn has_all<L>(&self, of_second: &Named<'_, L>) -> bool {
+        of_second.rows.iter().all(|row| self.in_second.contains(&row.rowid))
+    }
+}
+
 /// `text` of `sqlite_schema` as SQLite compares it when it reads the schema:
 /// up to a zero byte, and without regard to the case of ASCII letters.
 fn folded(text: &str) -> String {
     text.split('\0').next().unwrap_or_default().to_ascii_lowercase()
 }
 
-/// What one snapshot has under one name.
-#[derive(Default)]
-struct Named<'a> {
+/// What one snapshot has under one name. `L` is what is known of a table that
+/// SQLite lists.
+struct Named<'a, L> {
     /// The rows of its schema that are for a table of this name.
     rows: Vec<&'a Object>,
     /// What SQLite lists under it.
-    listed: Option<&'a Described>,
+    listed: Option<&'a L>,
     /// Whether these are one table: SQLite lists it, and one row and no
-    /// other is for it. SQLite takes a row for a table's in other cases than
-    /// a diff does, which looks for the type `table` and the name as it is
-    /// listed; and of two rows for one table (`IF NOT EXISTS`) it takes the
-    /// one it reads first, where a diff cannot tell which.
+    /// other is for it. SQLite takes a row for a table's in other cases too:
+    /// under a name that is not written as it lists it; and of two rows for
+    /// one table (`IF NOT EXISTS`) it takes the one it reads first, where
+    /// nothing here can tell which.
     agrees: bool,
 }
 
-impl<'a> Named<'a> {
+impl<L> Default for Named<'_, L> {
+    fn default() -> Self {
+        Named { rows: Vec::new(), listed: None, agrees: false }
+    }
+}
+
+impl<'a, L> Named<'a, L> {
     fn is_there(&self) -> bool {
         self.listed.is_some() || !self.rows.is_empty()
     }
 
     /// What the table is, where that can be told.
-    fn known(&self) -> Option<&'a Described> {
+    fn known(&self) -> Option<&'a L> {
         self.listed.filter(|_| self.agrees)
     }
+}
 
+impl Named<'_, Described> {
     fn class(&self) -> TableClass {
         self.known().map_or(TableClass::Unknown, |of| of.class)
     }
 }
 
 /// Puts what one snapshot has at `side` of the tables in `named`.
-fn name_tables<'a>(
-    named: &mut BTreeMap<&'a str, [Named<'a>; 2]>,
+fn name_tables<'a, L>(
+    named: &mut BTreeMap<&'a str, [Named<'a, L>; 2]>,
     side: usize,
     clock: &Clock,
     objects: &'a [Object],
-    listed: &'a BTreeMap<String, Described>,
+    listed: &'a BTreeMap<String, L>,
 ) -> rusqlite::Result<()> {
     let mut alike: BTreeMap<String, usize> = BTreeMap::new();
-    let tables = || objects.iter().filter(|object| folded(&object.names.0) == "table");
-    for object in tables() {
+    for object in objects.iter().filter(|object| object.is_a_table()) {
         clock.check()?;
         let count = alike.entry(folded(&object.names.1)).or_default();
         *count = count.saturating_add(1);
@@ -1481,12 +1554,11 @@ fn name_tables<'a>(
             named.rows.push(object);
         }
     }
-    for (name, described) in listed {
+    for (name, of) in listed {
         clock.check()?;
         let Some(named) = named.entry(name).or_default().get_mut(side) else { continue };
-        named.listed = Some(described);
-        named.agrees = matches!(named.rows.as_slice(), [row] if row.names.0 == "table")
-            && alike.get(&folded(name)) == Some(&1);
+        named.listed = Some(of);
+        named.agrees = named.rows.len() == 1 && alike.get(&folded(name)) == Some(&1);
     }
     Ok(())
 }
@@ -1551,7 +1623,7 @@ fn each_table(
             TableClass::Application | TableClass::Sqlite => None,
         });
         // A diff goes by the rows of the second alone.
-        let same = after.rows.iter().all(|row| schemas.in_second.contains(&row.rowid));
+        let same = schemas.has_all(&after);
         let both_ways = same
             && before.rows.iter().all(|row| schemas.in_first.contains(&row.rowid))
             && before.rows.is_empty() == after.rows.is_empty();
