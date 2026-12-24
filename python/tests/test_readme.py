@@ -9,6 +9,7 @@ import ast
 import gc
 import hashlib
 import inspect
+import json
 import re
 import sqlite3
 import subprocess
@@ -286,6 +287,17 @@ def test_the_record_example_gives_what_is_written_under_it(tmp_path, monkeypatch
         assert names[name] == ast.literal_eval(value), name
     event = names["record"].events[2]
     assert event.has_params and event.ended == "done" and "Ada" not in repr(event)
+
+    # The example that goes on from it, and the drawing that is shown.
+    record = names["record"]
+    exec(example("record-as-files"), names)
+    kept = {end: (tmp_path / f"episode.{end}").read_text() for end in ("json", "mmd", "dot")}
+    assert json.loads(kept["json"]) == record.to_dict() and "Ada" not in kept["json"]
+    assert kept["mmd"].split("\n") == example("record-in-mermaid").split("\n")
+    assert kept["dot"] == record.to_dot()
+    text = README.read_text(encoding="utf-8")
+    for method in ("to_dict", "to_mermaid", "to_dot"):
+        assert f"**`{method}{inspect.signature(getattr(record, method))}`**" in text, method
 
 
 def test_a_state_kept_in_a_file_is_opened_by_another_process(tmp_path, monkeypatch):
