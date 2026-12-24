@@ -1128,7 +1128,8 @@ def test_rename(forklite_fork):
   was closed, as after an interrupt, nothing is kept, and the end of the run says
   that.
 - **How much**: 20 failures and 256 MiB in a run, before and after together, as
-  for a `Keep`. How many were left out is said at the end of the run.
+  for a `Keep`. How many were left out is said at the end of the run. With
+  [workers](#tests-in-several-processes) it is as much in each.
 - **A write that fails** changes no result of a test. It is told at the end of
   the run.
 - **Not under `@given`**, for the reason below: take `forklite_base` there, and
@@ -1175,6 +1176,82 @@ other = episode.diff()
 - **To go on from where the test ended**, with the diff from where it began,
   `Environment.restore(f"{kept}/after.db", f"{kept}/before.db")` is
   [an episode there](#a-state-and-the-base-it-had).
+
+### Tests in several processes
+
+[pytest-xdist](https://pytest-xdist.readthedocs.io) runs the tests of a suite
+in processes of their own, its workers: `pytest -n 2` starts two. All the
+recipes here hold in each. forklite does not need it and does not install it.
+
+A base that is a file is loaded by every worker, with nothing to change. One
+that is made by code is made before the workers start, and saved for them to
+load. In the top `conftest.py`:
+
+<!-- example: a-base-for-workers -->
+```python
+from pathlib import Path
+
+import forklite
+import pytest
+
+pytest_plugins = ["forklite.pytest_plugin"]
+BASE = Path(__file__).with_name("base.db")
+
+def pytest_configure(config):
+    if not hasattr(config, "workerinput"):    # not in a worker: before there is one
+        made = forklite.Database().head.executescript("""
+            CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT);
+            INSERT INTO users(name) VALUES ('Augusta');
+        """)
+        made.save(BASE)
+
+@pytest.fixture(scope="session")
+def forklite_base():                          # once in each worker
+    return forklite.load(BASE).head
+```
+
+- **Nobody waits and no two write one file.** The process that starts the
+  workers has saved the file, whole, before it starts the first, and they only
+  read it. With no workers, or without xdist, the same code makes and loads it
+  in the one process. A step that runs before pytest and saves the file does as
+  well.
+- **The file is written in each run**, so it is not one to commit, and two runs
+  at the same time need a path each.
+- **Workers share nothing.** A worker is a new interpreter and no copy of the
+  first, and a fixture of the session runs once in each. So each has the whole
+  base in memory of its own, and what a test commits no test of another worker
+  sees.
+- **What it costs in memory** is the workers times the base. On one desktop with
+  Windows a base of 200 MiB took 224 MiB in each of two workers, and 237 MiB in
+  each while it was loaded. `forklite.loads`, given the same bytes, holds them
+  twice while it loads, and so does `load` where the allocator of the system
+  cannot give back a part of a block. A fork costs in a worker what it costs in
+  any process.
+- **Not a promise of a faster suite.** Each worker also starts Python, imports
+  and loads. Measure yours.
+- **A file that was cut short** is an `InvalidImageError` for the tests of each
+  worker, as it is anywhere.
+- **Failures that are kept** have a directory each, whichever worker they are
+  of, and the end of the run names them. The budget is of each worker: four
+  of them keep up to 80 failures and 1 GiB, and a worker that takes the place of
+  one that died has a budget of its own. With no directory named they are below
+  that of each worker, `popen-gw0/forklite` and so on in pytest's temporary
+  directory.
+- **How the end of the run knows of them**: each worker notes a failure before
+  it writes it and after, in a small file in the temporary directory of the
+  system. If only the first of the two notes is there, the end of the run says
+  that it does not know if this one was kept, and below which directory to look.
+  It was only if a `failure.json` there names the test, is of this run and is in
+  no other line: one of an earlier run, or of another worker, can name the same
+  test. If neither note could be written, as on a disk that is full, the end of
+  the run says nothing of that failure.
+- **A worker that dies** takes its forks with it, and nothing is kept of the
+  test it was in. What it had kept before is there and is named. A failure it
+  was writing as it died is one of which only the first note is there.
+- **Where the plugin has to be named** to keep failures: in the top
+  `conftest.py` or with `-p`. The process that prints the end of the run reads
+  no test module, so with workers a plugin named in one is an error. So are
+  workers that are not started on this machine by that process itself.
 
 ### States made from other states
 
@@ -1724,7 +1801,7 @@ To work on the package in place:
 ```sh
 cd python
 python -m venv .venv
-.venv/bin/pip install maturin pytest hypothesis    # .venv\Scripts\pip on Windows
+.venv/bin/pip install maturin pytest hypothesis pytest-xdist    # .venv\Scripts\pip on Windows
 .venv/bin/maturin develop
 .venv/bin/pytest
 ```

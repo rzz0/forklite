@@ -620,6 +620,51 @@ def test_orphan(forklite_fork):
         fork.execute(orphan)
 
 
+# In every process: who made a database, and who loaded the file.
+WATCHES = """
+import os
+import forklite
+
+def watched(name):
+    call = getattr(forklite, name)
+    def watch(*args, **options):
+        with open("calls.txt", "a") as out:
+            out.write(f"{name} {os.environ.get('PYTEST_XDIST_WORKER')}\\n")
+        return call(*args, **options)
+    setattr(forklite, name, watch)
+
+watched("Database")
+watched("load")
+"""
+
+
+@pytest.mark.parametrize("workers", [0, 2])
+def test_a_base_for_workers_is_made_once_and_before_them(workers, pytester, monkeypatch):
+    monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+    pytester.makeconftest(example("a-base-for-workers"))
+    pytester.makepyfile(
+        watches=WATCHES,
+        test_it="""
+        import pytest
+
+        @pytest.mark.parametrize("number", range(4))
+        def test_it(forklite_fork, number):
+            assert forklite_fork.query("SELECT * FROM users") == [(1, "Augusta")]
+            forklite_fork.execute("DELETE FROM users")
+        """,
+    )
+    # Of a run that was cut short, and to be replaced.
+    (pytester.path / "base.db").write_bytes(b"old")
+    named = ["-p", "xdist", "-n", "2"] if workers else []
+    result = pytester.run(
+        sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "-p", "watches", *named, timeout=90
+    )
+    result.assert_outcomes(passed=4)
+    made, *loaded = (pytester.path / "calls.txt").read_text().splitlines()
+    assert made == "Database None"
+    assert sorted(loaded) == (["load gw0", "load gw1"] if workers else ["load None"])
+
+
 def dump_of(snapshot, path):
     """As `dump`, by a file: not every `sqlite3` has `deserialize`."""
     snapshot.save(path)
