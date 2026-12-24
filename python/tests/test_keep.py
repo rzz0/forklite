@@ -216,6 +216,20 @@ def test_a_state_is_kept_where_the_call_ran_and_before_the_hook(tmp_path):
         assert base.query("SELECT min(id) FROM t") == [(item + 1,)]
 
 
+def test_the_state_is_that_at_the_end_of_the_call_whatever_when_does(tmp_path):
+    def task(episode, item):
+        deletes(episode, item)
+        return episode
+
+    def when(outcome):
+        outcome.value.sql("DELETE FROM t")
+        return True
+
+    (outcome,) = mapped(Environment.loads(IMAGE), task, [2], keep=Keep(tmp_path, when))
+    assert Environment.load(outcome.kept).base.query("SELECT min(id) FROM t") == [(3,)]
+    assert outcome.value.sql("SELECT count(*) FROM t") == [(0,)]
+
+
 # ---------------------------------------------------------------------------
 # The budget.
 
@@ -298,6 +312,21 @@ def test_nothing_that_is_there_is_replaced_or_removed(tmp_path):
     assert (tmp_path / "item-000000" / "state.db").read_bytes() == b"another run"
     assert list((tmp_path / "item-000000-2").iterdir()) == []
     assert (tmp_path / "item-000000-3").read_bytes() == b"a file"
+
+
+def test_a_name_that_many_have_is_not_looked_for_in_every_number(tmp_path, monkeypatch):
+    for number in range(1, 301):
+        (tmp_path / ("item-000000" if number == 1 else f"item-000000-{number}")).mkdir()
+    made = []
+
+    def mkdir(path, *args, mkdir=os.mkdir):
+        made.append(path)
+        mkdir(path, *args)
+
+    monkeypatch.setattr(os, "mkdir", mkdir)
+    (outcome,) = mapped(Environment.loads(IMAGE), deletes, [1], keep=Keep(tmp_path))
+    assert files(tmp_path) == [outcome.kept] and Path(outcome.kept).parent == Path(made[-1])
+    assert Path(made[-1]).name.startswith("item-000000-") and len(made) < 110
 
 
 def test_processes_that_keep_into_one_directory_do_not_meet(tmp_path):
@@ -404,6 +433,61 @@ def test_a_write_that_fails_and_leaves_something_keeps_its_budget(tmp_path):
     assert files(tmp_path) == [str(tmp_path / "item-000000" / "left")]
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="a device in every directory of Windows")
+def test_a_device_is_no_file(tmp_path):
+    keep = Keep(tmp_path / "NUL")
+    (outcome,) = mapped(Environment.loads(IMAGE), deletes, [1], keep=keep)
+    assert outcome.kept is None and "OSError" in outcome.keep_error
+    assert (keep.written, keep.bytes_written) == ((), 0)
+
+
+def test_an_exception_that_cuts_a_text_short_is_named_in_it(tmp_path, monkeypatch):
+    def sent(_error):
+        raise Sent
+
+    def when(outcome):
+        raise ValueError("of when")
+
+    monkeypatch.setattr("traceback.format_exception", sent)
+    (outcome,) = mapped(Environment.loads(IMAGE), deletes, [1], keep=Keep(tmp_path, when))
+    for text, words in ((outcome.error_text, "Boom: item 1"), (outcome.keep_error, "of when")):
+        assert words in text and "failed with Sent" in text
+    monkeypatch.undo()
+
+    class Mute(Exception):
+        def __str__(self):
+            raise Sent
+
+    def task(_episode, _item):
+        raise Mute
+
+    (outcome,) = mapped(Environment.loads(IMAGE), task, [0])
+    assert "failed with Sent" in outcome.error_message
+
+
+def test_no_module_is_imported_while_a_text_is_made():
+    # In a process of its own, where nothing else has imported it.
+    body = """
+    import sys
+    import forklite.env
+
+    before = set(sys.modules)
+    try:
+        len(1, [][0] + 2)
+    except Exception as error:
+        try:
+            raise ValueError("again") from error
+        except ValueError as again:
+            forklite.env._text(again)
+    new = [sys.modules[name] for name in set(sys.modules) - before]
+    print([module.__name__ for module in new if hasattr(module, "__file__")])
+    """
+    done = subprocess.run(
+        [sys.executable, "-c", textwrap.dedent(body)], capture_output=True, text=True, timeout=60
+    )
+    assert (done.returncode, done.stdout) == (0, "[]\n"), done.stderr
+
+
 def test_an_error_of_when_is_told_by_the_same_rule(tmp_path):
     def when(outcome):
         if outcome.ok:
@@ -454,29 +538,97 @@ def test_a_call_that_ends_the_map_is_not_kept_and_those_under_way_are(tmp_path):
     assert files(tmp_path) == [other.kept] == list(keep.written)
 
 
-@pytest.mark.parametrize("keep_exceptions", [True, False])
-def test_a_when_that_raises_the_exception_of_the_task_takes_nothing_off_it(
-    keep_exceptions, tmp_path
-):
-    raised = []
+CLOSED = Boom("closed")
+
+
+def raises_a_stored_one(_outcome):
+    raise CLOSED
+
+
+def raises_a_new_one(_outcome):
+    raise ValueError("again")
+
+
+def raises_its_last(_outcome):
+    try:
+        raise ValueError("again")
+    except ValueError as error:
+        last = error
+    raise last
+
+
+def raises_that_of_the_task(outcome):
+    raise outcome.exception or CLOSED
+
+
+def raises_from_that_of_the_task(outcome):
+    raise ValueError("again") from outcome.exception
+
+
+def raises_that_of_the_task_from_another(outcome):
+    try:
+        raise ValueError("again")
+    except ValueError as error:
+        raise (outcome.exception or CLOSED) from error
+
+
+def catches_that_of_the_task(outcome):
+    try:
+        raise ValueError("again")
+    except ValueError:
+        try:
+            raise outcome.exception or Boom
+        except Boom:
+            return False
+
+
+WHENS = [
+    raises_a_stored_one,
+    raises_a_new_one,
+    raises_its_last,
+    raises_that_of_the_task,
+    raises_from_that_of_the_task,
+    raises_that_of_the_task_from_another,
+    catches_that_of_the_task,
+]
+
+
+def links(error):
+    """What `raise` changes in an exception and in those it came from."""
+    if error is None:
+        return None
+    return (
+        error,
+        error.__traceback__,
+        error.__suppress_context__,
+        links(error.__cause__),
+        links(error.__context__),
+    )
+
+
+@pytest.mark.parametrize("when", WHENS)
+@pytest.mark.parametrize("way", ["plain", "from", "within"])
+def test_the_exception_an_outcome_keeps_is_as_the_call_left_it(way, when, tmp_path):
+    seen = []
 
     def task(_episode, item):
-        raised.append(Boom(item))
-        raise raised[-1]
+        if way == "plain":
+            raise Boom(item)
+        try:
+            raise KeyError(item)
+        except KeyError as error:
+            if way == "from":
+                raise Boom(item) from error
+            raise Boom(item)
 
-    def when(_outcome):
-        raise ValueError("again") from raised[-1]
+    def asked(outcome):
+        seen.append(links(outcome.exception))
+        return when(outcome)
 
-    (outcome,) = mapped(
-        Environment.loads(IMAGE),
-        task,
-        [0],
-        keep=Keep(tmp_path, when),
-        keep_exceptions=keep_exceptions,
-    )
-    assert "ValueError: again" in outcome.keep_error
-    assert (raised[0].__traceback__ is not None) is keep_exceptions
-    assert outcome.exception is (raised[0] if keep_exceptions else None)
+    env, keep = Environment.loads(IMAGE), Keep(tmp_path, asked)
+    (outcome,) = mapped(env, task, [0], keep=keep, keep_exceptions=True)
+    assert seen == [links(outcome.exception)] and outcome.exception.__traceback__ is not None
+    assert (outcome.keep_error is None) is (when is catches_that_of_the_task)
 
 
 # ---------------------------------------------------------------------------
@@ -537,6 +689,43 @@ def test_a_write_that_is_under_way_is_waited_for(by, tmp_path):
     assert files(tmp_path) == [outcome.kept] == list(options["keep"].written)
 
 
+@pytest.mark.parametrize("keep_exceptions", [False, True])
+@pytest.mark.parametrize("when", [None, *WHENS])
+def test_nothing_is_alive_when_the_outcomes_are_gone(when, keep_exceptions, tmp_path):
+    env = tracing()
+    if when is None:
+        # It is the write that fails, and always in the same way.
+        tmp_path = tmp_path / "file"
+        tmp_path.write_bytes(b"")
+
+    def task(episode, item):
+        writes(episode)
+        raise Boom(item)
+
+    def call():
+        keep = Keep(tmp_path, when)
+        outcomes = mapped(env, task, range(20), 2, keep=keep, keep_exceptions=keep_exceptions)
+        return [outcome.keep_error is not None for outcome in outcomes]
+
+    left, failed = pages_left(env, call)
+    assert failed == [when is not catches_that_of_the_task] * 20
+    assert left == 0 and [ref() for ref in env.made] == [None] * 20
+
+
+def test_a_state_that_is_not_kept_is_gone_before_the_hook(tmp_path):
+    env, left = tracing(), []
+
+    def hook(outcome, _item, _index, episode):
+        assert outcome.kept is None and outcome.keep_error is None
+        episode.reset()
+        left.append(env.database.stats()["live_pages"])
+
+    keep = Keep(tmp_path, lambda _outcome: False)
+    before = env.database.stats()["live_pages"]
+    mapped(env, lambda episode, _item: writes(episode), range(5), 1, on_outcome=hook, keep=keep)
+    assert left == [before] * 5
+
+
 @pytest.mark.parametrize("way", ["kept", "left out", "when", "write"])
 def test_nothing_of_a_call_is_alive_after_it(way, tmp_path):
     env, closed = tracing(), Boom("closed")
@@ -565,33 +754,83 @@ def test_nothing_of_a_call_is_alive_after_it(way, tmp_path):
 class Kept(Hit):
     """A `map` one of whose threads is sent an exception, with a `Keep`."""
 
-    def __init__(self, place, workers, keep):
+    def __init__(self, place, workers, fails, keep, keep_exceptions):
         super().__init__(place, workers)
-        self.keep = keep
+        self.fails = fails
+        self.options = {"keep": keep, "keep_exceptions": keep_exceptions}
+        self.in_a_call = False
+
+    def task(self, episode, item):
+        super().task(episode, item)
+        if self.fails:
+            raise Boom(item)
+        return item
+
+    def trace(self, frame, event, arg):
+        above, names = frame, set()
+        while above is not None:
+            if above.f_code.co_filename == forklite.env.__file__:
+                names.add(above.f_code.co_name)
+            above = above.f_back
+        if names & {"_text", "_message"} and frame.f_code.co_filename != forklite.env.__file__:
+            # The code of Python that makes a text catches what comes there.
+            return None
+        try:
+            return super().trace(frame, event, arg)
+        except Sent:
+            self.in_a_call = "call" in names
+            raise
 
     def map(self, *args, **options):
-        return super().map(*args, keep=self.keep, **options)
+        return super().map(*args, **self.options, **options)
 
 
-@pytest.mark.parametrize("workers", [1, pytest.param(2, marks=traceable)])
+@pytest.mark.parametrize(
+    ("fails", "keep_exceptions", "workers"),
+    [
+        (None, False, 1),
+        pytest.param(None, False, 2, marks=traceable),
+        *((fails, keeps, 1) for fails in ("task", "when", "write") for keeps in (False, True)),
+    ],
+)
 def test_an_exception_sent_at_any_place_loses_no_file_and_no_outcome(
-    workers, tmp_path, monkeypatch
+    fails, keep_exceptions, workers, tmp_path, monkeypatch
 ):
     monkeypatch.setattr("forklite.env._MOMENT", 0.002)
     monkeypatch.setattr("threading.excepthook", lambda _args: None)
-    told = []
+    stopped, told = [], []
+
+    def when(outcome):
+        if fails == "when":
+            raise outcome.exception or CLOSED
+        return True
 
     def rehearse(place):
         directory = tmp_path / str(place)
+        if fails == "write":
+            directory.write_bytes(b"")
         # Room for three of the four.
-        keep = Keep(directory, always, max_files=3)
-        run = Kept(place, workers, keep)
+        keep = Keep(directory, when, max_files=3)
+        run = Kept(place, workers, fails, keep, keep_exceptions)
         ended = run.ends()
         outcomes = ended if type(ended) is list else ended.outcomes
         assert type(ended) in (list, Sent, RuntimeError), (place, ended)
         assert set(run.begun) <= set(range(len(outcomes))), place
+        texts = [
+            text
+            for outcome in outcomes
+            if outcome
+            for text in (outcome.error_text, outcome.error_message, outcome.keep_error)
+            if text
+        ]
         if type(ended) is list:
             assert len(outcomes) == 4 and None not in outcomes, place
+            if run.in_a_call:
+                # Nobody raised it, so a text has to say that it came.
+                assert any("Sent" in text for text in texts), (place, texts)
+                told.append(place)
+        else:
+            stopped.append(place)
         # Every file is known and whole, and there are no more than may be.
         assert files(directory) == sorted(keep.written), place
         assert keep.bytes_written == SIZE * len(keep.written) <= 3 * SIZE, place
@@ -599,14 +838,12 @@ def test_an_exception_sent_at_any_place_loses_no_file_and_no_outcome(
             assert Path(path).stat().st_size == SIZE, place
         kept = [outcome.kept for outcome in outcomes if outcome and outcome.kept]
         assert sorted(kept) == sorted(keep.written), place
-        told.extend(outcome.keep_error for outcome in outcomes if outcome and outcome.keep_error)
         # And the lock of the budget is free.
         mapped(Environment.loads(IMAGE), lambda _episode, item: item, [0], 1, keep=keep)
         return run.raised
 
     assert every_place(rehearse) > 100
-    # One that came while a state was kept is told there, and stops nothing.
-    assert told and all("Sent" in error for error in told)
+    assert stopped and told
 
 
 def test_an_exception_that_is_sent_during_a_write_is_told_in_the_outcome(tmp_path):
@@ -653,7 +890,7 @@ def test_what_a_keep_is_given_is_looked_at_when_it_is_made(tmp_path):
     for options in ({"max_files": -1}, {"max_bytes": -1}):
         with pytest.raises(ValueError, match="zero or more"):
             Keep(tmp_path, **options)
-    for directory in (None, 3):
+    for directory in (None, 3, b"bytes"):
         with pytest.raises(TypeError):
             Keep(directory)
     drawn = []

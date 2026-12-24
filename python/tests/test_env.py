@@ -1499,6 +1499,7 @@ class Interrupted:
 
     def sql(self, statement):
         """What the call raised, or `None`."""
+        before = sys.gettrace(), sys.getprofile()
         sys.setprofile(self.profile)
         sys.settrace(self.trace)
         try:
@@ -1506,8 +1507,8 @@ class Interrupted:
         except BaseException as error:
             return error
         finally:
-            sys.settrace(None)
-            sys.setprofile(None)
+            sys.settrace(before[0])
+            sys.setprofile(before[1])
         return None
 
 

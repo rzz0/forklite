@@ -993,11 +993,12 @@ def test_an_item_has_its_place_before_the_next_is_taken(monkeypatch):
     def call():
         caller.append(threading.get_ident())
         # For the threads that start from here on.
+        tracer = threading.gettrace()
         threading.settrace(trace)
         try:
             return env.map(task, range(4), 2, on_outcome=hook, cancel=Asked())
         finally:
-            threading.settrace(None)
+            threading.settrace(tracer)
 
     # The calling thread is told of the end, and does not find it out.
     monkeypatch.setattr("forklite.env._MOMENT", 3 * WAIT)
@@ -1508,11 +1509,12 @@ def test_a_thread_that_loses_its_item_gives_its_place_to_no_other(monkeypatch):
         return item
 
     def call():
+        tracer = threading.gettrace()
         threading.settrace(trace)
         try:
             return env.map(task, range(4), 2)
         finally:
-            threading.settrace(None)
+            threading.settrace(tracer)
 
     env = Environment.loads(IMAGE)
     monkeypatch.setattr("forklite.env.SimpleQueue", Queue)
@@ -1836,13 +1838,14 @@ class Interrupted(Environment):
     def call(self):
         cancel = threading.Event()
         before = set(threading.enumerate())
+        tracer, profiler = sys.gettrace(), sys.getprofile()
         sys.setprofile(self.profile)
         sys.settrace(self.trace)
         try:
             return self.map(self.task, self, self.workers, on_outcome=self.hook, cancel=cancel)
         finally:
-            sys.setprofile(None)
-            sys.settrace(None)
+            sys.setprofile(profiler)
+            sys.settrace(tracer)
             self.under_way = sorted(set(self.begun) - set(self.over))
             self.others = set(threading.enumerate()) - before
             self.go.set()
@@ -1988,18 +1991,19 @@ class Hit(Interrupted):
 
     def call(self):
         before = set(threading.enumerate())
+        tracer = threading.gettrace()
         threading.settrace(self.trace)
         try:
             return self.map(self.task, self, self.workers, on_outcome=self.hook)
         finally:
-            threading.settrace(None)
+            threading.settrace(tracer)
             self.others = set(threading.enumerate()) - before
 
 
 # Python 3.12.13 ends with an access violation when the steps of two threads
-# are traced, with no native code but its own. 3.13 has not been tried.
+# are traced, with no native code but its own. 3.13.13 does not.
 traceable = pytest.mark.skipif(
-    (3, 12) <= sys.version_info[:2] <= (3, 13), reason="Python fails when it traces two threads"
+    sys.version_info[:2] == (3, 12), reason="Python 3.12 fails when it traces two threads"
 )
 
 

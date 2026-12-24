@@ -7,6 +7,7 @@ it is to be kept and what an error of the write means is for who calls it.
 import os
 import threading
 from itertools import count
+from pathlib import Path
 
 
 class Writer:
@@ -22,7 +23,7 @@ class Writer:
 
     def __init__(self, directory, max_files, max_bytes):
         # The process may change its working directory before a write.
-        self._directory = os.path.abspath(os.fsdecode(directory))
+        self._directory = os.path.abspath(Path(directory))
         self._files_left = max_files
         self._bytes_left = max_bytes
         self._turn = threading.RLock()  # for the budget, and for no write
@@ -53,7 +54,7 @@ class Writer:
             snapshot.save(path)
             there = True
         finally:
-            if there or path is not None and os.path.lexists(path):
+            if there or path is not None and os.path.isfile(path):
                 self.written += ((path, size),)
                 told += (path,)
             elif directory is None or _is_removed(directory):
@@ -61,8 +62,12 @@ class Writer:
 
     def _new_directory(self, name):
         """Makes a directory with the name, or with a number after it if
-        something has that."""
+        something has that: the first that is free, or after a hundred of them
+        any."""
         for number in count(1):
+            if number > 100:
+                # Not one after the other, for each would be asked for.
+                number = int.from_bytes(os.urandom(6))
             directory = os.path.join(self._directory, name if number == 1 else f"{name}-{number}")
             try:
                 os.mkdir(directory)
