@@ -358,11 +358,9 @@ counts neither as part of its stable API yet.
 
 `first.diff_preview(second)` gives a few of the rows that differ and says what
 of the comparison it finished. It is there to be looked at, by a person or a
-model. It is not a patch, also when it is finished: `diff` gives one.
-
-```
-preview = first.diff_preview(second, max_rows=100, max_rows_per_table=20, max_bytes=1_048_576)
-```
+model. It is not a patch, also when it is finished: `diff` gives one. Its limits
+are `max_rows=100`, `max_rows_per_table=20` and `max_bytes=1_048_576`, unless
+told.
 
 | Object | What it holds |
 |---|---|
