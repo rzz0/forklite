@@ -590,9 +590,17 @@ of `on_connect` hides are a yes. A module used by its name alone, without
 Those of the bundled SQLite keep nothing.
 
 `Options::on_connect` runs once per connection, which is where settings such
-as `PRAGMA foreign_keys=ON` belong. A closure that changes connection
+as `PRAGMA recursive_triggers=ON` belong. A closure that changes connection
 settings would hand them to the next user of that connection, and the library
 cannot detect it, unless the database has a policy.
+
+Foreign keys are enforced on every connection, pooled or of a fork, and under
+every policy. The library does not ask for it: `libsqlite3-sys` builds the
+bundled SQLite with `SQLITE_DEFAULT_FOREIGN_KEYS=1`, where SQLite's own default
+is off. A SQLite that is linked in its place has the default it was built with.
+`on_connect` can turn them off for every connection, and a fork for itself. An
+import checks no key: rows that break one stay, and `PRAGMA foreign_key_check`
+lists them.
 
 ## Policy
 

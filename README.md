@@ -54,9 +54,10 @@ thousands of versions alive at once, each holding only what it changed.
 **Status: research prototype.** Everything lives in memory: no durability,
 no network, no server, no merging of branches. The API will change. The
 engine is unmodified SQLite, bundled through `rusqlite`, so SQL, JSON and
-FTS5 behave as usual. Tested on Linux and Windows on every change; measured
-on Windows and Linux. macOS passed the same suite until December 2026 and is
-not tested now.
+FTS5 behave as usual, but for foreign keys, which are
+[enforced by default](#rules-for-closures). Tested on Linux and Windows on
+every change; measured on Windows and Linux. macOS passed the same suite until
+December 2026 and is not tested now.
 
 ## Install
 
@@ -390,11 +391,17 @@ snapshots used before and will use after. Three things follow:
 
   fn open() -> Result<Db, Error> {
       Db::new(Options {
-          on_connect: Some(Arc::new(|conn| conn.execute_batch("PRAGMA foreign_keys=ON"))),
+          on_connect: Some(Arc::new(|conn| conn.execute_batch("PRAGMA recursive_triggers=ON"))),
           ..Options::default()
       })
   }
   ```
+
+  Foreign keys need no such line. The bundled SQLite enforces them from the
+  start, where most builds wait for `PRAGMA foreign_keys=ON`. To match an
+  application that has them off, run `PRAGMA foreign_keys=OFF` on a fork, or
+  here for every connection. Rows of an imported file that break a key stay,
+  and `PRAGMA foreign_key_check` lists them.
 
 - `changes()` and `total_changes()` are not reset: they may still count
   statements of the previous user.

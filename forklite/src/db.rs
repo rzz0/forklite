@@ -450,10 +450,12 @@ pub struct Options {
     /// keep for reuse. Reuse skips reparsing the schema, which is most of
     /// the cost of a fork. Zero opens a new connection every time.
     pub pool_size: usize,
-    /// Connection setup of your own: `PRAGMA foreign_keys=ON`, registered
-    /// functions, and so on. This is the place for it, because closures
-    /// passed to [`Snapshot::apply`] and [`Snapshot::read`] run on reused
-    /// connections and must not change connection settings.
+    /// Connection setup of your own: `PRAGMA recursive_triggers=ON`,
+    /// registered functions, and so on. This is the place for it, because
+    /// closures passed to [`Snapshot::apply`] and [`Snapshot::read`] run on
+    /// reused connections and must not change connection settings. The bundled
+    /// SQLite enforces foreign keys unless `PRAGMA foreign_keys=OFF` is run
+    /// here.
     ///
     /// A virtual table module registered here may keep what it likes in the
     /// tables made with it. One that is used by its name alone, without

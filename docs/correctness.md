@@ -331,7 +331,8 @@ Where the assumptions break:
 | `PRAGMA locking_mode = EXCLUSIVE` in a closure | in exclusive mode the pager keeps its lock and stops reading the change counter, which is the signal the forged cache reset relies on; that purge would be skipped and rows of another branch served. What the file control would leave stale in this mode was not examined, because the next column applies to both | detected: the library does not return to the pool a connection that still holds a file lock, so the connection is closed instead | X20: passes in every variant that resets the cache, the default included |
 
 X19 is the weakest point of the design from a user's side: the library cannot
-tell that a closure ran `PRAGMA foreign_keys = ON`. A complete solution would
+tell that the closure of a `read` ran `PRAGMA foreign_keys = OFF`, which the
+next user of the connection then has. A complete solution would
 have to snapshot and restore connection settings, or to run closures behind an
 authorizer that rejects pragmas. The second exists for a database that asks
 for it: under a policy ([architecture.md](architecture.md#policy)) no
