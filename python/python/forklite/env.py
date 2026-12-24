@@ -42,8 +42,13 @@ pages unless told. ``Environment(database)`` takes a database as it is and
 adds nothing: one opened with no deadline has none here.
 """
 
+# `traceback` imports `ast` and `tokenize` when it first needs them. If another
+# thread sends an exception right then, Python 3.13 can keep the lock of the
+# import, and every later text waits for it.
+import ast
 import operator
 import threading
+import tokenize
 import traceback
 from _thread import start_new_thread
 from concurrent.futures import ThreadPoolExecutor
@@ -244,14 +249,16 @@ class Environment:
         that is not an `Exception`, such as `SystemExit`, and an interrupt. An
         exception that another thread sends to one of these, as packages that
         limit the time of a call do, is one of the call if it comes in time,
-        and stops the calls and is raised if it comes when the call is over. If
-        there are several, one that is not an `Exception` is raised before one
-        that is, and then the first. The outcomes so far are its attribute
-        `outcomes`: a list in the order of the items with a place for each call
-        that had begun, and `None` in the place of a call that ended with no
-        outcome, by an exception that is not an `Exception`. An error that
-        comes before `map` has set itself up, such as that of a wrong argument,
-        has no `outcomes`.
+        and stops the calls and is raised if it comes when the call is over. One
+        that comes while the text of an exception is made is named in that text
+        or lost: the code of Python that makes it catches some. If there are
+        several, one that is not an `Exception` is raised before one that is,
+        and then the first. The outcomes so far are its attribute `outcomes`: a
+        list in the order of the items with a place for each call that had
+        begun, and `None` in the place of a call that has no outcome: it ended
+        by an exception that is not an `Exception`, or one was sent before the
+        outcome was made. An error that comes before `map` has set itself up,
+        such as that of a wrong argument, has no `outcomes`.
 
         Another interrupt that follows does not cut the wait short, unless it
         comes in the few steps in which `map` puts an interrupt away: then it
@@ -276,9 +283,12 @@ class Environment:
         finds the path in the outcome. A slow write holds that thread and
         nothing else. An `Exception` of the write or of the `when` of the
         `Keep` is told in the outcome, as `keep_error`, and stops nothing. So
-        is one that another thread sends while one of the two runs. One that
-        is not an `Exception` stops the calls as one of a call does, and that
-        call has its outcome.
+        is one that another thread sends while one of the two runs, but for an
+        `OSError` that Python takes for its own as it makes the directory. One
+        that is not an `Exception` stops the calls as one of a call does, and
+        that call has its outcome. With `keep_exceptions` too, the exception
+        that `keep_error` tells of loses its traceback, and the one an outcome
+        holds is after `when` as the call left it.
         """
         if not callable(task):
             raise TypeError(f"the task is called for each item, and {type(task).__name__} is not")
@@ -487,7 +497,7 @@ class Environment:
             try:
                 outcomes[index] = _outcome(task, episode, item, keep_exceptions)
                 if keep is not None:
-                    keep._see(outcomes[index], index, episode, keep_exceptions)
+                    keep._see(outcomes[index], index, episode)
                 if on_outcome is not None:
                     on_outcome(outcomes[index], item, index, episode)
             except BaseException as error:
@@ -539,17 +549,34 @@ def _drop_tracebacks(error):
     the same one at once, a text can have lines of the other call, or miss
     some of its own.
     """
-    seen, left = set(), [error]
+    for one, *_ in _links(error):
+        BaseException.with_traceback(one, None)
+
+
+def _links(error):
+    """`error` and every exception it came from, each with its traceback, its
+    cause, its context and whether that is shown."""
+    seen, left, links = set(), [error], []
     while left:
         one = left.pop()
         if one is None or id(one) in seen:
             continue
         seen.add(id(one))
         # By `BaseException` and not by what its class may have in its place.
-        BaseException.with_traceback(one, None)
-        left += [BaseException.__cause__.__get__(one), BaseException.__context__.__get__(one)]
+        links.append((one, *[link.__get__(one) for link in _LINKS]))
+        left += links[-1][2:4]
         if _is_a(one, BaseExceptionGroup):
             left += BaseExceptionGroup.exceptions.__get__(one)
+    return links
+
+
+# In the order they are put back in: to set a cause hides the context.
+_LINKS = (
+    BaseException.__traceback__,
+    BaseException.__cause__,
+    BaseException.__context__,
+    BaseException.__suppress_context__,
+)
 
 
 def _is_a(error, kind):
@@ -563,18 +590,27 @@ def _name(kind):
     return type.__dict__["__qualname__"].__get__(kind)
 
 
-def _words(error):
-    """The message of an exception, and its text as Python prints it."""
-    # Both run code of the class of the error, which may fail too.
+# Both run code of the class of the error, which may fail. What is caught may
+# also be an exception that was sent, and nothing else would tell of it.
+
+
+def _message(error):
     try:
         # A string of Python: `str()` lets one of a class of its own by.
-        message = str.__str__(str(error))
-    except Exception:
-        message = "<the exception has no message: its str() failed>"
+        return str.__str__(str(error))
+    except Exception as other:
+        return f"<the exception has no message: its str() failed with {_name(type(other))}>"
+
+
+def _text(error):
+    """The exception as Python prints it."""
     try:
-        return message, "".join(traceback.format_exception(error))
-    except Exception:
-        return message, f"{_name(type(error))}: {message}\n"
+        return "".join(traceback.format_exception(error))
+    except Exception as other:
+        return (
+            f"{_name(type(error))}: {_message(error)}\n"
+            f"<the exception has no traceback: its text failed with {_name(type(other))}>\n"
+        )
 
 
 class Keep:
@@ -586,11 +622,12 @@ class Keep:
     the call, and two of these can run at once.
 
     The state is the snapshot the episode of the call is at when the call
-    ends. It is written to `state.db` in a new directory of its own below
-    `directory`, which is made if it is not there. That of the item at index 3
-    is `item-000003`, or `item-000003-2` and so on if something has that name:
-    nothing that is there is replaced or removed. The file is the database,
-    all of it, and nothing says beside it what was run.
+    ends, before `when` is asked. It is written to `state.db` in a new
+    directory of its own below `directory`, which is made if it is not there.
+    That of the item at index 3 is `item-000003`, or that and another number,
+    such as `item-000003-2`, if something has the name: nothing that is there
+    is replaced or removed. The file is the database, all of it, and nothing
+    says beside it what was run.
 
     At most `max_files` files are written, and `max_bytes` bytes, each file
     counted with the `size_bytes` of its snapshot. A state that is over what
@@ -627,21 +664,28 @@ class Keep:
         left of the budget."""
         return self._writer.left_out
 
-    def _see(self, outcome, index, episode, keep_exceptions):
-        told = []
+    def _see(self, outcome, index, episode):
+        if self._when is None and outcome.ok:
+            return
+        # A `when` that raises the exception the outcome keeps, and catches it
+        # or not, leaves its frame in the traceback, and the outcome with it.
+        told, links = [], _links(outcome._exception)
         try:
-            if not outcome.ok if self._when is None else self._when(outcome):
-                self._writer.write(f"item-{index:06}", episode.checkpoint(), told)
+            # Before `when`, which may have a way to the episode.
+            state = episode.checkpoint()
+            if self._when is None or self._when(outcome):
+                self._writer.write(f"item-{index:06}", state, told)
         except Exception as error:
             try:
-                outcome._keep_error = _words(error)[1]
+                outcome._keep_error = _text(error)
             finally:
-                # The `when` may raise the exception the outcome keeps.
-                if not keep_exceptions:
-                    _drop_tracebacks(error)
+                _drop_tracebacks(error)
         finally:
             if told:
                 outcome._kept = told[0]
+            for one, *was in links:
+                for link, value in zip(_LINKS, was):
+                    link.__set__(one, value)
 
 
 class Outcome:
@@ -673,7 +717,7 @@ class Outcome:
         self._kept = self._keep_error = None
         if error is not None:
             self._error_type = type(error)
-            self._error_message, self._error_text = _words(error)
+            self._error_message, self._error_text = _message(error), _text(error)
 
     def __repr__(self):
         if self.ok:

@@ -469,6 +469,8 @@ frames and the episode of the call stay with it.
 - **An exception that is sent to a thread**, as packages that limit the time
   of a call do, is the outcome of the call it ends. One that comes when the
   call is over stops the calls and is raised: no item is left out in silence.
+  One that comes while the text of an exception is made is named in that text
+  or lost, because the code of Python that makes it catches some.
 - **An interrupt** (`KeyboardInterrupt`) does the same. Another that follows
   does not cut the wait short, unless it comes in the few steps in which
   `map` puts an interrupt away: then it may leave at once, with calls still
@@ -581,15 +583,15 @@ for outcome in outcomes:
 
 - **Which states**: those of the outcomes that are not `ok`, or those for
   which `when(outcome)` is true. The state is the snapshot the episode of the
-  call is at when the call ends, so a statement that failed left nothing in
-  it. A call that ends `map`, by an exception that is not an `Exception`, has
-  no outcome and is not kept.
+  call is at when the call ends, before `when` is asked, and a statement that
+  failed left nothing in it. A call that ends `map`, by an exception that is
+  not an `Exception`, has no outcome and is not kept.
 - **Where**: in `state.db`, in a new directory of its own below `directory`,
   which is made if it is not there. The name says the place of the item and
-  nothing of its value: `item-000001` is the second item, and
-  `item-000001-2` is another one at that place, of a later `map` or of
-  another process. No file or directory that is there is replaced or removed,
-  and several processes can keep into one directory.
+  nothing of its value: `item-000001` is the second item, and one with a
+  number after that, such as `item-000001-2`, is another at that place, of a
+  later `map` or of another process. No file or directory that is there is
+  replaced or removed, and several processes can keep into one directory.
 - **How much**: `max_files` files at most and `max_bytes` bytes, 256 MiB
   unless told, each file counted with the `size_bytes` of its snapshot. A
   state that is over what is left is not written, and a smaller one after it
