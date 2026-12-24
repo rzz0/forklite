@@ -452,7 +452,7 @@ fn a_comparison_is_of_versions_and_not_of_databases() -> Result<(), Error> {
     let counts = || (one.stats().promotions, two.stats().promotions);
     assert_eq!(counts(), (1, 1));
 
-    // Equal contents are not one version: `expected` has never been here.
+    // Equal contents are not enough: `expected` has never been here.
     assert_eq!(foreign.export_bytes(), own.export_bytes());
     assert!(!foreign.ptr_eq(&own));
     let moved = two.compare_and_promote(&foreign, &foreign).unwrap_err();
@@ -476,7 +476,7 @@ fn a_comparison_is_of_versions_and_not_of_databases() -> Result<(), Error> {
     two.promote(&foreign);
     two.compare_and_promote(&foreign, &own).unwrap();
     assert!(two.head().ptr_eq(&own));
-    // An empty database is no version of another empty one.
+    // Two databases that start empty start as two versions.
     let empty = || Db::new(Options::default());
     assert!(empty()?.compare_and_promote(&empty()?.head(), &own).is_err());
     Ok(())

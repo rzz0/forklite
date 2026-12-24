@@ -1625,6 +1625,9 @@ impl Db {
     /// whose version was promoted here. A head that was replaced and then
     /// promoted again is the expected one. `winner` may be of another `Db`
     /// too, and [`Db::promote`] says what that means.
+    ///
+    /// Here as in [`Db::promote`], a `winner` that is the head already is
+    /// promoted all the same, and counts in [`Stats::promotions`].
     pub fn compare_and_promote(
         &self,
         expected: &Snapshot,
@@ -1938,8 +1941,8 @@ impl Snapshot {
     }
 
     /// True when both snapshots are the same version, whichever [`Db`] each
-    /// is a snapshot of. Two databases that hold equal bytes, such as two
-    /// imports of one image, do not have a version in common.
+    /// is a snapshot of. Equal bytes are not enough: two imports of one image
+    /// are two versions.
     pub fn ptr_eq(&self, other: &Snapshot) -> bool {
         self.table.ptr_eq(&other.table)
     }
