@@ -57,13 +57,15 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use forklite::PreviewLimits;
 use forklite::rusqlite::{self, Connection};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyBytes, PyDict, PyList};
 
 use crate::diff::{
-    Diff, DiffCoverage, DiffRow, DiffSummary, SchemaRow, TableCoverage, TableDiff, TableSummary,
+    Diff, DiffCoverage, DiffPreview, DiffRow, DiffSummary, SchemaRow, TableCoverage, TableDiff,
+    TablePreview, TableSummary,
 };
 use crate::fail::{Fail, back, through};
 use crate::fork::Fork;
@@ -639,6 +641,43 @@ impl Snapshot {
         DiffSummary::new(py, summary)
     }
 
+    /// The first rows that differ between this snapshot and `other`, and
+    /// what of the comparison was finished. It is there to be looked at, and
+    /// is not a patch: `diff` gives one.
+    ///
+    /// It has `max_rows` rows at the most, `max_rows_per_table` of one table
+    /// and as many of the schema, and `max_bytes` bytes, counted as `diff`
+    /// counts them. The limit of a table is held to that of the whole, and
+    /// both of the whole to those of the database. `...` stands in the place
+    /// of a text or a blob that finds no room.
+    ///
+    /// Only where `finished` is true does no row mean no difference, and
+    /// `is_empty` is true in no other case. A table that was not compared has
+    /// the reason `diff_summary` gives, and is not finished. A table is read
+    /// until as many rows differ as there is room for, and one with fewer is
+    /// read to its end, which the `deadline` bounds as it does a `diff`.
+    #[pyo3(signature = (other, *, max_rows=100, max_rows_per_table=20, max_bytes=1_048_576))]
+    fn diff_preview(
+        &self,
+        py: Python<'_>,
+        other: &Snapshot,
+        max_rows: u64,
+        max_rows_per_table: u64,
+        max_bytes: u64,
+    ) -> PyResult<DiffPreview> {
+        // Held to those of the database and not refused above them: the
+        // defaults are to work in every database, and a preview says that it
+        // was cut.
+        let held = self.home.limits.least(other.home.limits);
+        let mut limits = PreviewLimits::default();
+        limits.max_rows = held.rows.unwrap_or(max_rows).min(max_rows);
+        limits.max_rows_per_table = max_rows_per_table;
+        limits.max_bytes = held.bytes.unwrap_or(max_bytes).min(max_bytes);
+        let (first, second) = (&self.snapshot, &other.snapshot);
+        let preview = py.detach(|| first.diff_preview(second, &limits)).map_err(Fail::Lib)?;
+        DiffPreview::new(py, preview)
+    }
+
     /// What `diff` with `other` looks at and what it does not: for each table
     /// of either snapshot whether its rows are compared and why not, what the
     /// table is, and whether its statement changed; and what no diff looks
@@ -747,6 +786,8 @@ fn _forklite(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<TableSummary>()?;
     m.add_class::<DiffCoverage>()?;
     m.add_class::<TableCoverage>()?;
+    m.add_class::<DiffPreview>()?;
+    m.add_class::<TablePreview>()?;
     m.add_function(wrap_pyfunction!(load, m)?)?;
     m.add_function(wrap_pyfunction!(loads, m)?)?;
     m.add_function(wrap_pyfunction!(sqlite_version, m)?)?;

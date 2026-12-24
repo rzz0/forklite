@@ -37,7 +37,7 @@ has it.
 | Object | What it is | Its SQL methods return |
 |---|---|---|
 | `Database` | A pointer to the head snapshot: `head`, `fork`, `promote`, `compare_and_promote`, `stats`; and what it was opened with: `pool_size`, `policy`, `deadline`, `quota_pages` | |
-| `Snapshot` | A version that never changes: `query`, `query_dicts`, `execute`, `executemany`, `executescript`, `begin`, `fork`, `diff`, `diff_summary`, `diff_coverage`, `to_bytes`, `save`, `page_count`, `size_bytes`, `sqlite_page_size`, `same_as`, `is_of` | rows, or a **new snapshot** |
+| `Snapshot` | A version that never changes: `query`, `query_dicts`, `execute`, `executemany`, `executescript`, `begin`, `fork`, `diff`, `diff_summary`, `diff_preview`, `diff_coverage`, `to_bytes`, `save`, `page_count`, `size_bytes`, `sqlite_page_size`, `same_as`, `is_of` | rows, or a **new snapshot** |
 | `Transaction` | A transaction in progress on a branch, from `snapshot.begin()`. It commits at the end of its `with` block and rolls back on an exception; `snapshot` is what it committed | rows, or the number of rows changed |
 | `Fork` | A branch with a connection of its own, from `snapshot.fork()`. Statements commit one by one, `snapshot()` gives what is committed, `close()` discards the rest | rows, or the number of rows changed |
 
@@ -304,7 +304,9 @@ one with a table of 2000 columns.
 ### How much differs, and what a diff looks at
 
 `first.diff_summary(second)` counts what `diff` would list and keeps no row,
-so its memory does not follow what changed.
+so its memory does not follow what changed. In a damaged database a count is
+that of the rows of the table: `diff` can read a new table by an index, and
+its list is of another length where the index lacks a row.
 `first.diff_coverage(second)` says which tables `diff` compares, and reads no
 row of a table for it.
 
@@ -362,6 +364,65 @@ returns or keeps a row, so `max_rows` and `max_bytes` do not hold them. A
 coverage does not look into the rows, so it does not foresee a diff that
 raises for what is in one, such as text that is not UTF-8. The Rust crate
 counts neither as part of its stable API yet.
+
+### The first rows that differ
+
+`first.diff_preview(second)` gives a few of the rows that differ and says what
+of the comparison it finished. It is there to be looked at, by a person or a
+model. It is not a patch, also when it is finished: `diff` gives one.
+
+```
+preview = first.diff_preview(second, max_rows=100, max_rows_per_table=20, max_bytes=1_048_576)
+```
+
+| Object | What it holds |
+|---|---|
+| `DiffPreview` | `schema_removed` and `schema_added`, rows of `sqlite_schema`, each a tuple of type, name, table and statement; `tables`, one `TablePreview` for each table of either snapshot; `finished`; `same_image`; `is_empty` |
+| `TablePreview` | The `name` of a table; the keys that were `deleted`; the rows that were `inserted` and `updated`, each a tuple of two, its key and its values; `key` and `columns`, the names of those, empty when no row is given; `finished`; and `not_compared`, the reason, or `None` |
+
+**`finished`** says of a table that it was compared to its end and nothing of it
+was cut, and of the preview that all of it is finished. Only then does no row
+mean no difference, as far as a diff looks, and `is_empty` is true in no other
+case. It is false where a limit was reached, also when the last row given was
+the last there was, because nobody looked further. A table that was not compared
+has the reason `diff_summary` gives for it and is not finished, so a preview
+with one is neither finished nor empty.
+
+**The limits** hold the rows, counted as said above for `diff`, and the preview
+stops at them where `diff` raises. Every table is listed and names are not
+counted, so with many tables the answer is longer than `max_bytes`.
+
+- `max_rows` is for the whole. `max_rows_per_table` is for each table, and for
+  the rows of the schema together, so that the first table does not take
+  everything. The schema comes first, and then the tables by name.
+- `max_bytes` is for the whole. A text or a blob longer than what is left of it
+  is cut: `...`, the `Ellipsis` of Python, stands in its place and counts as
+  eight bytes. `None` is NULL and nothing else. A row that finds no room even so
+  ends its list.
+- The smaller limit holds: that of a table within `max_rows`, and both of the
+  whole within those of the database, or of the smaller of two. So the defaults
+  work in every database, and a preview that ends at one says so.
+- With the defaults five tables can have their whole share, or four and the
+  schema. The bytes are some 10 KiB for each of a hundred rows, more than two
+  pages of 4 KiB, and nothing is cut where no row is longer than that.
+
+**What it reads.** The two versions of a table are read side by side from where
+the table begins, until as many rows differ as the limits of rows let it have.
+So the cost follows how far in the table those are, and not its size. A table
+with fewer rows that differ, or with none, is read to its end; what bounds that
+is the `deadline`, as for a `diff` and with the same limit where SQL may create
+views. A preview that is out of time raises, and gives nothing.
+
+**Which rows come first** is not something to rely on. Each is one `diff` has,
+if the database is not damaged; in one that is, a preview can fail where `diff`
+answers. In a list they are in the order the table is stored in. That is the
+order of `diff`, but for a table `WITHOUT ROWID` with a `DESC` column in its
+key.
+
+Two snapshots of one size that share every page are one image, and the answer
+says so at once. Text that is not valid UTF-8 raises where the preview has to
+give it, as in a `diff`. The Rust crate does not count this call as part of its
+stable API yet.
 
 ## Episodes: `forklite.env`
 

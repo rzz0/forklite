@@ -5,13 +5,14 @@
 //! lock is held again. The objects have the names and the fields of the
 //! library's, and none of them changes: every list is a tuple.
 
+use forklite::rusqlite::types::Value;
 use pyo3::PyTypeInfo;
 use pyo3::prelude::*;
-use pyo3::types::PyTuple;
+use pyo3::types::{PyEllipsis, PyTuple};
 
 use crate::fail::{Fail, back, through};
 use crate::sql::{Limits, Returned};
-use crate::values::into_tuple;
+use crate::values::{into_tuple, to_python};
 
 /// Compares two snapshots, and holds the answer to `limits` as the library
 /// builds it: a row that is one too many ends the comparison before it is
@@ -237,6 +238,10 @@ impl Diff {
 
 /// How many rows of one table differ, in a `DiffSummary`. The three counts
 /// are there when the table was compared, and are `None` when it was not.
+///
+/// In a damaged database a count is that of the rows of the table. A diff can
+/// read a new table by an index, and an index that lacks a row gives it a list
+/// of another length.
 #[pyclass(module = "forklite", frozen)]
 pub(crate) struct TableSummary {
     /// The name of the table.
@@ -342,6 +347,175 @@ impl DiffSummary {
             self.schema_added,
             self.tables.bind(py).len(),
             self.not_compared
+        )
+    }
+}
+
+/// The values of a row of a preview, as the library has them.
+type Cells = Vec<Option<Value>>;
+
+/// The same as a tuple, with `...` for each that was cut.
+fn cells(py: Python<'_>, values: Cells) -> PyResult<Bound<'_, PyTuple>> {
+    let cells = values
+        .into_iter()
+        .map(|value| match value {
+            Some(value) => to_python(py, value.into()),
+            None => Ok(PyEllipsis::get(py).to_owned().into_any()),
+        })
+        .collect::<PyResult<Vec<_>>>()?;
+    PyTuple::new(py, cells)
+}
+
+/// The first rows of one table that differ, in a `DiffPreview`. A row is a
+/// tuple of values and not a `DiffRow`, because a value can be missing: `...`
+/// stands where a text or a blob was cut, and `None` is NULL.
+#[pyclass(module = "forklite", frozen)]
+pub(crate) struct TablePreview {
+    /// The name of the table.
+    #[pyo3(get)]
+    name: String,
+    /// As `TableDiff.key`. Empty when no row is given.
+    #[pyo3(get)]
+    key: Py<PyTuple>,
+    /// As `TableDiff.columns`. Empty when no row is given.
+    #[pyo3(get)]
+    columns: Py<PyTuple>,
+    /// The keys of rows only the first snapshot has, each a tuple.
+    #[pyo3(get)]
+    deleted: Py<PyTuple>,
+    /// Rows whose keys only the second snapshot has, each a tuple of two:
+    /// the values of the key, and those of the columns.
+    #[pyo3(get)]
+    inserted: Py<PyTuple>,
+    /// Rows whose keys both have and whose values differ, as the second has
+    /// them, each a tuple of the same two.
+    #[pyo3(get)]
+    updated: Py<PyTuple>,
+    /// Whether the table was compared to its end and nothing of it was cut.
+    /// False when a limit was reached, also when nothing was left to find,
+    /// because nobody looked.
+    #[pyo3(get)]
+    finished: bool,
+    /// Why the table was not compared, as a word, or `None`: those of a
+    /// `TableSummary`.
+    #[pyo3(get)]
+    not_compared: Option<String>,
+}
+
+impl TablePreview {
+    fn new(py: Python<'_>, table: forklite::TablePreview) -> PyResult<Py<Self>> {
+        let rows = |rows: Vec<(Cells, Cells)>| {
+            let rows = rows
+                .into_iter()
+                .map(|(key, values)| Ok((cells(py, key)?, cells(py, values)?)))
+                .collect::<PyResult<Vec<_>>>()?;
+            Ok::<_, PyErr>(PyTuple::new(py, rows)?.unbind())
+        };
+        Py::new(
+            py,
+            TablePreview {
+                name: table.name,
+                key: PyTuple::new(py, table.key)?.unbind(),
+                columns: PyTuple::new(py, table.columns)?.unbind(),
+                deleted: tuple_of_cells(py, table.deleted)?,
+                inserted: rows(table.inserted)?,
+                updated: rows(table.updated)?,
+                finished: table.finished,
+                not_compared: table.not_compared.map(|why| why.to_string()),
+            },
+        )
+    }
+}
+
+fn tuple_of_cells(py: Python<'_>, rows: Vec<Cells>) -> PyResult<Py<PyTuple>> {
+    let rows = rows.into_iter().map(|row| cells(py, row)).collect::<PyResult<Vec<_>>>()?;
+    Ok(PyTuple::new(py, rows)?.unbind())
+}
+
+/// What a preview says of its end, for `repr`.
+fn ended(finished: bool) -> &'static str {
+    if finished { "finished" } else { "not finished" }
+}
+
+#[pymethods]
+impl TablePreview {
+    fn __repr__(&self, py: Python<'_>) -> String {
+        let said = match &self.not_compared {
+            Some(why) => format!("not compared, {why}"),
+            None => format!(
+                "{} deleted, {} inserted, {} updated, {}",
+                self.deleted.bind(py).len(),
+                self.inserted.bind(py).len(),
+                self.updated.bind(py).len(),
+                ended(self.finished)
+            ),
+        };
+        format!("<forklite.TablePreview, table {:?}: {said}>", self.name)
+    }
+}
+
+/// The first rows that differ between two snapshots, from
+/// `Snapshot.diff_preview`. It is there to be looked at, and is not a patch,
+/// also when it is finished.
+#[pyclass(module = "forklite", frozen)]
+pub(crate) struct DiffPreview {
+    /// Whether the two are one image, byte for byte. `tables` is empty then,
+    /// and the preview is finished.
+    #[pyo3(get)]
+    same_image: bool,
+    /// Rows of `sqlite_schema` only the first snapshot has, each a tuple of
+    /// the type, the name, the table and the statement.
+    #[pyo3(get)]
+    schema_removed: Py<PyTuple>,
+    /// Rows of `sqlite_schema` only the second snapshot has.
+    #[pyo3(get)]
+    schema_added: Py<PyTuple>,
+    /// Every table of either snapshot, by name: also those with no row that
+    /// differs, those that were not compared, and those no room was left for.
+    #[pyo3(get)]
+    tables: Py<PyTuple>,
+    /// Whether every table is finished and the rows of the schema are all
+    /// here. A table that was not compared is not finished.
+    #[pyo3(get)]
+    finished: bool,
+    /// True when the preview is finished and has no row, which alone says
+    /// that nothing differs, as a diff compares.
+    #[pyo3(get)]
+    is_empty: bool,
+}
+
+impl DiffPreview {
+    /// The answer of the library, copied into Python objects.
+    pub(crate) fn new(py: Python<'_>, preview: forklite::DiffPreview) -> PyResult<Self> {
+        let is_empty = preview.is_empty();
+        let tables = preview
+            .tables
+            .into_iter()
+            .map(|table| TablePreview::new(py, table))
+            .collect::<PyResult<Vec<_>>>()?;
+        Ok(DiffPreview {
+            same_image: preview.same_image,
+            schema_removed: tuple_of_cells(py, preview.schema_removed)?,
+            schema_added: tuple_of_cells(py, preview.schema_added)?,
+            tables: tuple_of(py, tables)?,
+            finished: preview.finished,
+            is_empty,
+        })
+    }
+}
+
+#[pymethods]
+impl DiffPreview {
+    fn __repr__(&self, py: Python<'_>) -> String {
+        if self.is_empty {
+            return "<forklite.DiffPreview, empty>".to_owned();
+        }
+        format!(
+            "<forklite.DiffPreview, schema rows removed: {}, added: {}, tables: {}, {}>",
+            self.schema_removed.bind(py).len(),
+            self.schema_added.bind(py).len(),
+            self.tables.bind(py).len(),
+            ended(self.finished)
         )
     }
 }
