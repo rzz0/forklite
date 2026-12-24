@@ -198,6 +198,8 @@ moving to a new major version of `rusqlite` counts as a breaking change.
   refuses. The same holds for an image with a few bytes after its last page,
   which are a whole page from the first write on. Until something is written
   the export is the image as it was, byte for byte.
+- If the end of such an image was cut off and was not zeros, nothing says so:
+  see `Db::import_bytes`.
 - With pages larger than 4 KiB and a page quota, a commit that was refused on
   such an image could not be rolled back, and a closure that went on after it
   got a damaged snapshot. It is rolled back now.

@@ -1677,6 +1677,54 @@ fn an_image_that_ends_inside_its_last_page_is_whole_after_a_write() -> Result<()
     Ok(())
 }
 
+/// The twin on a disk of an image that lost the end of a long value. SQLite
+/// can fail to read that value there, where a connection of the library reads
+/// zeros. On the export of what was written to it nothing fails, and nothing
+/// says that the value is not the one there was.
+#[test]
+fn a_value_that_lost_its_end_reads_as_zeros_and_no_check_says_so() -> Result<(), Error> {
+    let scratch = ScratchDirectory::new("cut-value");
+    let value = |conn: &Connection| conn.query_row("SELECT v FROM t", [], |r| r.get(0));
+    let on_disk = |name: &str, image: &[u8]| -> Result<Connection, Error> {
+        let path = scratch.0.join(name);
+        fs::write(&path, image).expect("the scratch directory takes a file");
+        Ok(Connection::open(path)?)
+    };
+    for page_size in [512_usize, 4096, 65_536] {
+        let mut stock = Connection::open_in_memory()?;
+        stock.execute_batch(&format!("PRAGMA page_size={page_size}; CREATE TABLE t(v);"))?;
+        stock.execute("INSERT INTO t VALUES (?1)", [vec![7_u8; page_size * 3]])?;
+        let mut image = stock.serialize("main")?.to_vec();
+        image[28..32].fill(0);
+        // The last page has the end of the value and is not full of it.
+        image.truncate(image.len() - page_size + 100);
+
+        let base = Db::import_bytes(&image, Options::default())?.head();
+        let cut: Vec<u8> = base.read(value)?;
+        let kept = cut.iter().position(|&byte| byte != 7).expect("the end is lost");
+        assert_eq!(cut.len(), page_size * 3);
+        assert!(cut[kept..].iter().all(|&byte| byte == 0), "pages of {page_size}");
+        base.read(integrity_ok)?;
+
+        // SQLite says the same of the file, or cannot read the value.
+        let file = on_disk(&format!("{page_size}.db"), &image)?;
+        integrity_ok(&file)?;
+        match value(&file) {
+            Ok(same) => assert!(cut == same, "pages of {page_size}"),
+            Err(error) => {
+                let code = error.sqlite_error_code();
+                assert_eq!(code, Some(rusqlite::ErrorCode::SystemIoFailure), "{error}");
+            }
+        }
+
+        let (_, written) = base.apply(|tx| tx.execute_batch("PRAGMA user_version = 5"))?;
+        let file = on_disk(&format!("{page_size}-written.db"), &written.export_bytes())?;
+        integrity_ok(&file)?;
+        assert!(value(&file)? == cut && written.read(value)? == cut, "pages of {page_size}");
+    }
+    Ok(())
+}
+
 /// What makes the last page whole is the rest of one page of SQLite's, held
 /// by the connection and by what was written on it, and not by the image.
 #[test]
