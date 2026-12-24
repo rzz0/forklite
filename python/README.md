@@ -843,7 +843,7 @@ def remove(conn):                     # the code under test
 with closing(sqlite3.connect(":memory:")) as conn:
     conn.deserialize(base.to_bytes())
     remove(conn)
-    assert not conn.in_transaction    # or its commit() is missing
+    assert not conn.in_transaction    # nothing is left open
     after = forklite.loads(conn.serialize())
 changes = base.diff(after.head)
 versions = sqlite3.sqlite_version, forklite.sqlite_version()
@@ -853,6 +853,7 @@ versions = sqlite3.sqlite_version, forklite.sqlite_version()
 connection to the file. Neither `load` nor `serialize()` notices one that is
 open: what comes back can have none, a part or all of what it changed, or be
 damaged. So the `assert` above, as code that never commits can pass without it.
+A connection made with `autocommit=False` always fails it: use a file there.
 
 **A file left in WAL mode is refused** with `InvalidImageError`, also when every
 connection is closed. Take it out of that mode before the `load`. This raises
@@ -864,7 +865,10 @@ with closing(sqlite3.connect("test.db")) as conn:
     conn.execute("PRAGMA journal_mode=DELETE")
 ```
 
-It also mends the file of a process that was killed in a transaction.
+It also mends the file of a process that was killed in a transaction, unless
+that process had its journal in memory or off.
+
+What else to know:
 
 - **What it costs**: the database is copied whole each way, so a test costs by
   its size and not by what the code changes. The fork is lost: what comes back
@@ -882,8 +886,8 @@ It also mends the file of a process that was killed in a transaction.
 - **Give the options again**, the policy too, at `load` or `loads`: none is in
   the file or the bytes. The smaller limit of the two databases holds the diff,
   so where a test changes much, both need a larger `max_rows` or `max_bytes`.
-- **An empty database** is `b""`, for which `deserialize` raises `MemoryError`.
-  Leave that call out: a new connection is empty.
+- **An empty database** goes by a file. Its bytes are `b""`, for which
+  `deserialize` raises `MemoryError`.
 
 ## Three things to know
 

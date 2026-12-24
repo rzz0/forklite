@@ -337,6 +337,10 @@ def test_code_with_its_own_connection_is_compared_with_the_state_it_began_at(tmp
         # Not to wait the five seconds of the default.
         connect = sqlite3.connect
         patched.setattr(sqlite3, "connect", lambda path: connect(path, timeout=0))
+        assert said(
+            "This raises `database is locked` while a connection that has run a statement"
+            " on it is open"
+        )
         with pytest.raises(sqlite3.OperationalError, match="database is locked"):
             exec(leave, names)
     writer.close()
@@ -550,8 +554,8 @@ def test_a_transaction_that_is_open_is_not_noticed(way, tmp_path):
 
 
 def test_the_example_in_memory_stops_at_a_commit_that_is_missing():
-    # A new connection gives all of what was not committed: the way of the
-    # text for an empty database.
+    # A connection that did not begin with `deserialize` gives all of what was
+    # not committed.
     with closing(sqlite3.connect(":memory:")) as conn:
         conn.execute("CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT)")
         conn.execute("INSERT INTO users VALUES (2, 'Grace')")
@@ -565,36 +569,47 @@ def test_the_example_in_memory_stops_at_a_commit_that_is_missing():
     exec(code, dict(names))
     with pytest.raises(AssertionError):
         exec(code.replace(commits, "    conn.execute("), dict(names))
+    assert said("A connection made with `autocommit=False` always fails it")
+    if sys.version_info >= (3, 12):
+        with closing(sqlite3.connect(":memory:", autocommit=False)) as conn:
+            conn.execute("CREATE TABLE t(v)")
+            conn.commit()
+            assert conn.in_transaction
 
 
-def test_the_file_of_a_process_that_was_killed_is_mended(tmp_path, monkeypatch):
+@pytest.mark.parametrize("journal", ["DELETE", "MEMORY", "OFF"])
+def test_the_file_of_a_process_that_was_killed_is_mended(journal, tmp_path, monkeypatch):
+    assert said(
+        "It also mends the file of a process that was killed in a transaction, unless that"
+        " process had its journal in memory or off."
+    )
     monkeypatch.chdir(tmp_path)
     base = forklite.Database().head.executescript(MANY)
     base.save("test.db")
     killed = (
         "import os, sqlite3; conn = sqlite3.connect('test.db');"
         "conn.execute('PRAGMA cache_size = 2');"
+        f"conn.execute('PRAGMA journal_mode = {journal}');"
         f'conn.execute("{CHANGE}"); os._exit(7)'
     )
     assert subprocess.run([sys.executable, "-c", killed], timeout=60).returncode == 7
-    assert Path("test.db-journal").exists()
+    on_disk = journal == "DELETE"
+    assert Path("test.db-journal").exists() == on_disk
     assert 0 < changed_rows(forklite.load("test.db").head) < 3000
     exec(example("leave-wal-mode"), {"sqlite3": sqlite3, "closing": closing})
-    assert base.diff(forklite.load("test.db").head).is_empty
+    assert base.diff(forklite.load("test.db").head).is_empty == on_disk
 
 
-def test_an_empty_database_is_not_deserialized(tmp_path):
+def test_an_empty_database_goes_by_a_file(tmp_path):
     empty = forklite.Database().head
     assert empty.to_bytes() == b""
-    with closing(sqlite3.connect(":memory:")) as conn:
-        with pytest.raises(MemoryError):
-            conn.deserialize(b"")
-    with closing(sqlite3.connect(":memory:")) as conn:
-        assert empty.diff(forklite.loads(conn.serialize()).head).is_empty
-        conn.execute("CREATE TABLE t(v)")
-        (table,) = empty.diff(forklite.loads(conn.serialize()).head).schema_added
-        assert table.name == "t"
-    # A file has no such exception.
+    with closing(sqlite3.connect(":memory:")) as conn, pytest.raises(MemoryError):
+        conn.deserialize(b"")
+    # Whether the code makes something or nothing. `serialize()` of a connection
+    # on which nothing was made raises in some versions of SQLite, 3.45.1 for one.
+    assert said("**An empty database** goes by a file.")
+    after = by_file(empty, lambda conn: None, tmp_path / "test.db")
+    assert empty.diff(after).is_empty
     after = by_file(empty, lambda conn: conn.execute("CREATE TABLE t(v)"), tmp_path / "test.db")
     assert [row.name for row in empty.diff(after).schema_added] == ["t"]
 
