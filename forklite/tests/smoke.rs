@@ -1467,8 +1467,10 @@ fn outcome(imported: Result<Db, Error>) -> Result<Vec<u8>, String> {
 }
 
 /// `import_file` gives back what it read while it builds the database, and
-/// `import_bytes` cannot. Files of a few megabytes are taken in several
-/// parts, whose edges lie inside a page of SQLite's when that is 65536.
+/// `import_bytes` cannot. A file of up to 16 MiB is taken in parts of 1 MiB,
+/// whose edges are edges of its pages whatever their size. With 20,000,001
+/// bytes more the parts are larger, and with pages of 65536 some of their
+/// edges lie inside one.
 #[test]
 fn a_file_is_imported_as_its_bytes_are() -> Result<(), Error> {
     let scratch = Scratch::new("imported");
