@@ -954,7 +954,7 @@ def test_what_a_search_can_know_of_two_nodes(swept):
     names = {}
     exec(example("a-search-on-forks"), names)
     base, child, actions = names["base"], names["child"], names["actions"]
-    assert said("and `same_as` is false of the two nodes. A `diff` tells, and reads every table.")
+    assert said("`same_as` is false of two nodes that were written apart. A `diff` tells")
     cancelled = child(base, actions["cancel"])
     one = child(child(cancelled, actions["order"]), actions["cancel"])
     other = child(child(base, actions["order"]), actions["cancel"])
