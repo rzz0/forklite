@@ -908,10 +908,13 @@ const LEFT_IN_WAL: &str = "this database was put in WAL mode, in which nothing c
      journal_mode=DELETE` on that one and copy it into a new fork";
 
 /// What [`frozen`] says of a file whose header counts more than it has.
-const CUT_SHORT: &str = "the header of this database counts more pages than were written, so \
-     nothing could open a snapshot of it. A commit that is refused part way, by a page quota for \
-     one, does that with `PRAGMA journal_mode=OFF`. What was written is lost; keep the journal \
-     where a write can be refused";
+const CUT_SHORT: &str = "the header of this database counts more pages than it has, so nothing \
+     could open a snapshot of it. If a commit was refused part way with `PRAGMA \
+     journal_mode=OFF`, by a page quota for one, what was written is lost: keep the journal where \
+     a write can be refused. If the count was wrong in the image already, and `ROLLBACK TO` took \
+     back the first write of a transaction that a `SAVEPOINT` began, `VACUUM` on the same \
+     connection puts it right: on that of a fork now, on that of a call or a transaction only \
+     before it ends. A transaction that `BEGIN` began does not do that";
 
 /// An image that ends inside its last page, and the file a connection gets
 /// for it. See [`to_open`].
@@ -937,7 +940,8 @@ struct PartImage {
 ///
 /// That also keeps two things apart in [`frozen`]. A file that is shorter than
 /// its header says when a connection is done with it was never so from the
-/// start: something was not written.
+/// start: something was not written, or SQLite now goes by a count that was
+/// wrong before and that it did not go by.
 fn to_open(table: PageTable) -> (PageTable, Option<Box<PartImage>>) {
     match with_last_page_whole(&table) {
         Some(opened) => (opened.clone(), Some(Box::new(PartImage { image: table, opened }))),
@@ -2606,7 +2610,7 @@ impl Fork {
     ///
     /// Fails with [`Error::InvalidImage`] too, when the header of the
     /// database shows that nothing could open the snapshot. The fork itself
-    /// then reads nothing either. Four things are known to leave it so:
+    /// then reads nothing either. Five things are known to leave it so:
     ///
     /// - A transaction that is rolled back after `PRAGMA journal_mode=OFF`,
     ///   in a database nothing was written to before, when it was larger than
@@ -2623,6 +2627,14 @@ impl Fork {
     ///   quota refuses writes, and a fork has none: this is known of
     ///   [`Snapshot::apply`] and of a transaction that was handed out, and
     ///   what they wrote is lost.
+    /// - An image whose header counts too many pages, where SQLite did not go
+    ///   by the count because it was not written with the last change. A
+    ///   write puts it right. If that write is the first of a transaction
+    ///   that a `SAVEPOINT` began, and `ROLLBACK TO` that savepoint takes it
+    ///   back, the wrong count is there again, and the commit makes it one
+    ///   that SQLite goes by. It does the same to a file on a disk. `VACUUM`
+    ///   on the same fork puts the count right and keeps the rows, and a
+    ///   transaction that `BEGIN` began has no such end.
     ///
     /// **Other damage of `journal_mode=OFF` is not noticed.** SQLite does
     /// not say what is in a database after a rollback without a journal, of

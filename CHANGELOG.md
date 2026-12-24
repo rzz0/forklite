@@ -182,14 +182,16 @@ moving to a new major version of `rusqlite` counts as a breaking change.
   snapshot. `Fork::snapshot`, `Fork::into_snapshot` and `Fork::fork` fail with
   `Error::InvalidImage`, whose text says what to do, and so does an `apply`
   whose closure ended its transaction and left such a database. They used to
-  succeed, and the first read of the snapshot failed. Four things are known to
+  succeed, and the first read of the snapshot failed. Five things are known to
   leave a database so: a rollback with `PRAGMA journal_mode=OFF` where nothing
   was written before; a commit that a page quota refused part way, in the same
-  mode; `PRAGMA journal_mode=WAL` in the exclusive locking mode; and the backup
-  API with a source in WAL mode. A program that only exported the snapshot of
-  such a copy, for stock SQLite to read, has to take the source out of WAL mode
-  first. Other damage that a missing journal does is still not noticed: see
-  `Fork::snapshot`.
+  mode; in an image whose header had a wrong count that SQLite did not go by, a
+  `ROLLBACK TO` the savepoint that began the transaction, after which SQLite
+  goes by it; `PRAGMA journal_mode=WAL` in the exclusive locking mode; and the
+  backup API with a source in WAL mode. A program that only exported the
+  snapshot of such a copy, for stock SQLite to read, has to take the source out
+  of WAL mode first. Other damage that a missing journal does is still not
+  noticed: see `Fork::snapshot`.
 - An imported image that ends inside its last page, and whose header has no
   length SQLite goes by, as that of an old file, can be exported and imported
   again after a write. The write gives the header a length, and the snapshot
