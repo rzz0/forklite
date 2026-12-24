@@ -30,7 +30,8 @@ create_exception!(
     forklite,
     InvalidImageError,
     Error,
-    "The bytes are not a database this package can load."
+    "The bytes are not a database this package can load: those of an image, or those \
+     a fork or a script left where a snapshot was to be made of them."
 );
 
 create_exception!(

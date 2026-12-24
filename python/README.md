@@ -89,7 +89,7 @@ tuples; `query_dicts` gives dicts keyed by column name.
 
 Every error the package raises is a `forklite.Error`: `SqliteError` for what
 SQLite reports, `InvalidImageError` for bytes that are not a database it can
-load, `ClosedError` for a transaction that has ended or a fork that is closed,
+load, or that a fork left where a snapshot was asked for, `ClosedError` for a transaction that has ended or a fork that is closed,
 `TransactionOpenError` for a snapshot asked of a fork whose SQL has a
 transaction open, `LimitError` for a statement that returns more than its
 database hands over, or a diff that has more. Parameters that do not fit the statement raise `ValueError`
@@ -188,6 +188,15 @@ A `Fork` is the way out of both. Its connection is its own, so its SQL is
 under no policy and what it returns has no limit; the snapshots taken of it
 are held like any other. Use it for the SQL the program wrote itself: a
 `PRAGMA`, a `VACUUM`, an integrity check.
+
+Leave `PRAGMA journal_mode` of a fork as it is. A fork keeps its journal in
+memory and has no file for one. With `OFF` there is none, and a `ROLLBACK`, or a
+statement that fails, leaves what SQLite calls undefined. In a new database the
+header can be missing then, and `snapshot()` raises `InvalidImageError`: discard
+the fork. In a database with content the damage is not noticed, and
+`PRAGMA integrity_check` can say `ok` of it. With `locking_mode=EXCLUSIVE` and
+`WAL` the fork reads nothing any more, and `snapshot()` raises the same error
+until `PRAGMA journal_mode=MEMORY` takes the fork back, with its rows.
 
 A policy says what a statement may do. It does not bound how long one runs
 or how many pages it fills: the next two sections do.

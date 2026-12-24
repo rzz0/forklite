@@ -754,7 +754,9 @@ pub enum Error {
     Sqlite(rusqlite::Error),
     /// The fork has a write transaction in progress.
     TransactionOpen,
-    /// The bytes are not a database this crate can load.
+    /// The bytes are not a database this crate can load: those of an image
+    /// that is imported, or those a [`Fork`] or a call holds when a snapshot
+    /// is to be made of them. The text says what is wrong, and what to do.
     InvalidImage(&'static str),
     /// The database would exceed the maximum size of 512 GiB.
     TooLarge,
@@ -780,7 +782,8 @@ pub enum Error {
     ///
     /// To load an image, use [`Db::import_bytes`]. To copy a database into
     /// a fork, use SQLite's backup API with the fork's connection as the
-    /// destination: it writes through the fork.
+    /// destination: it writes through the fork. The source must not be in
+    /// WAL mode, which the copy would be in as well.
     MainReplaced,
 }
 
@@ -885,6 +888,48 @@ fn length_in_header(image: &[u8]) -> Option<u64> {
     u64::from(page).checked_mul(u64::from(pages))
 }
 
+/// Whether the header of a database puts it in WAL mode. SQLite then reads it
+/// with a log and shared memory beside it, and a file of the library's VFS
+/// has neither.
+fn is_wal(header: &[u8]) -> bool {
+    header[18] == WAL_FORMAT || header[19] == WAL_FORMAT
+}
+
+/// What [`frozen`] says of a file that has bytes and no header.
+const NO_HEADER: &str = "SQLite left no header in this database, so nothing could open a snapshot \
+     of it. A rollback with `PRAGMA journal_mode=OFF` does that. Discard the fork, and roll back \
+     only where there is a journal";
+
+/// What [`frozen`] says of a file whose header says WAL mode.
+const LEFT_IN_WAL: &str = "this database was put in WAL mode, in which nothing could open a \
+     snapshot of it. If a pragma did that, `PRAGMA journal_mode=MEMORY` on the same fork takes it \
+     back. If the backup API copied it from a database in WAL mode, run `PRAGMA \
+     journal_mode=DELETE` on that one and copy it into a new fork";
+
+/// What `file` holds, to make a snapshot of. Every version that SQLite wrote
+/// comes through here before anyone is given it.
+///
+/// Fails when the header shows that SQLite could not open the snapshot. It
+/// is looked at as [`check_image`] looks at that of an image. A header that
+/// is sound is no promise about the pages after it: a rollback without a
+/// journal can leave any of them as the transaction wrote them.
+fn frozen(file: &ForkFile) -> Result<PageTable, Error> {
+    let table = file.table.lock().clone();
+    // Nothing was written yet, so there is no header to look at.
+    if table.size() == 0 {
+        return Ok(table);
+    }
+    let mut header = [0; 20];
+    table.read_at(0, &mut header);
+    if !header.starts_with(SQLITE_MAGIC) {
+        return Err(Error::InvalidImage(NO_HEADER));
+    }
+    if is_wal(&header) {
+        return Err(Error::InvalidImage(LEFT_IN_WAL));
+    }
+    Ok(table)
+}
+
 /// Refuses what no import takes, as [`Db::import_bytes`] describes it. No
 /// bytes at all are an empty database.
 fn check_image(image: &[u8]) -> Result<(), Error> {
@@ -894,7 +939,7 @@ fn check_image(image: &[u8]) -> Result<(), Error> {
     if image.len() < 100 || &image[..16] != SQLITE_MAGIC {
         return Err(Error::InvalidImage("not a SQLite database file"));
     }
-    if image[18] == WAL_FORMAT || image[19] == WAL_FORMAT {
+    if is_wal(image) {
         return Err(Error::InvalidImage(
             "database is in WAL mode; run `PRAGMA journal_mode=DELETE` on it first",
         ));
@@ -1067,7 +1112,7 @@ impl Lease {
         if self.conn.transaction_state(None::<&str>)? == TransactionState::Write {
             return Err(Error::TransactionOpen);
         }
-        let mut table = self.file.table.lock().clone();
+        let mut table = frozen(&self.file)?;
         let (cookie, counter) = cookie_and_counter(&table);
         let identity = shared.opts.experiment().schema_identity;
         debug_assert_eq!(self.schema_id, Some(base));
@@ -1704,7 +1749,8 @@ impl Snapshot {
     ///
     /// The connection may be a reused one. `f` must not change connection
     /// settings (pragmas, registered functions); use [`Snapshot::fork`] for
-    /// that.
+    /// that. If it does, and leaves a database that nothing could open, the
+    /// call fails as [`Fork::snapshot`] does, with [`Error::InvalidImage`].
     pub fn apply<T>(
         &self,
         f: impl FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<T>,
@@ -2174,8 +2220,7 @@ impl Snapshot {
     ///
     /// Fails with [`Error::InvalidImage`] when the header gives a size that
     /// is none SQLite takes, and SQLite then reads nothing from the
-    /// database. A damaged image that was imported can have such a header,
-    /// and so can a fork that rolled back with `PRAGMA journal_mode=OFF`.
+    /// database. A damaged image that was imported can have such a header.
     ///
     /// Not part of the stable API.
     #[doc(hidden)]
@@ -2451,7 +2496,7 @@ impl Fork {
     /// the connection then reads and writes that one, and
     /// [`Fork::snapshot`] fails with [`Error::MainReplaced`]. The backup
     /// API, with this connection as the destination, copies a database into
-    /// the fork.
+    /// the fork, if that database is not in WAL mode.
     pub fn conn_mut(&mut self) -> &mut Connection {
         &mut self.conn
     }
@@ -2459,6 +2504,28 @@ impl Fork {
     /// Freezes the committed state of this fork. Fails while a write
     /// transaction is in progress, and when the `main` database of the
     /// connection is no longer the fork ([`Error::MainReplaced`]).
+    ///
+    /// Fails with [`Error::InvalidImage`] too, when the header of the
+    /// database shows that nothing could open the snapshot. The fork itself
+    /// then reads nothing either. Three things are known to leave it so:
+    ///
+    /// - A transaction that is rolled back after `PRAGMA journal_mode=OFF`,
+    ///   in a database nothing was written to before, when it was larger than
+    ///   the page cache. Discard the fork.
+    /// - `PRAGMA journal_mode=WAL` after `PRAGMA locking_mode=EXCLUSIVE`.
+    ///   `PRAGMA journal_mode=MEMORY` on the same fork takes it back, with
+    ///   its rows. `DELETE` fails: it wants a file for the journal, and a
+    ///   fork has none.
+    /// - The backup API with a source in WAL mode, which copies the mode as
+    ///   well. No journal mode set on the fork takes that back. Run `PRAGMA
+    ///   journal_mode=DELETE` on the source and copy it into a new fork.
+    ///
+    /// **Other damage of `journal_mode=OFF` is not noticed.** SQLite does
+    /// not say what is in a database after a rollback without a journal, of
+    /// a transaction or of one statement that failed. Where the database had
+    /// content its header stays sound, and the snapshot is made with some of
+    /// what was rolled back in it, or with damaged tables. `PRAGMA
+    /// integrity_check` can say `ok` of such a database.
     ///
     /// O(1), but for a look at the schema: a fork that does not know yet
     /// whether its schema has a virtual table reads the rows of
@@ -2480,7 +2547,7 @@ impl Fork {
         {
             return Err(Error::TransactionOpen);
         }
-        let mut table = self.file.table.lock().clone();
+        let mut table = frozen(&self.file)?;
         let (known_cookie, mut schema_id) = self.schema.get();
         let cookie = schema_cookie(&table);
         let identity = opts.experiment().schema_identity;
