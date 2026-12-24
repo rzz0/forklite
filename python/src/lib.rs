@@ -49,6 +49,7 @@ mod counts;
 mod diff;
 mod fail;
 mod fork;
+mod mark;
 mod sql;
 mod transaction;
 mod values;
@@ -69,6 +70,7 @@ use crate::diff::{
 };
 use crate::fail::{Fail, back, through};
 use crate::fork::Fork;
+use crate::mark::Mark;
 use crate::sql::{Limits, Sql};
 use crate::transaction::Transaction;
 use crate::values::{Table, to_many, to_params};
@@ -766,6 +768,12 @@ impl Snapshot {
         py.detach(|| snapshot.pages_not_shared_with(other))
     }
 
+    /// For `forklite.env`, and no part of the API: a mark of the version this
+    /// is, which does not keep it. Two are equal where `same_as` is true.
+    fn _mark(&self) -> Mark {
+        Mark(self.snapshot.mark())
+    }
+
     fn __repr__(&self) -> String {
         format!("<forklite.Snapshot, {} pages of 4 KiB>", self.snapshot.page_count())
     }
@@ -778,6 +786,7 @@ fn _forklite(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Transaction>()?;
     m.add_class::<Fork>()?;
     m.add_class::<counts::Counts>()?;
+    m.add_class::<Mark>()?;
     m.add_class::<Diff>()?;
     m.add_class::<TableDiff>()?;
     m.add_class::<DiffRow>()?;
