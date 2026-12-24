@@ -71,6 +71,11 @@ def ran(marker, tmp_path, monkeypatch, **names):
     )
     stock.close()
     monkeypatch.chdir(tmp_path)
+    run_to_its_end(code, names)
+    return names
+
+
+def run_to_its_end(code, names):
     errors = []
 
     def run():
@@ -88,7 +93,6 @@ def ran(marker, tmp_path, monkeypatch, **names):
     if errors:
         raise errors[0]
     assert not thread.is_alive(), "the example did not end"
-    return names
 
 
 @pytest.fixture
@@ -786,6 +790,182 @@ def test_every_example_of_a_property_starts_at_the_base(tmp_path, monkeypatch, s
     exec(code.replace("WHERE id = ?", last), names)
     with pytest.raises(AssertionError):
         names["Users"]().delete_in_either_order(2, 3)
+
+
+def orders_after(path, actions):
+    """What a stock database has when the actions of the path were done to the
+    base of the search: its dump, its orders and those that break the rule."""
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.executescript(
+            "CREATE TABLE orders"
+            "(id INTEGER PRIMARY KEY, shipped INT DEFAULT 0, cancelled INT DEFAULT 0);"
+            "INSERT INTO orders DEFAULT VALUES;"
+        )
+        for name in path:
+            conn.execute(actions[name])
+        conn.commit()
+        orders = conn.execute("SELECT * FROM orders ORDER BY id").fetchall()
+        broken = [id for id, shipped, cancelled in orders if shipped and cancelled]
+        return list(conn.iterdump()), orders, broken
+
+
+def broken_paths(actions, depth):
+    """The paths a stock database breaks the rule at the end of, and not
+    before. The shortest come first."""
+    paths, found = [()], []
+    for _ in range(depth):
+        paths = [(*path, name) for path in paths for name in actions]
+        found += [path for path in paths if orders_after(path, actions)[2]]
+        paths = [path for path in paths if path not in found]
+    return found
+
+
+def alive():
+    """The pages, the nodes of their trees and the forks of the process."""
+    gc.collect()
+    stats = forklite.Database(pool_size=0).stats()
+    return stats["live_pages"], stats["live_nodes"], stats["live_forks"]
+
+
+def test_every_node_of_a_search_is_what_its_path_makes(tmp_path, swept):
+    search, shortest = example("a-search-on-forks").split("shortest = ")
+    deep = "range(3)"
+    assert search.count(deep) == 1
+    empty, base_alone = alive(), None
+    for depth in range(4):
+        names = {}
+        exec(search.replace(deep, f"range({depth})"), names)
+        base, actions, level = names["base"], names["actions"], names["level"]
+        assert list(actions) == ["order", "ship", "cancel"]
+        # Every node there is at this depth, and no two for one path.
+        assert len(dict(level)) == len(level) == [1, 3, 8, 21][depth]
+        for path, node in level:
+            assert len(path) == depth
+            stock, _, broken = orders_after(path, actions)
+            assert dump_of(node, tmp_path / "node.db") == stock and not broken, path
+        assert names["found"] == broken_paths(actions, depth)
+        assert dump_of(base, tmp_path / "node.db") == orders_after((), actions)[0]
+        # Without the nodes the counts are those of the base alone, and without
+        # that they are where they began.
+        with_the_nodes = alive()
+        database = names["database"]
+        names.clear()
+        level.clear()
+        node = None
+        # At depth 0 there is no other node.
+        base_alone = base_alone or with_the_nodes
+        assert alive() == base_alone != empty
+        assert depth == 0 or with_the_nodes > base_alone
+        assert database.stats()["live_pages"] == base_alone[0]
+        database = base = None
+        assert alive() == empty
+    assert ast.literal_eval(shortest.split("#")[1].strip()) == broken_paths(actions, 3)[0]
+
+
+def test_a_search_on_episodes_finds_the_same(tmp_path, monkeypatch, swept):
+    names, nodes = {}, []
+    exec(example("a-search-on-forks"), names)
+    assert names["shortest"] == ("ship", "cancel")
+    sql = forklite.env.Episode.sql
+
+    def watched(episode, statement, params=None):
+        before = episode.checkpoint()
+        rows = sql(episode, statement, params)
+        if statement in names["actions"].values():
+            nodes.append((before, statement, episode.checkpoint()))
+        return rows
+
+    code = example("a-search-on-episodes")
+    with monkeypatch.context() as patched:
+        patched.setattr(forklite.env.Episode, "sql", watched)
+        run_to_its_end(code, names)
+    actions, env = names["actions"], names["env"]
+    assert sorted(names["found_too"]) == sorted(names["found"]) == sorted(broken_paths(actions, 3))
+    # Each node is what the same statement makes of its parent in a stock
+    # database: 3 and 9 and the children of the 8 of these that hold the rule.
+    assert len(nodes) == 3 + 9 + 24
+    for before, statement, after in nodes:
+        before.save(tmp_path / "stock.db")
+        with closing(sqlite3.connect(tmp_path / "stock.db")) as conn, conn:
+            conn.execute(statement)
+            assert dump_of(after, tmp_path / "node.db") == list(conn.iterdump())
+    assert dump_of(env.base, tmp_path / "node.db") == orders_after((), actions)[0]
+    assert names["start"].checkpoint().same_as(env.base)
+    # The policy refused to drop the table, which left the episode where it was.
+    with pytest.raises(forklite.SqliteError, match="not authorized"):
+        env.episode().sql(names["proposed"]["drop"])
+
+    # It keeps the nodes of a path for each thread, however many there are, and
+    # what the statement under way writes. A node has no more pages of its own
+    # than the database has.
+    assert said("no more than the nodes on the path each thread is on")
+    nodes.clear()
+    names["level"].clear()
+    del names["below"], names["walks"], before, after
+    gc.collect()
+    stats, held = env.database.stats, []
+    without = stats()["live_pages"]
+
+    def counted(episode, statement, params=None):
+        rows = sql(episode, statement, params)
+        held.append(stats()["live_pages"] - without)
+        return rows
+
+    deep = "len(path) < 3"
+    assert code.count(deep) == 1
+    with monkeypatch.context() as patched:
+        patched.setattr(forklite.env.Episode, "sql", counted)
+        walk = code[code.index("def walk") :].replace(deep, "len(path) < 6")
+        run_to_its_end(walk, names)
+    assert names["start"].checkpoint().page_count == 2
+    assert 0 < max(held) <= len(names["proposed"]) * (6 + 1) * 2 < len(held) / 10
+
+
+def test_children_of_one_node_are_made_on_threads(tmp_path, swept):
+    names = {}
+    exec(example("a-search-on-forks"), names)
+    base, child, actions = names["base"], names["child"], names["actions"]
+    paths = [(first, *second) for first in actions for second in [(), *zip(actions)]]
+    orders = {path: orders_after(path, actions)[1] for path in paths}
+    together = threading.Barrier(9, timeout=20)
+    made = [[] for _ in range(9)]
+
+    def work(me):
+        first = list(actions)[me % 3]
+        for _ in range(20):
+            together.wait()
+            node = child(base, actions[first])
+            made[me].append(((first,), node))
+            for second in actions:
+                made[me].append(((first, second), child(node, actions[second])))
+
+    threads = [threading.Thread(target=work, args=(me,), daemon=True) for me in range(9)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(60)
+    assert [len(nodes) for nodes in made] == [80] * 9
+    for path, node in (one for nodes in made for one in nodes):
+        assert node.query("SELECT * FROM orders ORDER BY id") == orders[path], path
+    assert dump_of(base, tmp_path / "node.db") == orders_after((), actions)[0]
+
+
+def test_what_a_search_can_know_of_two_nodes(swept):
+    names = {}
+    exec(example("a-search-on-forks"), names)
+    base, child, actions = names["base"], names["child"], names["actions"]
+    assert said("and `same_as` is false of the two nodes. A `diff` tells, and reads every table.")
+    cancelled = child(base, actions["cancel"])
+    one = child(child(cancelled, actions["order"]), actions["cancel"])
+    other = child(child(base, actions["order"]), actions["cancel"])
+    assert not one.same_as(other)
+    changes = one.diff_summary(other)
+    assert changes.is_empty and not changes.same_image and len(changes.tables) == 1
+    touched = "SELECT * FROM orders ORDER BY id"
+    assert len({tuple(node.query(touched)) for node in (one, other, cancelled)}) == 2
+    # There is no order to ship.
+    assert child(cancelled, actions["ship"]).same_as(cancelled)
+    assert not child(cancelled, actions["order"]).same_as(cancelled)
 
 
 def test_every_example_is_run():
