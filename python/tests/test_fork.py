@@ -137,6 +137,55 @@ def test_a_closed_fork_cannot_be_used_and_keeps_nothing(db):
     assert base.query(NAMES) == BASE
 
 
+def refused(make, words):
+    """Holds `make` to the error of a state no snapshot is made of: the class
+    an image has that cannot be loaded, and no code, for SQLite did not
+    report it."""
+    with pytest.raises(forklite.InvalidImageError, match=words) as error:
+        make()
+    assert type(error.value) is forklite.InvalidImageError
+    assert not hasattr(error.value, "code") and not hasattr(error.value, "extended_code")
+
+
+# More than a cache of five pages holds.
+MUCH = """
+CREATE TABLE t(v);
+WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 200)
+INSERT INTO t SELECT zeroblob(1000) FROM n;
+"""
+
+
+def test_a_fork_that_rolled_back_without_a_journal_gives_no_snapshot():
+    with forklite.Database(cache_pages=5).fork() as fork:
+        fork.executescript(f"PRAGMA journal_mode=OFF; BEGIN; {MUCH} ROLLBACK;")
+        refused(fork.snapshot, "journal_mode=OFF")
+        refused(fork.fork, "journal_mode=OFF")
+        with pytest.raises(forklite.SqliteError, match="not a database"):
+            fork.query("SELECT * FROM sqlite_schema")
+
+
+def test_a_fork_in_wal_mode_gives_a_snapshot_once_it_is_taken_out_of_it(db):
+    with db.head.fork() as fork:
+        fork.executescript("PRAGMA locking_mode=EXCLUSIVE; PRAGMA journal_mode=WAL;")
+        refused(fork.snapshot, "`PRAGMA journal_mode=MEMORY` on the same fork")
+        refused(fork.fork, "WAL mode")
+        fork.executescript("PRAGMA journal_mode=MEMORY; DELETE FROM users WHERE id = 1;")
+        after = fork.snapshot()
+    assert after.query(NAMES) == BASE[1:]
+    assert forklite.loads(after.to_bytes()).head.query(NAMES) == BASE[1:]
+
+
+def test_a_script_that_ends_its_transaction_in_wal_mode_gives_no_snapshot(db):
+    # Under every other policy the first word of it is refused.
+    db = forklite.loads(db.head.to_bytes(), policy="trusted")
+    script = "COMMIT; PRAGMA locking_mode=EXCLUSIVE; PRAGMA journal_mode=WAL; BEGIN;"
+    refused(lambda: db.head.executescript(script), "WAL mode")
+    transaction = db.head.begin()
+    transaction.executescript(script)
+    refused(transaction.commit, "WAL mode")
+    assert db.head.query(NAMES) == BASE
+
+
 def test_a_fork_of_a_fork_starts_from_what_was_committed(db):
     with db.fork() as fork:
         fork.execute("DELETE FROM users WHERE id = 1")

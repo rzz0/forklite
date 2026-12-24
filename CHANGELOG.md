@@ -177,6 +177,17 @@ moving to a new major version of `rusqlite` counts as a breaking change.
   SQLite reads the bytes a short file does not have as zeros: with a page
   missing the first query failed, and with a few bytes missing queries
   returned rows that were not the ones stored.
+- No snapshot is made any more of a database whose header shows that nothing
+  could open it. `Fork::snapshot`, `Fork::into_snapshot` and `Fork::fork` fail
+  with `Error::InvalidImage`, whose text says what to do, and so does an
+  `apply` whose closure ended its transaction and left such a database. They
+  used to succeed, and the first read of the snapshot failed. Three things
+  leave a fork so: a rollback with `PRAGMA journal_mode=OFF` in a database
+  nothing was written to before; `PRAGMA journal_mode=WAL` in the exclusive
+  locking mode; and the backup API with a source in WAL mode. A program that
+  only exported the snapshot of such a copy, for stock SQLite to read, has to
+  take the source out of WAL mode first. Other damage that a rollback without
+  a journal does is still not noticed: see `Fork::snapshot`.
 - `Snapshot::export_file` copies the database to the file 256 KiB at a time.
   It built the whole image in memory and then wrote it, so an export took as
   much memory again as the database has. The file is the same.

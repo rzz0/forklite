@@ -118,6 +118,12 @@ impl Fork {
     /// What the fork has committed, as a snapshot. The fork stays open and
     /// what it writes afterwards does not change the snapshot. Raises
     /// `TransactionOpenError` while the SQL has a transaction open.
+    ///
+    /// Raises `InvalidImageError` when nothing could open the snapshot,
+    /// which the SQL can bring about with `PRAGMA journal_mode`: `OFF` and a
+    /// rollback in a new database, or `WAL` in the exclusive locking mode.
+    /// The message says what to do. A rollback with `journal_mode=OFF` can
+    /// also damage a database that has content, and that is not noticed.
     fn snapshot(&self, py: Python<'_>) -> PyResult<Snapshot> {
         let snapshot = self.with(py, |fork| Ok(fork.snapshot()?))?;
         Ok(Snapshot { snapshot, home: self.home.clone() })

@@ -64,7 +64,8 @@ tree. An imported file, or `PRAGMA page_size` and a `VACUUM` on a fork, can
 bring another size: the tree keeps the bytes in pages of 4 KiB all the same.
 Locks are tracked in memory. There is no journal file and no WAL:
 connections run with `journal_mode=MEMORY`, `synchronous=OFF` and
-`temp_store=MEMORY`.
+`temp_store=MEMORY`. A fork may set another journal mode, and what that can do
+to its snapshots is under "Db, Snapshot, Fork" below.
 
 A pooled connection of a database with a page quota is the exception on two
 counts: it is opened on a VFS of its own, a copy of this one registered
@@ -86,7 +87,37 @@ why.
   Existing snapshots and forks keep their own roots, so no connection ever
   sees a root change underneath it.
 
-Both take a snapshot of another `Db` of the process too. The head is then that
+A state is frozen in one function, `frozen` in `db.rs`, for a fork, for `apply`
+and for a transaction from `begin`. It reads the first bytes of the file and
+fails with `Error::InvalidImage` where they show that SQLite could not open the
+snapshot: there are bytes and no header, or the header says WAL mode. An import
+refuses the same two. Every other call that gives a snapshot gives one that was
+there already. What leaves a file so, each seen by program, at pages of 512,
+4096 and 65,536 bytes for the first two:
+
+| What was done | What is in the file | What the fork is good for then |
+|---|---|---|
+| `journal_mode=OFF`, and in a database nothing was written to a transaction is rolled back after some of its pages went from the cache to the file | Those pages. The first one, which has the header, was not among them, so its place is zeros | Nothing: every statement fails with `SQLITE_NOTADB`, a change of the journal mode too |
+| `locking_mode=EXCLUSIVE`, then `journal_mode=WAL`. SQLite takes the mode because an exclusive lock needs no shared memory, and finds at the next statement that it can open no log | The whole database, with WAL mode in the header | `journal_mode=MEMORY` or `OFF` takes it back with its rows. `DELETE`, `TRUNCATE` and `PERSIST` fail with `SQLITE_CANTOPEN`, because they want a file for the journal of that very change |
+| The backup API into a fork, from a source in WAL mode | The same | No change of the journal mode helps: the connection is not in WAL mode as far as it knows, and cannot read the header that says so |
+
+The state is refused where it is frozen and not where it comes about. A fork is
+the caller's own connection, `journal_mode=OFF` is of use on one that only
+commits, and an authorizer that refused the pragmas would be one the caller can
+replace; none of that would stop a copy by the backup API either. To write
+"not WAL" into the header of the snapshot was the other way for the last two
+rows. The fork itself would still read nothing, and nobody would be told.
+
+**What this does not notice.** SQLite documents what a rollback without a
+journal leaves as undefined, and that is a `ROLLBACK` or one statement that
+fails. In a database that had content the header is sound afterwards. Of 2,000
+rows, an `INSERT` that was rolled back left 34 of its own and `PRAGMA
+integrity_check` said `ok`; an `UPDATE` left most rows changed and the table
+damaged. Such a snapshot is made. To look for the damage would take a reading of
+the whole database, and would not find the first of the two.
+
+Both `promote` and `compare_and_promote` take a snapshot of another `Db` of the
+process too. The head is then that
 version, with the same pages, and it is a snapshot of the database that
 promoted:
 

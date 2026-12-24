@@ -735,8 +735,7 @@ impl Snapshot {
     ///
     /// Raises `InvalidImageError` when the header of the database gives a
     /// size that is none SQLite takes. A damaged file that was loaded can
-    /// have such a header, and so can a fork that rolled back with `PRAGMA
-    /// journal_mode=OFF`.
+    /// have such a header.
     #[getter]
     fn sqlite_page_size(&self) -> PyResult<Option<u32>> {
         Ok(self.snapshot.sqlite_page_size().map_err(Fail::Lib)?)

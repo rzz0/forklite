@@ -17,7 +17,7 @@ use forklite::rusqlite::limits::Limit;
 use forklite::rusqlite::types::Value;
 use forklite::rusqlite::{self, Connection};
 use forklite::{
-    ConnectHook, Db, Diff, DiffCoverage, DiffPreview, DiffRow, Error, NotCompared, Options,
+    ConnectHook, Db, Diff, DiffCoverage, DiffPreview, DiffRow, Error, Fork, NotCompared, Options,
     PreviewLimits, SchemaRow, Snapshot, TableClass, TableSummary,
 };
 
@@ -1692,26 +1692,157 @@ fn a_page_size_sqlite_does_not_take_is_an_error_and_not_an_absence() -> Result<(
     Ok(())
 }
 
-/// The same error with no import. With its journal off SQLite has nothing
-/// to undo a transaction with, and leaves in the file the pages that went
-/// there when the cache was full. The first page was not one of them.
+/// What a refusal to make a snapshot says, which is what no import takes.
+fn no_snapshot<T>(made: Result<T, Error>) -> &'static str {
+    match made {
+        Err(Error::InvalidImage(why)) => why,
+        Err(other) => panic!("another error: {other}"),
+        Ok(_) => panic!("a snapshot was made"),
+    }
+}
+
+/// The code SQLite gives a statement that reads the schema, if it fails.
+fn cannot_read(conn: &Connection) -> Option<rusqlite::ErrorCode> {
+    conn.query_row("SELECT COUNT(*) FROM sqlite_schema", [], |_| Ok(()))
+        .err()
+        .and_then(|error| error.sqlite_error_code())
+}
+
+/// A few rows in a table `t`, more than a cache of five pages holds.
+const MORE_THAN_THE_CACHE: &str = "CREATE TABLE t(v);
+     WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 200)
+     INSERT INTO t SELECT zeroblob(1000) FROM n;";
+
+/// With its journal off SQLite has nothing to undo a transaction with, and
+/// leaves in the file the pages that went there when the cache was full. The
+/// first page, with the header, was not one of them.
 #[test]
-fn a_rollback_with_no_journal_can_leave_a_header_with_no_page_size() -> Result<(), Error> {
-    let fork = Db::new(Options { cache_pages: 5, ..Options::default() })?.fork()?;
-    fork.conn().execute_batch(
-        "PRAGMA journal_mode=OFF;
-         BEGIN;
-         CREATE TABLE t(v);
-         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 200)
-         INSERT INTO t SELECT zeroblob(1000) FROM n;
-         ROLLBACK;",
-    )?;
-    let left = fork.snapshot()?;
-    assert!(left.size_bytes() > 4096, "{} bytes", left.size_bytes());
-    assert_eq!(left.export_bytes()[..100], [0; 100]);
-    assert!(matches!(left.sqlite_page_size(), Err(Error::InvalidImage(_))));
-    // SQLite finds no database there either.
-    assert!(left.fork().is_err() && left.apply(|_| Ok(())).is_err());
+fn a_fork_a_rollback_left_with_no_header_is_not_frozen() -> Result<(), Error> {
+    let db = Db::new(Options { cache_pages: 5, ..Options::default() })?;
+    for page_size in [512, 4096, 65_536] {
+        let begun = |journal: &str| -> Result<Fork, Error> {
+            let fork = db.fork()?;
+            fork.conn().execute_batch(&format!(
+                "PRAGMA page_size={page_size}; PRAGMA journal_mode={journal};
+                 BEGIN; {MORE_THAN_THE_CACHE}"
+            ))?;
+            Ok(fork)
+        };
+        let fork = begun("OFF")?;
+        fork.conn().execute_batch("ROLLBACK")?;
+        assert!(fork.stats().total_pages > 0, "nothing had left the cache");
+        assert!(no_snapshot(fork.snapshot()).contains("journal_mode=OFF"));
+        assert!(no_snapshot(fork.fork()).contains("journal_mode=OFF"));
+        // SQLite finds no database there either, and a journal set now does
+        // not bring one back.
+        assert_eq!(cannot_read(fork.conn()), Some(rusqlite::ErrorCode::NotADatabase));
+        assert!(fork.conn().execute_batch("PRAGMA journal_mode=MEMORY").is_err());
+        assert!(no_snapshot(fork.into_snapshot()).contains("Discard the fork"));
+
+        // It is the rollback that does it, and that only without a journal.
+        let fork = begun("OFF")?;
+        fork.conn().execute_batch("COMMIT")?;
+        let kept = fork.snapshot()?;
+        kept.read(integrity_ok)?;
+        assert_eq!(kept.read(count)?, 200);
+        let fork = begun("MEMORY")?;
+        fork.conn().execute_batch("ROLLBACK")?;
+        assert_eq!(cannot_read(fork.snapshot()?.fork()?.conn()), None);
+    }
+    Ok(())
+}
+
+/// SQLite takes the mode where the lock is exclusive, for it then needs no
+/// shared memory, and finds out at the next statement that it has no log.
+#[test]
+fn a_fork_in_wal_mode_is_not_frozen_until_it_is_taken_out_of_it() -> Result<(), Error> {
+    const INTO_WAL: &str = "PRAGMA locking_mode=EXCLUSIVE; PRAGMA journal_mode=WAL;";
+    for page_size in [512, 4096, 65_536] {
+        let fork = Db::new(Options::default())?.fork()?;
+        fork.conn().execute_batch(&format!(
+            "PRAGMA page_size={page_size}; CREATE TABLE t(v); INSERT INTO t VALUES (7);"
+        ))?;
+        let before = fork.snapshot()?;
+        fork.conn().execute_batch(INTO_WAL)?;
+        assert!(no_snapshot(fork.snapshot()).contains("WAL mode"));
+        assert!(no_snapshot(fork.fork()).contains("WAL mode"));
+        assert_eq!(cannot_read(fork.conn()), Some(rusqlite::ErrorCode::CannotOpen));
+
+        // What the error says to do does it, and what one would try first
+        // does not.
+        assert!(fork.conn().execute_batch("PRAGMA journal_mode=DELETE").is_err());
+        assert!(no_snapshot(fork.snapshot()).contains("`PRAGMA journal_mode=MEMORY`"));
+        fork.conn().execute_batch("PRAGMA journal_mode=MEMORY")?;
+        assert_eq!(fork.snapshot()?.read(sum_v)?, 7);
+        fork.conn().execute_batch("INSERT INTO t VALUES (8)")?;
+        let after = fork.into_snapshot()?;
+        after.read(integrity_ok)?;
+        assert_eq!((before.read(sum_v)?, after.read(sum_v)?), (7, 15));
+        let again = Db::import_bytes(&after.export_bytes(), Options::default())?;
+        assert_eq!(again.head().read(sum_v)?, 15);
+    }
+    // A database nothing was written to gets its header from the mode.
+    let fork = Db::new(Options::default())?.fork()?;
+    fork.conn().execute_batch(INTO_WAL)?;
+    assert!(no_snapshot(fork.into_snapshot()).contains("WAL mode"));
+    Ok(())
+}
+
+/// The backup API copies the header with the rest, and with it the mode.
+#[test]
+fn a_copy_of_a_database_in_wal_mode_is_not_frozen() -> Result<(), Error> {
+    let scratch = ScratchDirectory::new("backup-of-wal");
+    let source = Connection::open(scratch.0.join("app.db"))?;
+    source
+        .execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE t(v); INSERT INTO t VALUES (7);")?;
+    let copied = || -> Result<Fork, Error> {
+        let mut fork = Db::new(Options::default())?.fork()?;
+        rusqlite::backup::Backup::new(&source, fork.conn_mut())?.step(-1)?;
+        Ok(fork)
+    };
+    let fork = copied()?;
+    assert!(no_snapshot(fork.snapshot()).contains("backup API"));
+    assert_eq!(cannot_read(fork.conn()), Some(rusqlite::ErrorCode::CannotOpen));
+    // Here no mode set on the fork helps: its connection never went into
+    // WAL mode, so there is nothing for it to leave.
+    for mode in ["MEMORY", "OFF", "DELETE"] {
+        fork.conn().execute_batch(&format!("PRAGMA journal_mode={mode}")).ok();
+        assert!(no_snapshot(fork.snapshot()).contains("on that one"), "{mode}");
+    }
+
+    source.execute_batch("PRAGMA journal_mode=DELETE")?;
+    assert_eq!(copied()?.into_snapshot()?.read(sum_v)?, 7);
+    Ok(())
+}
+
+/// A closure is not to do any of this, and one that ends the transaction it
+/// was given can.
+#[test]
+fn a_call_that_leaves_what_nothing_could_open_gives_no_snapshot() -> Result<(), Error> {
+    let off: ConnectHook = Arc::new(|conn| conn.execute_batch("PRAGMA journal_mode=OFF"));
+    let without_a_journal = Options { cache_pages: 5, on_connect: Some(off), ..Options::default() };
+    let rolled_back = format!("{MORE_THAN_THE_CACHE} ROLLBACK; BEGIN;");
+    let into_wal = "COMMIT; PRAGMA locking_mode=EXCLUSIVE; PRAGMA journal_mode=WAL; BEGIN;";
+    for (opts, sql, says) in [
+        (without_a_journal, rolled_back.as_str(), "journal_mode=OFF"),
+        (Options::default(), into_wal, "WAL mode"),
+    ] {
+        let db = Db::new(opts)?;
+        let base = db.head();
+        assert!(no_snapshot(base.apply(|tx| tx.execute_batch(sql))).contains(says));
+        let mut transaction = base.begin()?;
+        transaction.conn().expect("it is open").execute_batch(sql)?;
+        assert!(no_snapshot(transaction.commit()).contains(says));
+
+        // The calls after it have the version they ask for.
+        for _ in 0..3 {
+            let make = "CREATE TABLE t(v); INSERT INTO t VALUES (7);";
+            let ((), next) = base.apply(|tx| tx.execute_batch(make))?;
+            next.read(integrity_ok)?;
+            assert_eq!(next.read(sum_v)?, 7);
+            assert_eq!(base.read(|conn| Ok(cannot_read(conn)))?, None);
+        }
+    }
     Ok(())
 }
 
