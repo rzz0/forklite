@@ -808,6 +808,71 @@ the services it talked to are not.
   where the two files are equal. So `diff()` reads every table of both, and
   `pages_changed` of `stats()` counts all the pages of the state.
 
+### A database for each test
+
+Every test starts at one base, made once, and commits what it likes in a
+database of its own:
+
+<!-- example: a-fork-for-each-test -->
+```python
+import forklite
+
+base = forklite.load("app.db").head       # a snapshot, made once
+
+def test_rename():
+    with base.fork() as db:               # closed when the test ends
+        db.execute("UPDATE users SET name = 'Ada' WHERE id = 1")
+        after = db.snapshot()
+    (users,) = base.diff(after).tables
+    assert [row.values for row in users.updated] == [(1, "Ada")]
+```
+
+The same as fixtures of pytest, in a `conftest.py`:
+
+<!-- example: a-fork-from-a-fixture -->
+```python
+import pytest
+from forklite.env import Environment
+
+@pytest.fixture(scope="session")
+def env():
+    return Environment.load("app.db")     # env.base is the base
+
+@pytest.fixture
+def db(env):                              # for the SQL the test wrote
+    with env.base.fork() as fork:
+        yield fork
+
+@pytest.fixture
+def episode(env):                         # for SQL nobody read
+    return env.episode()
+```
+
+- **A fork or an episode.** On a fork a test commits, opens transactions and
+  sets pragmas, and nothing holds its SQL. An episode holds it to the policy
+  and the limits of the environment, and has `reset()`. An `Environment` has
+  none: ask it for another episode.
+- **A base made by SQL**, such as migrations, is the `snapshot()` of a
+  `forklite.Database().fork()` that ran it. The fixture `env` then returns
+  `Environment.loads(base.to_bytes())`.
+- **Before and after** are `base` and `db.snapshot()`, which raises
+  `TransactionOpenError` while a write transaction is open, also one that
+  changed nothing.
+- **No test sees what another did**, on one thread or on many.
+- **What a fork costs** is to open a connection and read the schema. It copies
+  no page, so it follows the schema and not the data: on one desktop 25 µs with
+  one table, of ten rows or of a million, and 0.3 ms with 200 tables.
+- **Not all is as in the application.** Foreign keys are enforced here, which
+  they are not in stock SQLite or in `sqlite3` unless asked. On a fork set
+  `PRAGMA foreign_keys` to what the application has; an episode always enforces
+  them. Functions and collations of the application cannot be added, and the
+  math functions, such as `sqrt()`, are not in this build. Code that opens its
+  own connection does not reach the fork: see
+  [below](#code-that-opens-its-own-sqlite3-connection).
+- **When not to use it**: if nothing under test commits, `BEGIN` and `ROLLBACK`
+  on one `sqlite3` connection do, and
+  [cost less](https://github.com/rzz0/forklite#when-not-to-use-it).
+
 ### Code that opens its own `sqlite3` connection
 
 Such code can start from a forklite state and be compared with it afterwards.

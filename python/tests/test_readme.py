@@ -6,6 +6,7 @@ for two to have the same, and for one to be run by no test here.
 """
 
 import ast
+import gc
 import hashlib
 import inspect
 import re
@@ -28,6 +29,9 @@ README = Path(__file__).resolve().parent.parent / "README.md"
 
 # The markers the tests of this run asked for.
 ASKED = set()
+
+# For the test that runs the fixtures of the README.
+pytest_plugins = "pytester"
 
 
 def examples():
@@ -82,6 +86,20 @@ def ran(marker, tmp_path, monkeypatch, **names):
         raise errors[0]
     assert not thread.is_alive(), "the example did not end"
     return names
+
+
+@pytest.fixture
+def swept():
+    """For a test that reads the counts of `stats()`, which are of the process:
+    what the tests before it left is gone, and does not go in the middle."""
+    gc.collect()
+
+
+def dump(snapshot):
+    """All that stock SQLite finds in the bytes of a snapshot, as SQL."""
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.deserialize(snapshot.to_bytes())
+        return list(conn.iterdump())
 
 
 def test_the_first_example_runs(tmp_path, monkeypatch):
@@ -412,6 +430,67 @@ def test_code_with_its_own_connection_is_compared_with_the_state_it_began_at(tmp
     assert changed() == ((), [], [((1,), (1, "Ada")), ((3,), (3, "Barbara"))])
 
 
+def test_a_fork_for_each_test(tmp_path, monkeypatch):
+    names = ran("a-fork-for-each-test", tmp_path, monkeypatch)
+    base = names["base"]
+    before = dump(base)
+    names["test_rename"]()
+    names["test_rename"]()
+    assert dump(base) == before
+
+
+def test_a_fork_from_a_fixture(pytester, monkeypatch, swept):
+    made = []
+    load = forklite.env.Environment.load
+
+    def loaded(path):
+        made.append(load(path))
+        return made[-1]
+
+    monkeypatch.setattr(forklite.env.Environment, "load", loaded)
+    with closing(sqlite3.connect(pytester.path / "app.db")) as stock:
+        stock.executescript(
+            "CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT);"
+            "INSERT INTO users VALUES (1, 'Augusta');"
+        )
+    pytester.makeconftest(example("a-fork-from-a-fixture"))
+    pytester.makepyfile(
+        """
+        import pytest
+
+        NAMES = "SELECT name FROM users"
+
+        @pytest.mark.parametrize("name", ["Ada", "Grace"])
+        @pytest.mark.parametrize("on", ["db", "episode"])
+        def test_writes_the_row_the_others_write(name, on, request):
+            held = request.getfixturevalue(on)
+            query, write = (held.query, held.execute) if on == "db" else (held.sql, held.sql)
+            assert query(NAMES) == [("Augusta",)]
+            write("UPDATE users SET name = ?", (name,))
+            assert query(NAMES) == [(name,)]
+
+        def test_fails(db):
+            db.executescript("BEGIN; DELETE FROM users;")
+            assert not db.query(NAMES) and False
+
+        def test_is_interrupted(db, env):
+            assert env.database.stats()["live_forks"] == 1
+            db.execute("DELETE FROM users")
+            raise KeyboardInterrupt
+
+        def test_is_not_reached(db):
+            pass
+        """
+    )
+    result = pytester.runpytest_inprocess("-p", "no:cacheprovider", no_reraise_ctrlc=True)
+    result.assert_outcomes(passed=4, failed=1)
+    assert result.ret == pytest.ExitCode.INTERRUPTED
+    # One base for them all, as it was, and no fork is left of any test.
+    (env,) = made
+    assert env.database.stats()["live_forks"] == 0
+    assert env.base.query("SELECT name FROM users") == [("Augusta",)]
+
+
 def test_every_example_is_run():
     # By the tests above, so this one says something in a run of the whole file.
     assert ASKED == set(examples()), "holds in a run of the whole file, and of no part of it"
@@ -724,3 +803,113 @@ def test_what_only_one_build_of_sqlite_has():
                 with pytest.raises(forklite.SqliteError):
                     before.diff(after)
             conn.execute("DROP TABLE k")
+
+
+def test_forks_of_one_base_on_threads_see_nothing_of_each_other(swept):
+    # A base made by SQL, as the text says, that outlives the fork.
+    database = forklite.Database()
+    with database.fork() as fork:
+        fork.executescript(STATE)
+        base = fork.snapshot()
+    counts = database.stats()
+    before = dump(base)
+    together = threading.Barrier(8, timeout=20)
+    ends = [None] * 8    # what each has at the end
+
+    def work(me):
+        with closing(sqlite3.connect(":memory:")) as twin, base.fork() as fork:
+            twin.executescript(STATE)
+            for step in range(12):
+                together.wait()
+                key = (me * step) % 3 + 1
+                for sql, values in (
+                    ("UPDATE item SET name = ? WHERE id = ?", (f"{me} at {step}", key)),
+                    ("INSERT INTO log VALUES (?)", (me,)),
+                    ("DELETE FROM price WHERE day = ?", (step - me,)),
+                ):
+                    fork.execute(sql, values)
+                    twin.execute(sql, values)
+                twin.commit()
+                assert dump(fork.snapshot()) == list(twin.iterdump())
+            together.wait()
+            ends[me] = dump(fork.snapshot())
+
+    threads = [threading.Thread(target=work, args=(me,), daemon=True) for me in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(60)
+    assert all(ends) and len({tuple(end) for end in ends}) == 8
+    assert dump(base) == before
+    gc.collect()
+    after = database.stats()
+    for name in ("live_pages", "live_nodes", "live_forks"):
+        assert after[name] == counts[name], name
+
+
+def test_what_a_fork_is_for_a_test(swept):
+    with forklite.Database().fork() as fork:
+        fork.executescript(
+            "CREATE TABLE p(id INTEGER PRIMARY KEY); CREATE TABLE c(p REFERENCES p(id));"
+        )
+        base = fork.snapshot()
+    # A base made by SQL is of a database of its own, so an environment is made
+    # of its bytes.
+    assert said("The fixture `env` then returns `Environment.loads(base.to_bytes())`.")
+    with pytest.raises(ValueError, match="another database"):
+        forklite.env.Environment(forklite.Database(), base)
+    env = forklite.env.Environment.loads(base.to_bytes())
+    assert env.base.to_bytes() == base.to_bytes()
+    orphan = "INSERT INTO c VALUES (1)"
+    # Foreign keys: enforced, but where a fork says otherwise.
+    with closing(sqlite3.connect(":memory:")) as stock:
+        stock.deserialize(base.to_bytes())
+        assert stock.execute(orphan).rowcount == 1
+    with pytest.raises(forklite.SqliteError, match="FOREIGN KEY"):
+        env.episode().sql(orphan)
+    with pytest.raises(forklite.SqliteError, match="not authorized"):
+        env.episode().sql("PRAGMA foreign_keys = OFF")
+    pages = env.database.stats()["live_pages"]
+    with env.base.fork() as fork:
+        # It copied no page.
+        assert env.database.stats()["live_pages"] == pages
+        with pytest.raises(forklite.SqliteError, match="FOREIGN KEY"):
+            fork.execute(orphan)
+        fork.execute("PRAGMA foreign_keys = OFF")
+        assert fork.execute(orphan) == 1
+        fork.execute("PRAGMA foreign_keys = ON")
+        with pytest.raises(forklite.SqliteError, match="FOREIGN KEY"):
+            fork.execute(orphan)
+        # The state after, when the transaction is over. One that only read is
+        # not in the way.
+        fork.execute("BEGIN")
+        assert fork.query("SELECT id FROM p") == []
+        assert fork.snapshot().query("SELECT id FROM p") == []
+        fork.execute("COMMIT")
+        assert said("while a write transaction is open, also one that changed nothing")
+        for begins in ("BEGIN IMMEDIATE", "BEGIN; UPDATE p SET id = 2 WHERE id = 1"):
+            fork.executescript(begins)
+            with pytest.raises(forklite.TransactionOpenError):
+                fork.snapshot()
+            fork.execute("COMMIT")
+            fork.snapshot()
+        fork.executescript("BEGIN; INSERT INTO p VALUES (1);")
+        with pytest.raises(forklite.TransactionOpenError):
+            fork.snapshot()
+        fork.execute("COMMIT")
+        assert fork.snapshot().query("SELECT id FROM p") == [(1,)]
+        with pytest.raises(forklite.SqliteError, match="no such function: sqrt"):
+            fork.query("SELECT sqrt(4)")
+    assert not hasattr(forklite.env.Environment, "reset")
+    for name in dir(forklite.Database) + dir(forklite.Fork):
+        assert "function" not in name and "collation" not in name
+
+    # A fork reads the schema: one that cannot be read stops it, and not `loads`.
+    with closing(sqlite3.connect(":memory:")) as stock:
+        stock.executescript(
+            "CREATE TABLE t(v); PRAGMA writable_schema = ON;"
+            "UPDATE sqlite_schema SET sql = 'CREATE TABLE t(v) LATER';"
+        )
+        unread = forklite.loads(stock.serialize()).head
+    with pytest.raises(forklite.SqliteError, match="malformed database schema"):
+        unread.fork()
