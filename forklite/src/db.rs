@@ -1729,6 +1729,35 @@ impl Snapshot {
     /// every pragma, or the function `typeof`, refuses the diff. One that
     /// answers `Ignore` can hide a difference, which is not detected.
     ///
+    /// Of two databases it is the hook of the one `diff` is called on that
+    /// runs, and never that of `other`. So it is for each call that compares,
+    /// and a diff and the one the other way round need not mirror each other:
+    ///
+    /// - A collation in the key of a table `WITHOUT ROWID` has the meaning it
+    ///   has in the first database. Where it has another in the second, the
+    ///   rows of that one may not be stored in the order they are looked up
+    ///   by. Even a row that both have can then be in the answer, and one key
+    ///   be both deleted and updated.
+    /// - A diff fails at a table `WITHOUT ROWID` when the first database lacks
+    ///   the collation of its key, or that of another column SQLite stores in
+    ///   it, unless the table is gone. It does not matter whether the second
+    ///   has the collation.
+    /// - The comparison itself uses the collation `BINARY` and the function
+    ///   `typeof`, and SQLite lets a hook replace both. With a `BINARY` that
+    ///   ignores case a diff misses that `'ROW'` became `'row'`, and is empty
+    ///   where nothing else differs. Nothing detects that.
+    /// - A function that a generated column, a `CHECK` or an index on an
+    ///   expression calls is not called, and neither database need have it.
+    ///   Where the first has one of that name that SQLite does not take there,
+    ///   such as one that is not deterministic for an index, the schema counts
+    ///   as malformed and the diff fails.
+    /// - What the hook writes to the database is in the first snapshot alone
+    ///   while the two are compared, and can be in the answer. That is so
+    ///   for two snapshots of one database too.
+    ///
+    /// Whether two snapshots go by one hook is in
+    /// [`DiffCoverage::same_on_connect`]. Nothing is refused where they do not.
+    ///
     /// What the first version does not do:
     ///
     /// - Tables are matched by name. A table that was renamed is one table
@@ -1743,11 +1772,13 @@ impl Snapshot {
     /// - Two snapshots whose text encodings differ (`PRAGMA encoding`) are
     ///   not compared: SQLite attaches no database of another encoding, and
     ///   the call fails with its error. Two snapshots of one [`Db`] can
-    ///   differ in this too. A database that has no table yet has no
-    ///   encoding, and each fork of it may choose one before it makes its
-    ///   first table. A snapshot with no table counts as UTF-8 when it is
-    ///   the one `diff` is called on, and as any encoding when it is
-    ///   `other`.
+    ///   differ in this too. A database has no encoding until something is
+    ///   made in its schema, a table or a view for one, and each fork of it may
+    ///   choose one before that. It stays when all of it is dropped. A
+    ///   snapshot in whose schema nothing was ever made counts as any encoding
+    ///   when it is `other`. When it is the one `diff` is called on it counts
+    ///   as UTF-8, or as what its hook sets with `PRAGMA encoding`. Two page
+    ///   sizes are no obstacle.
     /// - A table whose key and columns are more than 2000 together is not
     ///   compared: one with a rowid and 2000 columns, or one whose 1001
     ///   columns are all in its key. A row is given as both, SQLite gives a
@@ -1946,17 +1977,33 @@ impl Snapshot {
     /// the diff, and runs none of them: the cost follows the number of tables
     /// and not their size. It cannot say that a diff will not fail for what
     /// is in a row, such as text that is not UTF-8. The deadline is that of a
-    /// diff, and the call can be late as [`Snapshot::diff_summary`] can.
+    /// diff, and the call can be late as [`Snapshot::diff_summary`] can. Of
+    /// two text encodings there is no coverage: the call fails as a diff does.
     ///
     /// Two snapshots of one size that share every page are one image, and the
-    /// answer says so at once and lists nothing: that is full coverage.
+    /// answer says so at once and lists nothing: that is full coverage. In
+    /// every answer is whether the two go by one [`Options::on_connect`].
     ///
     /// Not part of the stable API.
     #[doc(hidden)]
     pub fn diff_coverage(&self, other: &Snapshot) -> Result<DiffCoverage, Error> {
         let clock = self.clock_with(other);
-        let coverage = self.beside(other, &clock, |conn| diff::cover(conn, &clock))?;
-        Ok(coverage.unwrap_or_else(|| DiffCoverage { same_image: true, ..DiffCoverage::default() }))
+        let same_on_connect = self.has_the_hook_of(other);
+        let coverage =
+            self.beside(other, &clock, |conn| diff::cover(conn, &clock, same_on_connect))?;
+        let one_image =
+            || DiffCoverage { same_image: true, same_on_connect, ..DiffCoverage::default() };
+        Ok(coverage.unwrap_or_else(one_image))
+    }
+
+    /// Whether the databases of the two have one `on_connect` or none. One
+    /// database has the hook it has, so it needs no case of its own.
+    fn has_the_hook_of(&self, other: &Snapshot) -> bool {
+        match (&self.shared.opts.on_connect, &other.shared.opts.on_connect) {
+            (Some(first), Some(second)) => Arc::ptr_eq(first, second),
+            (None, None) => true,
+            _ => false,
+        }
     }
 
     /// What `ask` answers on a connection of its own that has this snapshot
@@ -2868,7 +2915,7 @@ mod tests {
             };
             let both = (filled("a"), filled("b"));
             let (coverage, ran) =
-                instructions_of(&both, |conn| diff::cover(conn, &Clock::started(None)));
+                instructions_of(&both, |conn| diff::cover(conn, &Clock::started(None), true));
             assert_eq!(coverage.tables.len(), 2);
             assert!(coverage.tables.iter().all(|table| table.not_compared.is_none()));
             ran
@@ -2948,7 +2995,7 @@ mod tests {
             let clock = Clock::started(None);
             asked_after(both, leaves, |conn| {
                 let preview = diff::preview(conn, &clock, &PreviewLimits::default())?;
-                Ok((diff::summarize(conn, &clock)?, diff::cover(conn, &clock)?, preview))
+                Ok((diff::summarize(conn, &clock)?, diff::cover(conn, &clock, true)?, preview))
             })
             .map_err(|why| why.to_string())
         };
@@ -2983,6 +3030,71 @@ mod tests {
         let refused = under(&compared, no_function).unwrap_err();
         assert!(refused.contains("not authorized to use function: typeof"), "{refused}");
         assert_eq!(under(&all_new, no_function), Ok(all_new.0.diff(&all_new.1).unwrap()));
+    }
+
+    /// A diff calls no function of a schema, so it does not matter which of
+    /// two databases has one. That a function is there to be refused by SQLite
+    /// is what the first of the two alone can bring about.
+    #[test]
+    #[cfg_attr(miri, ignore = "calls into SQLite, which Miri cannot run")]
+    fn a_diff_needs_no_function_that_a_schema_calls() {
+        // Made with a function that every connection has, which the image
+        // then calls by a name that none has.
+        let calls_up = |rows: &str| {
+            let made = snapshot_of(&format!(
+                "CREATE TABLE t(id INTEGER PRIMARY KEY, v CHECK (abs(v) > 0),
+                                g AS (abs(v)), s AS (abs(v)) STORED);
+                 CREATE INDEX i ON t(abs(v));
+                 CREATE TABLE k(a, v CHECK (abs(v) > 0), g AS (abs(v)), PRIMARY KEY (a))
+                     WITHOUT ROWID;
+                 CREATE INDEX j ON k(abs(v));
+                 INSERT INTO t(id, v) VALUES {rows}; INSERT INTO k(a, v) SELECT id, v FROM t;"
+            ));
+            let mut image = made.export_bytes();
+            let mut renamed = 0;
+            for at in 0..image.len() - 4 {
+                if image[at..].starts_with(b"abs(") {
+                    image[at..at + 4].copy_from_slice(b"ups(");
+                    renamed += 1;
+                }
+            }
+            assert_eq!(renamed, 7);
+            image
+        };
+        let (one, two) = (calls_up("(1, 1), (2, 2)"), calls_up("(2, 3), (3, 3)"));
+        let has = |deterministic: bool| -> ConnectHook {
+            Arc::new(move |conn| {
+                let rc = raw::refuse_function(conn, c"ups", 1, deterministic, c"a diff called it");
+                assert_eq!(rc, ffi::SQLITE_OK);
+                Ok(())
+            })
+        };
+        let under = |image: &[u8], on_connect: Option<ConnectHook>| {
+            Db::import_bytes(image, Options { on_connect, ..Options::default() }).unwrap().head()
+        };
+        for (first, second) in [(&one, &two), (&two, &one)] {
+            let answers = |a, b| {
+                let (first, second) = (under(first, a), under(second, b));
+                let summary = first.diff_summary(&second)?;
+                let coverage = first.diff_coverage(&second)?.tables;
+                let preview = first.diff_preview(&second, &PreviewLimits::default())?;
+                Ok::<_, Error>((first.diff(&second)?, summary, coverage, preview))
+            };
+            let neither = answers(None, None).unwrap();
+            let lengths =
+                |t: &diff::TableDiff| (t.deleted.len(), t.inserted.len(), t.updated.len());
+            assert_eq!(neither.0.tables.iter().map(lengths).collect::<Vec<_>>(), [(1, 1, 1); 2]);
+            assert!(neither.2.iter().all(|table| table.not_compared.is_none()));
+            assert!(neither.3.finished);
+            for (a, b) in
+                [(Some(has(true)), None), (None, Some(has(true))), (None, Some(has(false)))]
+            {
+                assert_eq!(answers(a, b).unwrap(), neither);
+            }
+            // SQLite reads no schema with an index on what may change.
+            let malformed = answers(Some(has(false)), None).unwrap_err().to_string();
+            assert!(malformed.contains("non-deterministic functions prohibited"), "{malformed}");
+        }
     }
 
     /// Two snapshots can share every page and not be the same bytes: one

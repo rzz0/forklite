@@ -849,6 +849,19 @@ def test_snapshots_of_two_text_encodings_are_not_compared():
     for first, second in ((utf8, utf16), (utf16, utf8)):
         with pytest.raises(forklite.SqliteError, match="same text encoding"):
             first.diff(second)
+    # Where nothing was ever made in the schema there is no encoding yet, and
+    # SQLite takes the first of the two for UTF-8. A view is something.
+    empty = forklite.Database().head
+    with pytest.raises(forklite.SqliteError, match="same text encoding"):
+        empty.diff(utf16)
+    assert [row.name for row in utf16.diff(empty).schema_removed] == ["t"]
+    assert [row.name for row in empty.diff(utf8).schema_added] == ["t"]
+    with empty.fork() as fork:
+        fork.executescript("PRAGMA encoding = 'UTF-16le'; CREATE VIEW w AS SELECT 1")
+        view = fork.snapshot()
+    with pytest.raises(forklite.SqliteError, match="same text encoding"):
+        utf8.diff(view)
+    assert [row.name for row in utf16.diff(view).schema_added] == ["w"]
     # Two of one encoding, whichever it is, are compared.
     assert utf16.diff(utf16_too).is_empty
     changed = utf16_too.execute("UPDATE t SET v = '\u00e9t\u00e9'")
@@ -1352,6 +1365,32 @@ def test_a_diff_of_two_databases_is_held_to_the_smaller_of_their_limits():
     for a, b in ((one, other), (other, one)):
         with pytest.raises(forklite.LimitError):
             a.diff(b)
+
+
+def test_the_other_options_of_two_databases_do_not_change_a_diff():
+    # The key goes both ways, so SQLite sorts the rows, for which a statement
+    # needs more pages than the quota has.
+    first, second = two(
+        "CREATE TABLE t(a, b, v, PRIMARY KEY (a, b DESC)) WITHOUT ROWID;"
+        "INSERT INTO t VALUES (0, 0, 'x')",
+        "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 3000) "
+        "INSERT INTO t SELECT 1, n, printf('%.*c', 1000, 'x') FROM c",
+    )
+    others = {
+        "policy": "read_only",
+        "quota_pages": 1,
+        "cache_pages": 1,
+        "lookaside": False,
+        "pool_size": 0,
+    }
+    with pytest.raises(forklite.SqliteError, match="full"):
+        under(second, **others).query("SELECT a, b, v FROM t ORDER BY a, b")
+    for a, b in ((first, second), (second, first)):
+        whole = only_table(under(a).diff(under(b)))
+        assert len(whole.deleted) + len(whole.inserted) == 3000
+        for one, other in ((others, {}), ({}, others), (others, others)):
+            table = only_table(under(a, **one).diff(under(b, **other)))
+            assert (table.deleted, pairs(table.inserted)) == (whole.deleted, pairs(whole.inserted))
 
 
 def test_a_diff_has_the_limits_a_database_has_unless_it_is_opened_with_others():

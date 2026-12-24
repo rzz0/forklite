@@ -285,6 +285,22 @@ whole answer or none of it:
 - Of the snapshots of two databases the smaller of each limit holds, and
   `None` is no limit.
 
+The other options of two databases do not change the answer. The comparison is
+made on a connection of its own, with the `cache_pages` and the `lookaside` of
+the first, and neither the `policy` nor the `quota_pages` of either holds there.
+
+Nothing has to be asked about functions and collations either. This package has
+no way to add one, so every database has those of the SQLite that is compiled
+in. In the Rust crate a database can have its own, and a diff then goes by those
+of the first. The field `same_on_connect`, by which its `DiffCoverage` says
+whether two databases are set up by one hook, could only be true here, and is
+left out.
+
+Two page sizes are no obstacle, and two text encodings raise, as said above. A
+snapshot in whose schema nothing was ever made, no table and no view, has no
+encoding yet: as the second it is compared with one of any encoding, and as the
+first it counts as UTF-8.
+
 Two snapshots that share every page are found equal before any of this is
 asked. So a snapshot compared with itself gives an empty `Diff` with no time
 left, and also in a database of which every other diff is refused, such as

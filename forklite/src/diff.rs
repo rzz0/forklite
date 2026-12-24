@@ -440,6 +440,15 @@ pub struct DiffCoverage {
     /// connection, nor of the functions, collations and modules registered
     /// on one.
     pub same_image: bool,
+    /// The two go by one [`Options::on_connect`](crate::Options::on_connect):
+    /// they are of one database, or of two whose hooks are the same `Arc`, or
+    /// of two that have none. Two that are one image are asked the same.
+    ///
+    /// A diff goes by the hook of the first snapshot alone. False says that
+    /// nobody can tell whether the other hook does the same, and nothing more:
+    /// not that the two cannot be compared, and no call refuses them for it.
+    /// True is said of the hook, and not of what it does each time it runs.
+    pub same_on_connect: bool,
     /// Every table of either snapshot, by name, whether SQLite lists it or a
     /// row of the schema alone says so. `sqlite_schema` is none of them: its
     /// rows are [`Diff::schema_removed`] and
@@ -1732,8 +1741,13 @@ pub(crate) fn preview(
     Ok(DiffPreview { same_image: false, schema_removed, schema_added, tables, finished })
 }
 
-/// Says what [`compare`] looks at, and reads no row of a table for it.
-pub(crate) fn cover(conn: &Connection, clock: &Clock) -> rusqlite::Result<DiffCoverage> {
+/// Says what [`compare`] looks at, and reads no row of a table for it. The
+/// connection does not say whose `on_connect` ran on it, so the caller does.
+pub(crate) fn cover(
+    conn: &Connection,
+    clock: &Clock,
+    same_on_connect: bool,
+) -> rusqlite::Result<DiffCoverage> {
     let mut tables = Vec::new();
     each_table(conn, clock, &matched(conn)?, |table| {
         let why = match &table.asked {
@@ -1761,7 +1775,7 @@ pub(crate) fn cover(conn: &Connection, clock: &Clock) -> rusqlite::Result<DiffCo
         });
         Ok(())
     })?;
-    Ok(DiffCoverage { same_image: false, tables, outside: OUTSIDE })
+    Ok(DiffCoverage { same_image: false, same_on_connect, tables, outside: OUTSIDE })
 }
 
 #[cfg(test)]

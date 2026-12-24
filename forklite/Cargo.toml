@@ -40,7 +40,7 @@ disallowed_methods = "allow"
 # this entry out of the published crate, where schema_reuse is then skipped.
 forklite = { path = ".", features = ["experimental"] }
 proptest = { workspace = true }
-rusqlite = { workspace = true, features = ["serialize", "backup"] }
+rusqlite = { workspace = true, features = ["serialize", "backup", "collation"] }
 
 [[test]]
 name = "schema_reuse"
