@@ -270,6 +270,16 @@ print((
 """
 
 
+def test_the_record_example_gives_what_is_written_under_it(tmp_path, monkeypatch):
+    names = ran("record", tmp_path, monkeypatch)
+    written = re.findall(r"^(\w+) = \[.*\n# (\[.*\])$", example("record"), re.MULTILINE)
+    assert [name for name, _ in written] == ["moves", "states"]
+    for name, value in written:
+        assert names[name] == ast.literal_eval(value), name
+    event = names["record"].events[2]
+    assert event.has_params and event.ended == "done" and "Ada" not in repr(event)
+
+
 def test_a_state_kept_in_a_file_is_opened_by_another_process(tmp_path, monkeypatch):
     opens = example("open-a-state")
     kept = tmp_path / "state.db"
@@ -575,8 +585,7 @@ def test_the_readme_names_every_class_and_function():
     for name in forklite.env.__all__:
         assert f"`{name}`" in text, name
     # And every member of the classes of `forklite.env`.
-    env = forklite.env
-    for cls in (env.Environment, env.Episode, env.Keep, env.Outcome):
+    for cls in (getattr(forklite.env, name) for name in forklite.env.__all__):
         for member in vars(cls):
             if not member.startswith("_"):
                 forms = (f"`{member}`", f"`{member}(", f".{member}`", f".{member}(")

@@ -101,7 +101,8 @@ def test_every_module_of_the_package_has_a_stub():
     for file in ("catalog.py", "catalog.pyi"):
         files.remove(file)
     modules = {name for name in files if name.endswith(".py")}
-    # But one that is private, which no program is to import.
+    # But those that are private, which no program is to import.
+    modules.remove("_record.py")
     modules.remove("_writer.py")
     assert modules == {"__init__.py", "env.py", "testing.py"}
     assert {name + "i" for name in modules} <= files

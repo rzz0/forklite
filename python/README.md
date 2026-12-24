@@ -480,7 +480,7 @@ failures = [outcome.error_message for outcome in outcomes if not outcome.ok]
 | Object | What it is |
 |---|---|
 | `Environment` | A database and a base: `database`, `base`, `episode()` for a new episode, `run`, `map`. `Environment(database, base=None)` is of a database you opened; `Environment.load(path)` and `Environment.loads(data)` open one, and `Environment.restore(state, base)` gives [an episode at a state that was saved](#a-state-and-the-base-it-had) |
-| `Episode` | A line of snapshots, from the base or from where another episode was: `sql`, `checkpoint`, `branch`, `rewind`, `reset`, `diff`, `stats`, and `environment` |
+| `Episode` | A line of snapshots, from the base or from where another episode was: `sql`, `checkpoint`, `branch`, `rewind`, `reset`, `diff`, `stats`, `record`, and `environment` |
 | `Outcome` | What became of one item of `map`: `ok`, `value`, `error_type`, `error_message`, `error_text`, `exception`, and `kept` and `keep_error` with a `Keep` |
 | `Keep` | Where `map` writes the states of the calls that failed, and what it wrote: `written`, `bytes_written`, `left_out`. See [below](#keeping-the-states-of-the-calls-that-failed) |
 
@@ -632,6 +632,106 @@ ran 7,650 statements a second and one thread 1,308. For a one-row update,
 16 threads ran 69,000 a second, 4 threads 173,000 and one thread 132,000.
 With `pool_size=0` every statement opens a connection and reads the schema:
 19,000 one-row updates a second on its one thread.
+
+### What an episode did
+
+`episode.record()` keeps what the episode does from then on, and what its
+branches do, and returns the `Record` that has it. Without the call nothing is
+kept, and nothing from before it is in the record. It can be called in a task
+of `run` or `map`, on the episode the task is given.
+
+<!-- example: record -->
+```python
+from forklite.env import Environment
+
+env = Environment.load("app.db")
+episode = env.episode()
+record = episode.record()             # from here on
+start = episode.checkpoint()
+
+episode.sql("DELETE FROM users WHERE id = 3")
+other = episode.branch()              # a branch is in the same record
+other.sql("UPDATE users SET name = ? WHERE id = ?", ("Ada", 1))
+episode.rewind(start)
+episode.sql("SELECT count(*) FROM users")
+
+moves = [(event.episode, event.kind, event.left, event.reached) for event in record.events]
+# [(1, "sql", 1, 2), (1, "branch", 2, 2), (2, "sql", 2, 3), (1, "rewind", 2, 1), (1, "sql", 1, 1)]
+states = [(state.number, state.parent, state.origin) for state in record.states]
+# [(1, None, "start"), (2, 1, "statement"), (3, 2, "statement")]
+```
+
+A `Record` has four things, which can be read at any time. All that is in them
+is a number, a text, a boolean or `None`:
+
+- **`events`**, a `RecordedEvent` for each call, in the order in which the
+  calls ended: its `kind`, which is `sql`, `rewind`, `reset` or `branch`, the
+  number of its `episode`, and the numbers of the states it `left` and
+  `reached`. For a `branch`, `branch` is the number of the episode it made.
+  For a `sql` there is the rest, in the table below. A `rewind` that raises is
+  no event.
+- **`episodes`**, a `RecordedEpisode` for each: its `number`, the `parent` it
+  is a branch of, and the `state` it began at.
+- **`states`**, a `RecordedState` for each version an episode was at: its
+  `number`, the `parent` it was made from, and its `origin`. A statement that
+  wrote makes a state, with the one it ran on as its `parent`. One that wrote
+  nothing or failed makes none, and neither does a `rewind`, a `reset` or a
+  `branch` between states the record knows. An episode can be put at a
+  snapshot that nothing in the record made: the base, a checkpoint from before
+  it, or one the program made. That is a state with no `parent` and the
+  `origin` `elsewhere`: what it came from is not known. The first state has
+  the `origin` `start`.
+- **`left_out`**, how many events are not in it: those that came when it had
+  `max_events`, or from the first on for which there was no memory, or no depth
+  of recursion left.
+
+| Of a `sql` | What it is |
+|---|---|
+| `statement` | Its text, whole, or `None` if what was given is no `str` |
+| `has_params` | Whether it was given parameters. They are not kept: neither a value, nor a name, nor how many there were |
+| `ended` | `done`, `refused` by the policy, `deadline`, `quota`, `limit` for `max_rows` or `max_bytes`, or `error` for any other failure |
+| `error`, `code` | The name of the class of the exception and, of a `SqliteError`, its `code` |
+| `message` | What the exception said, if the package raised it and the statement had no parameters. With parameters it is `None`, because the message can hold the value of one |
+| `seconds`, `counted` | What the call added to `sql_seconds` of `stats()`, and whether it is one of the `statements` there |
+
+**A record is to be treated as the data is.** It holds each statement whole,
+with every value that is written in it, and a message can hold a value of the
+database or of the statement. `repr()` shortens the texts; the record does not.
+
+**A state is a number and not a snapshot.** The record keeps no snapshot, no
+episode and no page alive. To go back to a state, take a `checkpoint()` when
+the episode is there. Another object for the same version, such as `db.head`
+after a `promote`, is known as the state it is, and a version made after
+another is gone is never taken for that one.
+
+**`max_events`**, 10,000 unless told, is how many events are kept. When there
+are as many, or one could not be kept, nothing more is added to the record, and
+`left_out` counts what comes; the episode goes on as before. What is in the
+record stays true: no event names a state or an episode that is not there.
+There is no bound on the length of a statement, so the record of an episode
+that runs long ones is as large as they are. An episode has one record: a
+second `record()` returns it, whatever `max_events` it is given.
+
+**A record changes nothing of what a call does**, returns or raises, and runs
+no code of the statement or the parameters it is given. There is one exception:
+a `MemoryError` or a `RecursionError` that the program itself sends to the
+thread, and that comes while an event is recorded, cannot be told from one of
+Python's own. The call then goes on as if none had come, and the record ends
+there; `left_out` counts the event, also if it is in the record already.
+
+An event is recorded just before the episode moves, which is the last thing a
+call does. An interrupt, or another exception that a thread is sent, that comes
+between the two is raised by the call, and the episode stays where it was: the
+event then says `reached` of a state the episode did not go to, and the `left`
+of its next event says where it was. One that comes earlier can end a call that
+has no event. A record never lacks a move that was made, unless `left_out` says
+that events are missing.
+
+With a record a short statement takes about twice as long. A quick
+measurement, not a benchmark, of 48 runs of each on one desktop: by the fastest
+run, a read of one row by its key took 5 µs with no record and 9 with one, and
+an update of one row 6 µs and 13. The machine was busy, and by the median run
+the update took 9 µs and 22.
 
 ### Keeping a state in a file
 
@@ -1284,5 +1384,6 @@ second holds (`tests/test_diff.py`). Every episode is compared with a copy
 of its own after each step, taken alone, in turns with others, on threads
 and beside those made of it (`tests/test_env.py`). Every episode that is
 restored is compared with the one that was saved and with what `sqlite3` reads
-in the two files (`tests/test_restore.py`). `FORKLITE_FIRST_SEED` moves
-the seeds of the first.
+in the two files (`tests/test_restore.py`). A record is compared with
+a model of the calls that were made (`tests/test_record.py`).
+`FORKLITE_FIRST_SEED` moves the seeds of the first.
