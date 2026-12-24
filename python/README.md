@@ -1070,7 +1070,7 @@ other = episode.diff()
 - **No option is in them**, and no setting of the fork the test had, such as
   `PRAGMA foreign_keys = OFF`. Give them again. The two loads differ in their
   defaults: `Environment.load` holds SQL to the policy `"dml"`, a deadline and a
-  quota, and `forklite.load` to `"dml_ddl"` alone.
+  quota, and `forklite.load` to `"dml_ddl"`, with neither of the two.
 - **To go on from where the test ended**, with the diff from where it began,
   `Environment.restore(f"{kept}/after.db", f"{kept}/before.db")` is
   [an episode there](#a-state-and-the-base-it-had).
@@ -1252,7 +1252,7 @@ shortest = found[0]                       # ("ship", "cancel")
 ```
 
 For SQL nobody read, episodes hold each statement to the policy and the limits
-of the environment. This one goes down each path to its end before the next:
+of the database. Here each thread goes down one path to its end before the next:
 
 <!-- example: a-search-on-episodes -->
 ```python
@@ -1281,16 +1281,16 @@ with ThreadPoolExecutor() as pool:        # a branch for each thread
 found_too = [path for done in walks for path in done.result()]
 ```
 
-- **What the search keeps is what it costs.** A node has the pages it does not
-  share with its parent, and they go when nothing holds it. The first search
-  keeps a whole level, which grows with each step, and the second no more than
-  the nodes on the path each thread is on. `live_pages` of `database.stats()` is
-  the total, of the whole process.
+- **What the search keeps is what it costs.** A node adds the pages it does not
+  share with its parent, and a page goes when no node that has it is held. The
+  first search keeps a whole level, which grows with each step, and the second
+  no more than the nodes on the path each thread is on. `live_pages` of
+  `database.stats()` is the total, of the whole process.
 - **It does not know a state it has seen.** Two paths can lead to the same rows,
-  and `same_as` is false of the two nodes. A `diff` tells, and reads every
-  table. Two things are cheaper: `same_as` is true of a child and its parent if
-  the action wrote nothing, and a query of the rows the actions touch, if you
-  know which these are, gives a key for a `set`.
+  and `same_as` is false of two nodes that were written apart. A `diff` tells,
+  and reads every table. Two things are cheaper: `same_as` is true of a child
+  and its parent if the action wrote nothing, and a query of the rows the
+  actions touch, if you know which these are, gives a key for a `set`.
 - **On threads** the children of one node can be made at once, each on a fork of
   its own. An episode is for one thread at a time, so each has a `branch()`.
 
