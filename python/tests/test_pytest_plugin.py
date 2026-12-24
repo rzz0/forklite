@@ -6,6 +6,7 @@ cases, and what it is to leave is one table.
 
 import inspect
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -481,11 +482,22 @@ pytest.StashKey = None
 for arguments in (["nothing", "-p", "forklite.pytest_plugin"], ["top"], ["module"]):
     print("ends with", int(pytest.main(["-p", "no:cacheprovider", *arguments])), flush=True)
 """
-    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60)
-    said = "forklite.pytest_plugin needs pytest 8.0 or later, and this is 7.4.4"
-    assert (done.stdout + done.stderr).count(said) == 3, done.stdout + done.stderr
-    assert done.stdout.count("ends with 4") >= 2 and "ends with 0" not in done.stdout
-    assert "INTERNALERROR" not in done.stdout + done.stderr
+    # One stream for both, so that what a run said is before the line of its end.
+    done = subprocess.run(
+        [sys.executable, "-c", code],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        timeout=60,
+    )
+    *runs, rest = re.split(r"^ends with (\d+)\n", done.stdout, flags=re.MULTILINE)
+    said, ends = runs[::2], runs[1::2]
+    assert (len(said), rest, done.returncode) == (3, "", 0), done.stdout
+    for output in said:
+        # Once or more: the summary has it too, cut to the width except in CI.
+        assert "forklite.pytest_plugin needs pytest 8.0 or later, and this is 7.4.4" in output
+        assert "INTERNALERROR" not in output
+    assert ends[:2] == ["4", "4"] and ends[2] != "0"
 
 
 def test_nothing_is_kept_unless_asked_and_a_base_is_asked_for(pytester):
@@ -539,7 +551,8 @@ def test_nothing_is_kept_unless_asked_and_a_base_is_asked_for(pytester):
     )
     assert summary(result) == []
     made = {path.name for path in set(pytester.path.iterdir()) - before}
-    assert made <= {"runpytest-0", "__pycache__", "stdout", "stderr"}
+    # The second is a link to the first, where pytest may make one.
+    assert made <= {"runpytest-0", "runpytest-current", "__pycache__", "stdout", "stderr"}
     assert not (pytester.path / "runpytest-0" / "forklite").exists()
 
 
