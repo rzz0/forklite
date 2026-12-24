@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use forklite::rusqlite::Connection;
 use forklite::rusqlite::limits::Limit;
-use forklite::{Db, Error, OpenTransaction, Options, Policy, Snapshot};
+use forklite::{ConnectHook, Db, Error, OpenTransaction, Options, Policy, Snapshot};
 
 fn db_with_pool(pool_size: usize) -> Result<(Db, Snapshot), Error> {
     let db = Db::new(Options { pool_size, ..Options::default() })?;
@@ -220,6 +220,68 @@ fn the_connect_hook_configures_every_connection_once() -> Result<(), Error> {
     let fork = base.fork()?;
     assert!(fork.conn().execute(orphan, []).is_err());
     assert_eq!(opened.load(Ordering::Relaxed), 2);
+    Ok(())
+}
+
+/// The bundled SQLite enforces foreign keys from the start, where most builds
+/// do not, and the documentation says so. No hook asks for it here.
+#[test]
+fn foreign_keys_are_enforced_unless_a_fork_turns_them_off() -> Result<(), Error> {
+    let _forks = forks();
+    let enforced = |c: &Connection| {
+        c.query_row("PRAGMA foreign_keys", [], |row| row.get::<_, i64>(0)).map(|on| on == 1)
+    };
+    let orphan = "INSERT INTO child VALUES (999)";
+    for policy in [Policy::Trusted, Policy::ReadOnly, Policy::Dml, Policy::DmlDdl] {
+        for pool_size in [0, 1] {
+            let case = format!("{policy:?}, a pool of {pool_size}");
+            let db = Db::new(Options { policy, pool_size, ..Options::default() })?;
+            let fork = db.fork()?;
+            fork.conn().execute_batch(
+                "CREATE TABLE parent(id INTEGER PRIMARY KEY);
+                 CREATE TABLE child(parent REFERENCES parent(id));",
+            )?;
+            let base = fork.snapshot()?;
+            let held = |snapshot: &Snapshot| -> Result<(), Error> {
+                assert!(snapshot.read(enforced)?, "{case}");
+                let why = snapshot.apply(|tx| tx.execute(orphan, [])).err().unwrap().to_string();
+                let refused = match policy {
+                    Policy::ReadOnly => "not authorized",
+                    _ => "FOREIGN KEY constraint failed",
+                };
+                assert!(why.contains(refused), "{case}: {why}");
+                Ok(())
+            };
+            held(&base)?;
+            assert!(enforced(fork.conn())?, "{case}");
+            assert!(fork.conn().execute(orphan, []).is_err(), "{case}");
+
+            fork.conn().execute_batch("PRAGMA foreign_keys = OFF")?;
+            assert!(!enforced(fork.conn())?, "{case}");
+            assert_eq!(fork.conn().execute(orphan, [])?, 1, "{case}");
+            // The row stays, and the setting does not leave the fork.
+            let loose = fork.snapshot()?;
+            let broken = "SELECT count(*) FROM pragma_foreign_key_check";
+            assert_eq!(loose.read(|c| c.query_row(broken, [], |r| r.get::<_, i64>(0)))?, 1);
+            held(&loose)?;
+            assert!(enforced(loose.fork()?.conn())?, "{case}");
+
+            // Inside a transaction SQLite ignores the statement, where the
+            // policy lets it through.
+            let asked = base.apply(|tx| tx.execute_batch("PRAGMA foreign_keys = OFF"));
+            assert_eq!(asked.is_ok(), policy == Policy::Trusted, "{case}");
+            held(&base)?;
+            let stats = db.stats();
+            assert_eq!(stats.pool_reused > 0, pool_size > 0, "{case}");
+
+            // A hook turns them off for every connection.
+            let hook: ConnectHook = Arc::new(|c| c.execute_batch("PRAGMA foreign_keys = OFF"));
+            let on_connect = Some(hook);
+            let db = Db::new(Options { policy, pool_size, on_connect, ..Options::default() })?;
+            assert!(!db.head().read(enforced)?, "{case}");
+            assert!(!enforced(db.fork()?.conn())?, "{case}");
+        }
+    }
     Ok(())
 }
 

@@ -110,6 +110,29 @@ takes SQL, and none of it runs: SQLite reads a statement up to the first NUL
 and would run that much without a word about the rest. A NUL in a value that
 is bound as a parameter is kept, in text as in bytes.
 
+## Foreign keys are enforced
+
+The SQLite that is compiled in enforces foreign keys from the start. As a rule
+others do not, that of Python's `sqlite3` included, until a program runs
+`PRAGMA foreign_keys = ON`. Here a row whose parent is not there raises
+`SqliteError`, `FOREIGN KEY constraint failed`, and `ON DELETE CASCADE`
+deletes, on a snapshot, in a transaction, in an episode and on a fork.
+
+**To match an application that has them off**, run
+`PRAGMA foreign_keys = OFF` on a `Fork`, with no transaction open. It holds
+for that fork alone: a snapshot of it is held to the keys again. Do not run it
+on a snapshot. Every policy but `"trusted"` refuses it there, and under that
+one `execute` and a transaction ignore it, while after a `query` the keys can
+stay off for a later call, on any snapshot of the database.
+
+**Rows that break a key in a file you load** stay, and nothing says so:
+`PRAGMA foreign_key_check` lists them, under any policy.
+
+Two smaller things can differ from the SQLite of an application. There are no
+math functions here, such as `sqrt()`. And in a `MATCH` on an FTS3 or FTS4 table
+`AND`, `NOT` and parentheses are operators, and `-` is not: for `red -blue`
+write `red NOT blue`.
+
 ## What SQL may do, and how much it returns
 
 A program often runs SQL it did not write. So the SQL of `Snapshot` and of
@@ -962,8 +985,8 @@ def episode(env):                         # for SQL nobody read
 - **What a fork costs** is to open a connection and read the schema. It copies
   no page, so it follows the schema and not the data: on one desktop 25 µs with
   one table, of ten rows or of a million, and 0.3 ms with 200 tables.
-- **Not all is as in the application.** Foreign keys are enforced here, which
-  they are not in stock SQLite or in `sqlite3` unless asked. On a fork set
+- **Not all is as in the application.** Foreign keys are
+  [enforced here](#foreign-keys-are-enforced). On a fork set
   `PRAGMA foreign_keys` to what the application has; an episode always enforces
   them. Functions and collations of the application cannot be added, and the
   math functions, such as `sqrt()`, are not in this build. Code that opens its
