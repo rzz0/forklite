@@ -135,6 +135,15 @@ length alone the two are not told apart: a file that shrank and grew again can
 end where the image did. As it is, no file is short when a connection gets it,
 and every file that is short when it is done has lost something.
 
+The zeros are what a connection of the library reads there, before a write and
+after it. They are not always what SQLite makes of the file on a disk. The VFS
+it has for a disk lets it read a long value past its page cache, which that of
+the library does not, and such a read fails with "disk I/O error" if the value
+goes on in the part that is missing, while `PRAGMA integrity_check` says `ok`.
+The library has no such error, and if what was cut was not zeros nothing says
+that the value has lost its end. The export after a write has the zeros in it,
+and SQLite reads them from a disk as well.
+
 **What `frozen` does not notice.** SQLite documents what a rollback without a
 journal leaves as undefined, and that is a `ROLLBACK`, one statement that fails
 or a commit that is refused. The header can be sound afterwards and the file as

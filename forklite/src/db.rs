@@ -1675,6 +1675,12 @@ impl Db {
     /// the last page whole, with those zeros. An image with a few bytes after
     /// its last page is kept as it is too, until the first write makes them a
     /// whole page.
+    ///
+    /// **What was cut from such an image is lost without a word**, if it was
+    /// not zeros: a long value that went on there ends in zeros, and `PRAGMA
+    /// integrity_check` can say `ok`. SQLite on the file itself can fail to
+    /// read that value, with a "disk I/O error". On the export of a snapshot
+    /// that was written to it does not, for the zeros are in the file then.
     pub fn import_bytes(image: &[u8], opts: Options) -> Result<Db, Error> {
         check_image(image)?;
         let table = PageTable::from_bytes(image).map_err(|_| Error::TooLarge)?;
