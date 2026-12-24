@@ -100,6 +100,8 @@ def test_every_module_of_the_package_has_a_stub():
     # The catalog and its stub are both there, and the rest is this.
     for file in ("catalog.py", "catalog.pyi"):
         files.remove(file)
+    # Pytest imports this one by its name, and no program does.
+    files.remove("pytest_plugin.py")
     modules = {name for name in files if name.endswith(".py")}
     # But one that is private, which no program is to import.
     modules.remove("_writer.py")
