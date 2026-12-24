@@ -731,6 +731,83 @@ the services it talked to are not.
   where the two files are equal. So `diff()` reads every table of both, and
   `pages_changed` of `stats()` counts all the pages of the state.
 
+### Code that opens its own `sqlite3` connection
+
+Such code can start from a forklite state and be compared with it afterwards.
+Code that can be given a `Snapshot`, a `Transaction` or a `Fork` needs none of
+this. For code that takes a path, by a file:
+
+<!-- example: own-connection-by-file -->
+```python
+import sqlite3
+from contextlib import closing
+
+import forklite
+
+def rename(path):                     # the code under test
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute("UPDATE users SET name = 'Ada' WHERE id = 1")
+
+base = forklite.load("app.db").head
+base.save("test.db")
+rename("test.db")
+after = forklite.load("test.db")      # once every connection is closed
+changes = base.diff(after.head)
+```
+
+For code that takes a connection, in memory:
+
+<!-- example: own-connection-in-memory -->
+```python
+def remove(conn):                     # the code under test
+    with conn:
+        conn.execute("DELETE FROM users WHERE id = 2")
+
+with closing(sqlite3.connect(":memory:")) as conn:
+    conn.deserialize(base.to_bytes())
+    remove(conn)
+    assert not conn.in_transaction    # or its commit() is missing
+    after = forklite.loads(conn.serialize())
+changes = base.diff(after.head)
+versions = sqlite3.sqlite_version, forklite.sqlite_version()
+```
+
+**End every transaction before the state is read back**, best by closing every
+connection to the file. Neither `load` nor `serialize()` notices one that is
+open: what comes back can have none, a part or all of what it changed, or be
+damaged. So the `assert` above, as code that never commits can pass without it.
+
+**A file left in WAL mode is refused** with `InvalidImageError`, also when every
+connection is closed. Take it out of that mode before the `load`. This raises
+`database is locked` while a connection that has run a statement on it is open:
+
+<!-- example: leave-wal-mode -->
+```python
+with closing(sqlite3.connect("test.db")) as conn:
+    conn.execute("PRAGMA journal_mode=DELETE")
+```
+
+It also mends the file of a process that was killed in a transaction.
+
+- **What it costs**: the database is copied whole each way, so a test costs by
+  its size and not by what the code changes. The fork is lost: what comes back
+  is [another database](#what-differs-between-two-snapshots) that shares no
+  page with `base`, and the diff reads every table.
+- **What it keeps**: the real driver, and the SQLite the application runs on.
+  No policy, limit, deadline or quota of forklite holds the code there.
+- **Two builds of SQLite are at work**, those in `versions`. The older one may
+  not know what the other wrote in a schema, such as a `STRICT` table before
+  3.37, and then it reads no table of that database. Functions differ as well,
+  and forklite has none that the application made with `create_function`: a
+  statement that needs one raises `SqliteError`. Nor has it a collation of the
+  application, and a diff raises for a table `WITHOUT ROWID` that stores a
+  column with one, in its key or not.
+- **Give the options again**, the policy too, at `load` or `loads`: none is in
+  the file or the bytes. The smaller limit of the two databases holds the diff,
+  so where a test changes much, both need a larger `max_rows` or `max_bytes`.
+- **An empty database** is `b""`, for which `deserialize` raises `MemoryError`.
+  Leave that call out: a new connection is empty.
+
 ## Three things to know
 
 **Connections are reused.** `Snapshot` and `Transaction` run on connections
