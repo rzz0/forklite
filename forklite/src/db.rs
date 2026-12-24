@@ -1797,10 +1797,13 @@ impl Snapshot {
     /// have room for the old file and the new one. On Windows a directory that
     /// lets files be made and not deleted is refused before anything is
     /// written. On Unix the system says so only at the rename: the call then
-    /// fails, and leaves a file that is empty. A file there that is named
+    /// fails, and leaves a file that is empty. It does the same on macOS when
+    /// the access list of the old file denies deleting it, as an entry
+    /// `everyone deny delete` does to all but root. A file there that is named
     /// `fork<four digits>.tmp` is one of those, or is left of a process that
     /// was killed, or on Windows of an export that failed while another
-    /// program had it open, and can be deleted.
+    /// program had it open. It can be deleted, with such an entry after
+    /// `chmod -N`.
     ///
     /// # What is refused
     ///
@@ -1843,15 +1846,22 @@ impl Snapshot {
     /// group had. Where it may give the owner and not set the mode after
     /// that, as with `CAP_CHOWN` and without `CAP_FOWNER`, the call fails.
     ///
+    /// On Linux, macOS and Windows the new file has the access list of the
+    /// old one too, entry for entry, before anything is written to it. If the
+    /// list cannot be read or set, the call fails. On Linux it also fails for
+    /// a file on a server, over NFS or SMB, whose list the server does not
+    /// give the new file by itself. On macOS it also fails if the directory
+    /// gives new files entries, unless they are the whole list of the old
+    /// file. **On any other system, such as FreeBSD, the list is lost**, and
+    /// nothing says so. The group of the file may then read what the list
+    /// kept from it. To keep a database private with a list there, set it on
+    /// a directory and keep the database in that.
+    ///
     /// The rest is that of any file the process makes in the directory: on
     /// Unix other attributes, such as the label of SELinux; on Windows the
-    /// owner, who else may open it, and attributes such as hidden or
-    /// encrypted. The alternate streams of the old file are lost.
-    ///
-    /// **An access list set on the old file is lost** on both, and the call
-    /// cannot tell that there was one. On Unix the group of the file may then
-    /// read what the list kept from it. To keep a database private with a
-    /// list, set it on a directory and keep the database there.
+    /// owner, who may change the list, what is recorded of its use, the
+    /// integrity label, and attributes such as hidden or encrypted. The
+    /// alternate streams of the old file are lost.
     ///
     /// # When something else has the file open
     ///
@@ -1872,7 +1882,9 @@ impl Snapshot {
     /// On Windows the call fails unless the file was opened to be shared for
     /// writing and for deletion, which SQLite does not do. There, too,
     /// opening `path` or exporting to it at the moment another export
-    /// replaces it can fail, and succeeds when it is tried again.
+    /// replaces it can fail, and succeeds when it is tried again. An export
+    /// that each time it looks finds no file there for that reason gives the
+    /// new one the list of its directory; this was never seen.
     pub fn export_file(&self, path: impl AsRef<Path>) -> Result<(), Error> {
         Ok(replace::replace(path.as_ref(), |file| write_pieces(&self.table, file))?)
     }

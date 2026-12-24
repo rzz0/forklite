@@ -110,6 +110,8 @@ moving to a new major version of `rusqlite` counts as a breaking change.
     directory for backups can be, worked for a plain write and no longer
     does. On Windows the export fails there before anything is written and
     leaves nothing. On Unix it fails at the rename and leaves an empty file.
+    So it does on macOS over a file whose access list denies deleting it, as
+    an entry `everyone deny delete` does to all but root.
   - A file named `fork<four digits>.tmp` can stay in the directory: that one,
     one of a process that was killed, and on Windows one of an export that
     failed while another program, such as a scanner, had it open.
@@ -140,14 +142,18 @@ moving to a new major version of `rusqlite` counts as a breaking change.
     process that may give the owner and not set the mode after that, as with
     `CAP_CHOWN` and without `CAP_FOWNER`, can no longer export over a file of
     another user, unless its mode is `0600`.
-  - An access list set on the old file is lost, and nothing says so. On Unix
-    the group of the file may then read what the list kept from it. On
-    Windows the new file has the access its directory gives.
-  - The new file does not have other attributes of the old one, such as the
-    label of SELinux on Unix, or on Windows its alternate streams, hidden and
+  - On Linux, macOS and Windows the new file has the access list of the old
+    one, or the export fails. It fails on Linux for a file on a server, over
+    NFS or SMB, whose list the server does not give the new file by itself,
+    and on macOS if the directory gives new files entries, unless they are the
+    whole list of the old file. On other systems, such as FreeBSD, the list is
+    lost and nothing says so: the group may then read what the list kept from
+    it.
+  - On Unix the new file does not have other attributes of the old one, such
+    as the label of SELinux, and on Windows not its owner, its audit entries,
+    its integrity label, its alternate streams or attributes such as hidden or
     encrypted. On Windows a file the process may write but not delete is
-    refused. On macOS, where the access list of a file can deny that, as an
-    entry `everyone deny delete` does to all but root, the rename fails.
+    refused.
   - Of several exports to one path at the same time, one can fail on Windows
     with "Access is denied", and succeeds when it is tried again. It was seen
     3 times in 12,000 exports.

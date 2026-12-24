@@ -50,6 +50,8 @@ old file is as it was. It raises `OSError` for a symbolic link, for what is
 not a regular file, for a file the process may not write or that is mounted by
 itself into a container, and when beside the path is a `-wal` file, or a
 `-journal` file that is not empty, which SQLite could apply to the new file.
+The new file has the permissions of the old one. An access list is kept on
+Linux, macOS and Windows, and `save` raises `OSError` where it cannot be.
 A file is written when `save` is called and at no other time, and that it
 outlives a loss of power is not promised.
 
