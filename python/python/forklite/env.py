@@ -246,7 +246,8 @@ class Environment:
         `outcomes`: a list in the order of the items with a place for each call
         that had begun, and `None` in the place of a call that ended with no
         outcome, by an exception that is not an `Exception`. An error that
-        comes before the first item is asked for has no `outcomes`.
+        comes before `map` has set itself up, such as that of a wrong argument,
+        has no `outcomes`.
 
         Another interrupt that follows does not cut the wait short, unless it
         comes in the few steps in which `map` puts an interrupt away: then it
@@ -291,6 +292,11 @@ class Environment:
         # one that comes as a call returns loses what it returned. So what
         # must not be lost is told by a queue or a list, in one call, or by a
         # name that is set with no call before the next step that matters.
+        #
+        # None of the functions below names one that leads back to it: a ring
+        # of them would keep the task, the hook and what these hold until the
+        # collector of cycles runs, which does not count the pages of a
+        # snapshot. So `work` is handed to those that start a thread for it.
         ready = SimpleQueue()  # items with their episodes, and `None` after the last
         over = SimpleQueue()  # one token for each item let go and each thread gone
         turn = threading.RLock()  # for the thread that takes an item
@@ -342,14 +348,14 @@ class Environment:
                     return
                 drawn = item, self.episode()
                 if not asks:
-                    ask()
+                    ask(work)
                 ready.put(drawn)
                 del item, drawn
 
         def end():
             """Waits until the calls are over, whatever comes meanwhile, and
             chooses the error to raise."""
-            nonlocal outcomes, raised
+            nonlocal asks, outcomes, raised
             while True:
                 try:
                     while len(gone) < len(asks):
@@ -361,8 +367,9 @@ class Environment:
                 except BaseException as error:
                     stop(error)
             # An exception that is kept has the frames of `call` and `work` in
-            # its traceback, and they are not to have every outcome.
-            outcomes = None
+            # its traceback, and they are not to have every outcome. A thread
+            # that never ran keeps `work`, which leads to `asks`.
+            outcomes, asks = None, []
             if errors:
                 raised = next((one for one in errors if not _is_a(one, Exception)), errors[0])
                 try:
@@ -375,10 +382,10 @@ class Environment:
         # How a thread comes to be: one of `_thread` starts it and sees it
         # begin, for `Thread.start` takes a lock and waits.
 
-        def ask():
+        def ask(work):
             nonlocal asks
             told, go = SimpleQueue(), SimpleQueue()
-            thread = threading.Thread(target=work, args=(told,))
+            thread = threading.Thread(target=work, args=(work, told))
             one = thread, told, go
             try:
                 start_new_thread(start, one)
@@ -417,11 +424,11 @@ class Environment:
 
         # What the threads do.
 
-        def work(told):
+        def work(work, told):
             nonlocal stopped
             try:
                 told.put(None)
-                take()
+                take(work)
             except BaseException as error:
                 # Of no call, which has its own: what `take` could not do, or
                 # an exception that was sent and came too late for a call.
@@ -431,7 +438,7 @@ class Environment:
                 gone.add(told)
                 over.put(None)
 
-        def take():
+        def take(work):
             nonlocal stopped
             while True:
                 # Looked at and given its place in one turn, so the calls
@@ -445,7 +452,7 @@ class Environment:
                     begins = not is_stopped()
                     if begins:
                         if len(asks) < workers:
-                            ask()
+                            ask(work)
                         index = len(outcomes)
                         outcomes.append(None)
                 except BaseException:
