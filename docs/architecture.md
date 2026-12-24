@@ -90,44 +90,59 @@ why.
 A state is frozen in one function, `frozen` in `db.rs`, for a fork, for `apply`
 and for a transaction from `begin`. It reads the first bytes of the file and
 fails with `Error::InvalidImage` where they show that SQLite could not open the
-snapshot: there are bytes and no header, or the header says WAL mode. An import
-refuses the same two. Every other call that gives a snapshot gives one that was
-there already. What leaves a file so, each seen by program, at pages of 512,
-4096 and 65,536 bytes for the first two:
+snapshot: there are bytes and no header, the header says WAL mode, or it counts
+more pages than the file has. An import refuses the same three. Every other call
+that gives a snapshot gives one that was there already. What is known to leave a
+file so, each held by a test in `smoke.rs`:
 
-| What was done | What is in the file | What the fork is good for then |
+| What was done | What is in the file | What the connection is good for then |
 |---|---|---|
 | `journal_mode=OFF`, and in a database nothing was written to a transaction is rolled back after some of its pages went from the cache to the file | Those pages. The first one, which has the header, was not among them, so its place is zeros | Nothing: every statement fails with `SQLITE_NOTADB`, a change of the journal mode too |
 | `locking_mode=EXCLUSIVE`, then `journal_mode=WAL`. SQLite takes the mode because an exclusive lock needs no shared memory, and finds at the next statement that it can open no log | The whole database, with WAL mode in the header | `journal_mode=MEMORY` or `OFF` takes it back with its rows. `DELETE`, `TRUNCATE` and `PERSIST` fail with `SQLITE_CANTOPEN`, because they want a file for the journal of that very change |
 | The backup API into a fork, from a source in WAL mode | The same | No change of the journal mode helps: the connection is not in WAL mode as far as it knows, and cannot read the header that says so |
+| `journal_mode=OFF`, and a commit is refused part way, which a page quota does in a call of `apply` or a transaction from `begin` | The first page, whose header counts every page of the transaction, and only some of the others | Nothing. The call is over, and what it wrote is lost. The snapshot it began from is as it was |
 
 The state is refused where it is frozen and not where it comes about. A fork is
 the caller's own connection, `journal_mode=OFF` is of use on one that only
 commits, and an authorizer that refused the pragmas would be one the caller can
 replace; none of that would stop a copy by the backup API either. To write
-"not WAL" into the header of the snapshot was the other way for the last two
-rows. The fork itself would still read nothing, and nobody would be told.
+"not WAL" into the header of the snapshot was the other way for the two rows of
+WAL mode. The fork itself would still read nothing, and nobody would be told.
 
-The same function gives a snapshot its last page whole. An image whose header
-has no count of pages that SQLite goes by, because it is zero or was not written
-with the last change, is imported as long as it is, also if it ends inside a
-page: SQLite reads the bytes that are not there as zeros. The first transaction
-that writes puts a count in the header. The pager makes a file longer only if a
-whole page or more is missing, so the file stayed short of what its header now
-said, and an import refused the export. Where a file ends inside the last page
-its header counts, the snapshot is given the length the header says. That sets
-the size of the tree and allocates no page, and the part that was missing reads
-as zeros. It is not done at the import, because a database nobody wrote to is
-exported as the bytes that came in, nor at the export, because `size_bytes` and
-a second import of the same snapshot would then differ from the file.
+**An image that ends inside a page.** One whose header has no count of pages
+that SQLite goes by, because it is zero or was not written with the last change,
+is imported as long as it is, and so is one with bytes after its last page. The
+first transaction that writes puts a count in the header, and one that makes the
+database grow counts a page where those bytes are. The pager writes such a page
+only if it has a use for it, and makes a file longer only if a whole page or
+more is missing. The file stayed short of what its header then said, and an
+import refused the export. So `to_open` in `db.rs` gives the connection such a
+file with its last page whole, and zeros in the part that was missing. `frozen`
+gives back the image, and not that file, if nothing was written: a database
+nobody wrote to is exported as the bytes that came in.
 
-**What this does not notice.** SQLite documents what a rollback without a
-journal leaves as undefined, and that is a `ROLLBACK` or one statement that
-fails. In a database that had content the header is sound afterwards. Of 2,000
-rows, an `INSERT` that was rolled back left 34 of its own and `PRAGMA
-integrity_check` said `ok`; an `UPDATE` left most rows changed and the table
-damaged. Such a snapshot is made. To look for the damage would take a reading of
-the whole database, and would not find the first of the two.
+The zeros are pages of the tree where SQLite's page is larger than 4 KiB: up to
+fifteen, for each connection that is open on such an image. A hole would read
+the same and take nothing. But a rollback writes back every page it has the
+first contents of, and under a page quota that has to need no room. It needs
+none where the bytes are there already, and some in a hole: with 65,536 byte
+pages, a commit that the quota refused could not be rolled back, and left a
+damaged database for a closure that went on.
+
+It is done before SQLite writes and not after, because a commit that was refused
+part way can end inside a page too, with a page larger than 4 KiB. From the
+length alone the two are not told apart: a file that shrank and grew again can
+end where the image did. As it is, no file is short when a connection gets it,
+and every file that is short when it is done has lost something.
+
+**What `frozen` does not notice.** SQLite documents what a rollback without a
+journal leaves as undefined, and that is a `ROLLBACK`, one statement that fails
+or a commit that is refused. The header can be sound afterwards and the file as
+long as it says. Of 2,000 rows, an `INSERT` that was rolled back left 34 of its
+own and `PRAGMA integrity_check` said `ok`; an `UPDATE` left most rows changed
+and the table damaged. Such a snapshot is made, and SQLite can also find its
+schema malformed and read nothing of it. To look for the damage would take a
+reading of the whole database, and would not find the first of the two.
 
 Both `promote` and `compare_and_promote` take a snapshot of another `Db` of the
 process too. The head is then that
@@ -918,7 +933,7 @@ Measured on a table of 4,000 rows in 269 pages (`tests/quota.rs`):
 | unit tests in `diff.rs` | what a diff counts, row by row in the order of the answer and before the row is copied, and that the first row refused is the last one read; that the clock is looked at between two rows and between two tables, with a clock the test moves; that rows SQLite sorts are counted before the sort, for a key that goes both ways and for statistics that make it prefer another index; that a plan is taken to hold no rows exactly where SQLite counts no sort, for ten shapes of table under statistics that differ between the two snapshots and between a table and its index; that under all of these no query reads more rows by going through a table than one of the two has, runs more than three times the instructions it runs with no statistics, or has SQLite make an index of its own; that a schema whose rowids an authorizer refuses is compared and counted as any other; that rows a summary only counts, or a preview reads, are not sorted; that what a preview goes through two tables by keeps to the same bounds; and that a query is run, and its rows counted before a sort, where a limit on the length of a statement refuses the question for its plan |
 | unit tests in `db.rs` | the copy of a database to a writer that refuses one write and takes those after it, which has to end there with that error, whichever write it is; and to one that takes fewer bytes than it is given, which has to get them all. These two also run under Miri. That a diff whose time is up when its connection is open is stopped in the attach, and one with nothing left to read before it gives its answer; and that two snapshots that share every page and are not of one length, made by hand because no SQL is known to make them, are not equal. That a whole diff runs less than twice the instructions it runs with no statistics, for four shapes of table analyzed too early, late, by hand or not at all in either snapshot. That with an authorizer on the connection which refuses the pragmas a diff has no need of, or the rowids of a schema, the answer is the one there is without, and that one which refuses every pragma, or `typeof`, refuses the diff. That a summary and a preview keep to the same bound on instructions, that a coverage runs as many over 5,000 rows as over 5, and a preview of a table whose first rows differ, but for a few hundred, as many over 8,000 as over 400; that all three need no more of an authorizer than a diff, and with `typeof` refused say so of the tables it is needed for. That a function which a generated column, a `CHECK` and an index call can be missing from either of two databases, and is not called. That a schema counts as one with no virtual table only when every row of it is seen to be something else: whatever SQLite writes for the other objects is, and an odd row, one that an authorizer hides or refuses, one longer than a limit of the connection and a schema with no row are not |
 | `bench/tests/export_memory.rs` | what an export to a file allocates, counted by the allocator of the benchmarks: 512 KiB at one time at most, for a database of 1.6 MB and for one of 32 MB. With the image built first and then written, it fails |
-| `bench/tests/import_memory.rs` | what an import of a file allocates, counted by the allocator of the benchmarks: the database and one part of the file at one time at most, for files of 4 MB and of 48 MB. With what was read held until the database is built, it fails. It counts a shrink as given back, which an allocator that copies does not do at once: a unit test in `db.rs` stands in for one, and holds the tree and that there is one copy. In `smoke.rs` a file is held to `import_bytes` of its bytes, the same database or the same error: for three page sizes, files that are sound, cut, longer than their database and damaged in the header. And images that end inside a page, with no length in the header, of all eight page sizes: each is exported as it came until it is written to, and after each of six writes, by `apply`, by a fork and by a transaction from `begin`, the export is imported again and has the rows, the schema and the integrity check of stock SQLite on the same image with zeros for what it lacks |
+| `bench/tests/import_memory.rs` | what an import of a file allocates, counted by the allocator of the benchmarks: the database and one part of the file at one time at most, for files of 4 MB and of 48 MB. With what was read held until the database is built, it fails. It counts a shrink as given back, which an allocator that copies does not do at once: a unit test in `db.rs` stands in for one, and holds the tree and that there is one copy. In `smoke.rs` a file is held to `import_bytes` of its bytes, the same database or the same error: for three page sizes, files that are sound, cut, longer than their database and damaged in the header. And images that end inside a page, with no length in the header, of all eight page sizes: each is exported as it came until it is written to, and after each of six writes, by `apply`, by a fork and by a transaction from `begin`, the export is imported again and has the rows, the schema and the integrity check of stock SQLite on the same image with zeros for what it lacks. And commits that a quota refuses without a journal, for each quota below 60 pages and four page sizes, on a new database and on an image that ends inside a page: there is all of it or no snapshot |
 | unit tests in `page_table.rs` | the tree against a plain vector model, with every page whose bytes differ between two files among the pages `changed_pages` lists; whether two tables share every page, and how many pages of one the other does not, against that list; how many nodes each of the three looks into, counted; that two marks are equal where `ptr_eq` is true, in trees of every height, and that one of a version that is gone, or was written over by the one table that had it, is equal to no later one; also run under Miri, the random cases fewer and shorter there |
 | `tests/page_table_model.rs` | the page table against a model that stores only the pages that exist and counts who holds each: offsets up to the 512 GiB limit and past it, the sizes at which the tree gains a level, `live_pages` and `stats` after every operation, the counters falling by what `stats` said when a table is dropped, `ptr_eq`, `changed_pages` of every two tables against the pages the two models do not share, an emptied file that keeps only its root, reads into a buffer that is not zero |
 | unit tests in `ffi/conn.rs` | what a policy replaces on a connection, beside functions that `on_connect` registered: those of other names stay, one of the eight names is the policy's in a database of any encoding; an authorizer, a progress handler and functions the hook set, some under names of SQLite's, have no say in how the policy is put on, and a module it registered as `dbstat` is replaced; and a connection on which a statement still runs is not handed out |

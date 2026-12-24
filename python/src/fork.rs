@@ -123,7 +123,8 @@ impl Fork {
     /// which the SQL can bring about with `PRAGMA journal_mode`: `OFF` and a
     /// rollback in a new database, or `WAL` in the exclusive locking mode.
     /// The message says what to do. A rollback with `journal_mode=OFF` can
-    /// also damage a database that has content, and that is not noticed.
+    /// also damage a database without a trace in its header, and that is not
+    /// noticed.
     fn snapshot(&self, py: Python<'_>) -> PyResult<Snapshot> {
         let snapshot = self.with(py, |fork| Ok(fork.snapshot()?))?;
         Ok(Snapshot { snapshot, home: self.home.clone() })

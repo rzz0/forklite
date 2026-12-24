@@ -62,7 +62,8 @@ is the exact length of the database, that of `to_bytes()`, and
 a database nothing was written to, and raises `InvalidImageError` when the
 header gives a size SQLite does not take, as that of a damaged file that was
 loaded can. An old file that ends inside its last page is loaded as long as it
-is, and has that page whole after the first write. The Rust crate does not count the last two as part of its stable
+is, and has that page whole after the first write, with zeros for what was
+missing. The Rust crate does not count the last two as part of its stable
 API yet.
 
 A snapshot belongs to the database it came from: it runs its SQL on that
@@ -90,7 +91,8 @@ tuples; `query_dicts` gives dicts keyed by column name.
 
 Every error the package raises is a `forklite.Error`: `SqliteError` for what
 SQLite reports, `InvalidImageError` for bytes that are not a database it can
-load, or that a fork left where a snapshot was asked for, `ClosedError` for a transaction that has ended or a fork that is closed,
+load, or that a fork left where a snapshot was asked for, `ClosedError` for a
+transaction that has ended or a fork that is closed,
 `TransactionOpenError` for a snapshot asked of a fork whose SQL has a
 transaction open, `LimitError` for a statement that returns more than its
 database hands over, or a diff that has more. Parameters that do not fit the statement raise `ValueError`
@@ -198,6 +200,11 @@ the fork. In a database with content the damage is not noticed, and
 `PRAGMA integrity_check` can say `ok` of it. With `locking_mode=EXCLUSIVE` and
 `WAL` the fork reads nothing any more, and `snapshot()` raises the same error
 until `PRAGMA journal_mode=MEMORY` takes the fork back, with its rows.
+
+Under the policy `"trusted"` a script can end the transaction it runs in and set
+the mode as well, and all of this holds for it. If `quota_pages` then refuses its
+`COMMIT` part way, the header can count pages that were not written, and the
+snapshot of the call is an `InvalidImageError`.
 
 A policy says what a statement may do. It does not bound how long one runs
 or how many pages it fills: the next two sections do.

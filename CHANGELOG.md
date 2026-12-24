@@ -177,23 +177,30 @@ moving to a new major version of `rusqlite` counts as a breaking change.
   SQLite reads the bytes a short file does not have as zeros: with a page
   missing the first query failed, and with a few bytes missing queries
   returned rows that were not the ones stored.
-- No snapshot is made any more of a database whose header shows that nothing
-  could open it. `Fork::snapshot`, `Fork::into_snapshot` and `Fork::fork` fail
-  with `Error::InvalidImage`, whose text says what to do, and so does an
-  `apply` whose closure ended its transaction and left such a database. They
-  used to succeed, and the first read of the snapshot failed. Three things
-  leave a fork so: a rollback with `PRAGMA journal_mode=OFF` in a database
-  nothing was written to before; `PRAGMA journal_mode=WAL` in the exclusive
-  locking mode; and the backup API with a source in WAL mode. A program that
-  only exported the snapshot of such a copy, for stock SQLite to read, has to
-  take the source out of WAL mode first. Other damage that a rollback without
-  a journal does is still not noticed: see `Fork::snapshot`.
+- A state is not made a snapshot any more when its header is missing, says WAL
+  mode, or counts more pages than there are, for nothing could open that
+  snapshot. `Fork::snapshot`, `Fork::into_snapshot` and `Fork::fork` fail with
+  `Error::InvalidImage`, whose text says what to do, and so does an `apply`
+  whose closure ended its transaction and left such a database. They used to
+  succeed, and the first read of the snapshot failed. Four things are known to
+  leave a database so: a rollback with `PRAGMA journal_mode=OFF` where nothing
+  was written before; a commit that a page quota refused part way, in the same
+  mode; `PRAGMA journal_mode=WAL` in the exclusive locking mode; and the backup
+  API with a source in WAL mode. A program that only exported the snapshot of
+  such a copy, for stock SQLite to read, has to take the source out of WAL mode
+  first. Other damage that a missing journal does is still not noticed: see
+  `Fork::snapshot`.
 - An imported image that ends inside its last page, and whose header has no
   length SQLite goes by, as that of an old file, can be exported and imported
   again after a write. The write gives the header a length, and the snapshot
-  now has the rest of the page, as the zeros SQLite reads there. The export
-  used to be shorter than its header says, which an import refuses. Until
-  something is written the export is the image as it was, byte for byte.
+  now has the rest of the page, as the zeros a connection of the library reads
+  there. The export used to be shorter than its header says, which an import
+  refuses. The same holds for an image with a few bytes after its last page,
+  which are a whole page from the first write on. Until something is written
+  the export is the image as it was, byte for byte.
+- With pages larger than 4 KiB and a page quota, a commit that was refused on
+  such an image could not be rolled back, and a closure that went on after it
+  got a damaged snapshot. It is rolled back now.
 - `Snapshot::export_file` copies the database to the file 256 KiB at a time.
   It built the whole image in memory and then wrote it, so an export took as
   much memory again as the database has. The file is the same.

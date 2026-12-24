@@ -1575,9 +1575,9 @@ fn all_of(conn: &Connection) -> Vec<Rows> {
 }
 
 /// Images whose header has no count of pages that SQLite goes by, and that
-/// end inside a page, each written to in every way there is. SQLite reads the
-/// bytes they lack as zeros, so the twin is stock SQLite on the image with the
-/// zeros there. Where bytes that were not zeros were cut the image is damaged,
+/// end inside a page, each written to in every way there is. A connection
+/// reads the bytes they lack as zeros, so the twin is stock SQLite on the
+/// image with the zeros there. Where bytes that were not zeros were cut the image is damaged,
 /// and the twin is damaged as much.
 #[test]
 fn an_image_that_ends_inside_its_last_page_is_whole_after_a_write() -> Result<(), Error> {
@@ -1677,10 +1677,10 @@ fn an_image_that_ends_inside_its_last_page_is_whole_after_a_write() -> Result<()
     Ok(())
 }
 
-/// What makes the last page whole is no page of the tree: it is room that
-/// reads as zeros, however large SQLite's page is.
+/// What makes the last page whole is the rest of one page of SQLite's, held
+/// by the connection and by what was written on it, and not by the image.
 #[test]
-fn the_end_of_a_last_page_takes_no_memory() -> Result<(), Error> {
+fn the_end_of_a_last_page_is_held_by_what_was_written() -> Result<(), Error> {
     let mut stock = Connection::open_in_memory()?;
     stock.execute_batch("PRAGMA page_size=65536; CREATE TABLE t(v); CREATE TABLE u(v);")?;
     let mut image = stock.serialize("main")?.to_vec();
@@ -1690,13 +1690,13 @@ fn the_end_of_a_last_page_takes_no_memory() -> Result<(), Error> {
     let base = Db::import_bytes(&image, Options::default())?.head();
     let fork = base.fork()?;
     fork.conn().execute_batch("PRAGMA user_version = 5")?;
-    let before = fork.stats().unique_pages;
     let after = fork.snapshot()?;
     assert_eq!((base.size_bytes(), after.size_bytes()), (2 * 65_536 + 1, whole));
-    // The first page of SQLite's was written, which is sixteen of these.
-    assert_eq!((before, after.pages_not_shared_with(&base)), (16, 16));
-    drop(after);
-    assert_eq!(fork.stats().unique_pages, before);
+    // The first page of SQLite's was written, which is sixteen of these, and
+    // fifteen were missing at the end.
+    assert_eq!(after.pages_not_shared_with(&base), 16 + 15);
+    let ((), next) = after.apply(|tx| tx.execute_batch("PRAGMA user_version = 6"))?;
+    assert_eq!(next.pages_not_shared_with(&after), 16);
     Ok(())
 }
 
@@ -1758,6 +1758,17 @@ fn the_size_in_bytes_and_the_page_size_are_those_stock_sqlite_gives() -> Result<
         // Also in a snapshot of a fork, and an import takes what a write to
         // such a database gives.
         assert!(head.fork()?.into_snapshot()?.export_bytes() == longer);
+        // SQLite counts a page where they are if the database grew over them,
+        // and need not write it: here it is free again before the commit.
+        // Every write makes whole pages of the file, this one and the next.
+        let (_, freed) = head.apply(|tx| {
+            tx.execute_batch(&format!(
+                "INSERT INTO t VALUES (zeroblob({page_size} * 3 / 4)); DELETE FROM t"
+            ))
+        })?;
+        Db::import_bytes(&freed.export_bytes(), Options::default())?.head().read(integrity_ok)?;
+        let (_, written) = head.apply(|tx| tx.execute_batch("PRAGMA user_version = 5"))?;
+        assert_eq!(written.size_bytes(), two_pages + u64::from(page_size));
         let (_, written) = head.apply(|tx| tx.execute(grow, []))?;
         let again = Db::import_bytes(&written.export_bytes(), Options::default())?.head();
         assert_eq!(again.read(count)?, 1);
@@ -1893,7 +1904,7 @@ fn a_fork_a_rollback_left_with_no_header_is_not_frozen() -> Result<(), Error> {
         // not bring one back.
         assert_eq!(cannot_read(fork.conn()), Some(rusqlite::ErrorCode::NotADatabase));
         assert!(fork.conn().execute_batch("PRAGMA journal_mode=MEMORY").is_err());
-        assert!(no_snapshot(fork.into_snapshot()).contains("Discard the fork"));
+        assert!(no_snapshot(fork.into_snapshot()).contains("What was written is lost"));
 
         // It is the rollback that does it, and that only without a journal.
         let fork = begun("OFF")?;
@@ -1999,6 +2010,122 @@ fn a_call_that_leaves_what_nothing_could_open_gives_no_snapshot() -> Result<(), 
             assert_eq!(base.read(|conn| Ok(cannot_read(conn)))?, None);
         }
     }
+    Ok(())
+}
+
+/// A closure that gets itself into WAL mode can get out of it, as the refusal
+/// says: before it ends.
+#[test]
+fn a_call_that_left_wal_mode_before_it_ended_gives_a_snapshot() -> Result<(), Error> {
+    let (_, base) = seeded(3)?;
+    let there_and_back = "COMMIT; PRAGMA locking_mode=EXCLUSIVE; PRAGMA journal_mode=WAL;
+         PRAGMA journal_mode=MEMORY; BEGIN; DELETE FROM t WHERE id = 1;";
+    let ((), after) = base.apply(|tx| tx.execute_batch(there_and_back))?;
+    assert_eq!((base.read(count)?, after.read(count)?), (3, 2));
+    after.read(integrity_ok)
+}
+
+/// A quota refuses a commit part way, and without a journal SQLite cannot
+/// take back what it wrote until then: the header, which counts every page,
+/// and some of the pages. At every quota there is either nothing, or all of
+/// it. With pages larger than 4 KiB the file can end inside the last one the
+/// header counts, and that is no image that came so.
+#[test]
+fn a_commit_a_quota_refused_without_a_journal_gives_no_snapshot() -> Result<(), Error> {
+    let value = vec![7_u8; 90_000];
+    let read =
+        |conn: &Connection| conn.query_row("SELECT v FROM t", [], |r| r.get::<_, Vec<u8>>(0));
+    // In pages of the library, of which this takes some 24 to 48.
+    let (mut whole, mut inside, mut between) = (0, 0, 0);
+    for page_size in [512, 4096, 16_384, 65_536] {
+        // A new database, and an image that ends inside its last page and has
+        // no length in its header: with its last page in part, at a length
+        // the refused commit leaves too.
+        let mut stock = Connection::open_in_memory()?;
+        stock.execute_batch(&format!("PRAGMA page_size={page_size}; CREATE TABLE u(v);"))?;
+        let mut image = stock.serialize("main")?.to_vec();
+        image[28..32].fill(0);
+        image.truncate(page_size + (page_size / 2).min(4096));
+        for (image, quota) in [Vec::new(), image].iter().flat_map(|i| (1..60).map(move |q| (i, q)))
+        {
+            let off: ConnectHook = Arc::new(move |conn| {
+                conn.execute_batch(&format!(
+                    "PRAGMA page_size={page_size}; PRAGMA journal_mode=OFF;"
+                ))
+            });
+            let opts =
+                Options { quota_pages: Some(quota), on_connect: Some(off), ..Options::default() };
+            let base = Db::import_bytes(image, opts)?.head();
+            let write = |conn: &Connection| -> rusqlite::Result<bool> {
+                conn.execute_batch("CREATE TABLE t(v)")?;
+                conn.execute("INSERT INTO t VALUES (?1)", [&value])?;
+                let kept = conn.execute_batch("COMMIT").is_ok();
+                if !conn.is_autocommit() {
+                    conn.execute_batch("ROLLBACK")?;
+                }
+                conn.execute_batch("BEGIN")?;
+                Ok(kept)
+            };
+            let mut transaction = base.begin()?;
+            let kept = write(transaction.conn().expect("it is open"))?;
+            let what = format!("pages of {page_size}, quota of {quota}, {} bytes", image.len());
+            for made in [transaction.commit(), base.apply(|tx| write(tx)).map(|(_, made)| made)] {
+                if kept {
+                    let made = made?;
+                    assert!(made.read(read)? == value, "{what}");
+                    made.read(integrity_ok)?;
+                    whole += 1;
+                } else {
+                    assert!(no_snapshot(made).contains("more pages than were written"), "{what}");
+                    if page_size > 4096 { inside += 1 } else { between += 1 }
+                }
+            }
+            assert!(base.export_bytes() == *image, "{what}: the base was written to");
+        }
+    }
+    assert!(whole > 50 && inside > 50 && between > 50, "{whole}, {inside}, {between}");
+    Ok(())
+}
+
+/// With its journal SQLite takes back what a refused commit wrote, and needs
+/// no room under the quota to do that, also in the part of the last page an
+/// image came without. That page is the first one put back here: where it
+/// cannot be, the row of `t` stays changed.
+#[test]
+fn a_commit_a_quota_refused_is_rolled_back_where_an_image_was_cut() -> Result<(), Error> {
+    let mut stock = Connection::open_in_memory()?;
+    stock.execute_batch(
+        "PRAGMA page_size=65536; CREATE TABLE t(v); CREATE TABLE u(v);
+         INSERT INTO t VALUES (7);",
+    )?;
+    let mut image = stock.serialize("main")?.to_vec();
+    image[28..32].fill(0);
+    // The last page is that of `u`, which has no row: all after its first
+    // bytes is zeros.
+    image.truncate(2 * 65_536 + 100);
+    let mut kept = [0; 2];
+    for quota in 1..80 {
+        let opts = Options { quota_pages: Some(quota), ..Options::default() };
+        let base = Db::import_bytes(&image, opts)?.head();
+        let (done, after) = base.apply(|tx| {
+            let done = tx.execute_batch(
+                "INSERT INTO u VALUES (1); UPDATE t SET v = 8; CREATE TABLE w(v);
+                 INSERT INTO w VALUES (CAST(replace(hex(zeroblob(75000)), '0', 'x') AS BLOB));
+                 COMMIT",
+            );
+            if !tx.is_autocommit() {
+                tx.execute_batch("ROLLBACK")?;
+            }
+            tx.execute_batch("BEGIN")?;
+            Ok(done.is_ok())
+        })?;
+        after.read(integrity_ok)?;
+        let rows = after.read(|conn| conn.query_row("SELECT COUNT(*) FROM u", [], |r| r.get(0)))?;
+        let expected = if done { (8, 1) } else { (7, 0) };
+        assert_eq!((after.read(sum_v)?, rows), expected, "quota of {quota}");
+        kept[usize::from(done)] += 1;
+    }
+    assert!(kept.iter().all(|&times| times > 5), "{kept:?}");
     Ok(())
 }
 
