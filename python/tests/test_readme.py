@@ -18,6 +18,9 @@ from contextlib import closing
 from pathlib import Path
 
 import pytest
+from hypothesis import settings
+from hypothesis import strategies as st
+from hypothesis.stateful import RuleBasedStateMachine, rule, run_state_machine_as_test
 
 import forklite
 import forklite.catalog
@@ -491,6 +494,74 @@ def test_a_fork_from_a_fixture(pytester, monkeypatch, swept):
     assert env.base.query("SELECT name FROM users") == [("Augusta",)]
 
 
+USERS = [(1, "Augusta"), (2, "Grace"), (3, "Edsger")]
+
+
+class Watched:
+    """An environment, or its base, that reads the users as each run begins."""
+
+    def __init__(self, env):
+        self.env, self.base, self.seen = env, self, []
+
+    def episode(self):
+        episode = self.env.episode()
+        self.seen.append(episode.sql("SELECT id, name FROM users ORDER BY id"))
+        return episode
+
+    def fork(self):
+        fork = self.env.base.fork()
+        self.seen.append(fork.query("SELECT id, name FROM users ORDER BY id"))
+        return fork
+
+    def runs(self):
+        """How many runs began, each at the base."""
+        assert all(rows == USERS for rows in self.seen)
+        return len(self.seen)
+
+
+# Every health check is on. No example is timed, and each run draws the same.
+CHECKED = settings(
+    max_examples=100,
+    stateful_step_count=8,
+    deadline=None,
+    suppress_health_check=(),
+    derandomize=True,
+    database=None,
+)
+
+
+def test_every_example_of_a_property_starts_at_the_base(tmp_path, monkeypatch, swept):
+    names = ran("a-machine-on-an-episode", tmp_path, monkeypatch)
+    exec(example("a-fork-for-each-example"), names)
+    env = names["env"]
+    machine = names["env"] = Watched(env)
+    names["TestUsers"].settings = CHECKED
+    names["TestUsers"]("runTest").runTest()
+    assert machine.runs() >= 100
+
+    forks = names["env"] = Watched(env)
+    CHECKED(names["test_rename"])()
+    assert forks.runs() >= 100
+    assert env.database.stats()["live_forks"] == 0
+
+    # A bug in the code under test is found, and shrinks to one step from the
+    # base: every run on the way there began at it too.
+    code = example("a-machine-on-an-episode")
+    assert "WHERE id = ?" in code
+    exec(code.replace("WHERE id = ?", "WHERE id >= ?"), names)
+    shrunk = names["env"] = Watched(env)
+    with pytest.raises(AssertionError) as failed:
+        run_state_machine_as_test(names["Users"], settings=CHECKED)
+    steps = re.findall(r"state\.(delete\w*\(.*\))", "\n".join(failed.value.__notes__))
+    assert steps == ["delete_one(id=1)"]
+    assert shrunk.runs() > 1
+    # The two branches find one that depends on the order.
+    last = "WHERE id = ? AND id = (SELECT max(id) FROM users)"
+    exec(code.replace("WHERE id = ?", last), names)
+    with pytest.raises(AssertionError):
+        names["Users"]().delete_in_either_order(2, 3)
+
+
 def test_every_example_is_run():
     # By the tests above, so this one says something in a run of the whole file.
     assert ASKED == set(examples()), "holds in a run of the whole file, and of no part of it"
@@ -913,3 +984,80 @@ def test_what_a_fork_is_for_a_test(swept):
         unread = forklite.loads(stock.serialize()).head
     with pytest.raises(forklite.SqliteError, match="malformed database schema"):
         unread.fork()
+
+
+def test_a_fixture_of_one_test_is_refused_by_hypothesis(pytester):
+    forklite.Database().head.execute("CREATE TABLE users(name TEXT)").save("app.db")
+    pytester.makeconftest(example("a-fork-from-a-fixture"))
+    pytester.makepyfile(
+        """
+        from hypothesis import HealthCheck, given, settings, strategies as st
+
+        @given(name=st.none())
+        def test_with_db(db, name):
+            pass
+
+        @settings(suppress_health_check=[HealthCheck.function_scoped_fixture])
+        @given(name=st.text())
+        def test_that_silences_the_check(db, name):
+            assert db.query("SELECT name FROM users") == []
+            db.execute("INSERT INTO users VALUES (?)", (name,))
+
+        @given(name=st.none())
+        def test_with_env(env, name):
+            assert env.base.query("SELECT name FROM users") == []
+        """
+    )
+    result = pytester.runpytest_inprocess("-p", "no:cacheprovider")
+    result.assert_outcomes(passed=1, failed=2)
+    result.stdout.fnmatch_lines(["*FailedHealthCheck*function-scoped fixture*"])
+
+
+def test_a_machine_on_a_fork_closes_it(swept):
+    database = forklite.Database()
+    base = database.head.executescript(STATE + "CREATE TABLE part(item REFERENCES item(id));")
+    made = []
+    assert said("with `PRAGMA foreign_keys = ON`, as it is here")
+
+    class Items(RuleBasedStateMachine):
+        fails = False
+
+        def __init__(self):
+            super().__init__()
+            self.fork = base.fork()
+            made.append(self.fork)
+            self.stock = sqlite3.connect(":memory:", isolation_level=None)
+            self.stock.deserialize(base.to_bytes())
+            self.stock.execute("PRAGMA foreign_keys = ON")
+
+        @rule(id=st.integers(1, 4))
+        def add_part(self, id):
+            taken = []
+            for conn in (self.fork, self.stock):
+                try:
+                    conn.execute("INSERT INTO part VALUES (?)", (id,))
+                    taken.append(True)
+                except (forklite.SqliteError, sqlite3.IntegrityError):
+                    taken.append(False)
+            assert taken == [id < 4] * 2
+
+        @rule(id=st.integers(1, 4), name=st.none() | st.text())
+        def rename(self, id, name):
+            for conn in (self.fork, self.stock):
+                conn.execute("UPDATE item SET name = ? WHERE id = ?", (name, id))
+            assert not self.fails
+            rows = "SELECT * FROM item, log"
+            assert self.fork.query(rows) == self.stock.execute(rows).fetchall()
+
+        def teardown(self):
+            self.fork.close()
+            self.stock.close()
+
+    class Fails(Items):
+        fails = True
+
+    run_state_machine_as_test(Items, settings=settings(CHECKED, max_examples=20))
+    with pytest.raises(AssertionError):
+        run_state_machine_as_test(Fails, settings=CHECKED)
+    assert len(made) > 20 and all(fork.closed for fork in made)
+    assert database.stats()["live_forks"] == 0

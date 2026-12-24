@@ -873,6 +873,75 @@ def episode(env):                         # for SQL nobody read
   on one `sqlite3` connection do, and
   [cost less](https://github.com/rzz0/forklite#when-not-to-use-it).
 
+### Property tests with Hypothesis
+
+[Hypothesis](https://hypothesis.readthedocs.io) runs a test many times, and
+again while it shrinks an example that fails. Each of those runs can start at
+the base. A state machine does so with an episode of its own:
+
+<!-- example: a-machine-on-an-episode -->
+```python
+from forklite.env import Environment
+from hypothesis import strategies as st
+from hypothesis.stateful import RuleBasedStateMachine, invariant, rule
+
+env = Environment.load("app.db")
+ids = st.integers(1, 3)
+
+def delete(episode, id):                  # the code under test
+    episode.sql("DELETE FROM users WHERE id = ?", (id,))
+
+class Users(RuleBasedStateMachine):
+    def __init__(self):                   # called for each run
+        super().__init__()
+        self.episode = env.episode()
+        self.left = {1, 2, 3}
+
+    @rule(id=ids)
+    def delete_one(self, id):
+        delete(self.episode, id)
+        self.left.discard(id)
+
+    @rule(a=ids, b=ids)
+    def delete_in_either_order(self, a, b):
+        one, other = self.episode.branch(), self.episode.branch()
+        for branch, order in (one, (a, b)), (other, (b, a)):
+            for id in order:
+                delete(branch, id)
+        assert one.checkpoint().diff(other.checkpoint()).is_empty
+
+    @invariant()
+    def the_others_are_there(self):
+        assert {id for (id,) in self.episode.sql("SELECT id FROM users")} == self.left
+
+TestUsers = Users.TestCase
+```
+
+For the SQL the test wrote, open the fork inside the test:
+
+<!-- example: a-fork-for-each-example -->
+```python
+from hypothesis import given
+
+@given(name=st.text())
+def test_rename(name):
+    with env.base.fork() as db:
+        db.execute("UPDATE users SET name = ? WHERE id = 1", (name,))
+        assert db.query("SELECT name FROM users WHERE id = 1") == [(name,)]
+```
+
+- **Not with the fixture `db`** of the section above. pytest makes it once for a
+  test, and Hypothesis runs all the examples in that one, so each would see what
+  the last one wrote. Hypothesis fails such a test by a health check: leave the
+  check on. `env` is of the session and is a fixture to use here.
+- **A machine on a fork** opens it in `__init__` and closes it in `teardown`,
+  which is called after a run that failed too.
+- **To compare with stock SQLite**, give the same statements to a `sqlite3`
+  connection that starts at the bytes of the base, with
+  `PRAGMA foreign_keys = ON`, as it is here.
+- **With much data in the base**, compare two branches by a query of what the
+  rules touch: `diff` reads every table, in every example.
+
 ### Code that opens its own `sqlite3` connection
 
 Such code can start from a forklite state and be compared with it afterwards.
