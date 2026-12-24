@@ -19,7 +19,7 @@ classifiers = [
 dynamic = ["version"]
 
 [project.optional-dependencies]
-test = ["pytest>=8", "hypothesis>=6"]
+test = ["pytest>=8", "hypothesis>=6", "pytest-xdist>=3.7"]
 
 [tool.maturin]
 python-source = "python"
