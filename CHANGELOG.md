@@ -143,6 +143,17 @@ moving to a new major version of `rusqlite` counts as a breaking change.
   each. With 2,000 tables a diff took some thirty times as long. The rows of two
   schemas are matched in one pass as well, also where a schema written to by hand
   has thousands of rows under one name. The answers are the same.
+- `Snapshot::diff` leaves no table out in silence for what its schema says. In
+  an image whose schema was written to by hand a row can have the type `TABLE`,
+  which SQLite takes: that table is compared, where its differences were not in
+  the answer. A table can have two rows there, of which SQLite takes the one it
+  reads first: a diff that would have to read such a table fails with
+  `SQLITE_ERROR` and says so, where it compared by the wrong one or gave the
+  table twice. The summary, the coverage and the preview say of the first that
+  it is compared and of the second, as before, that it is `Unknown`. The same
+  error comes, in any schema, where an authorizer that `on_connect` left hides
+  the tables from their list by the answer `Ignore`; it was `Query returned no
+  rows`.
 - `Snapshot::diff_summary` counts the rows `diff` would list, table by
   table, and keeps none. It lists each table it did not compare with the
   reason, a virtual table and its shadow tables among them, and is then not

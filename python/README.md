@@ -305,7 +305,9 @@ of its rowid (`rowid`, `_rowid_`, `oid`) and two snapshots that store text
 in two encodings are not compared: the call raises `SqliteError`. So does
 any diff whose second snapshot has a table whose key and columns are more
 than 2000 together, changed or not, because SQLite gives a row 2000 values
-at most (`too many columns in result set`). Text that is not valid UTF-8, in
+at most (`too many columns in result set`), and one that would have to read a
+table for which a schema written to by hand has two rows, or a name that is not
+written as SQLite lists it. Text that is not valid UTF-8, in
 a row or a key the answer has to hold, raises a `forklite.Error` and no part
 of the answer is given; `CAST(v AS BLOB)` in a query reads such bytes. The
 Rust crate does not count `diff` as part of its stable API yet.
@@ -378,8 +380,8 @@ itself, `"virtual"`, `"shadow"` for a table in which a virtual table stores
 what it holds, or `"unknown"`. SQLite tells a shadow table by its name, with
 the help of the module of its virtual table. Where the module is not there
 the class is `"unknown"`, and so it is where the tables SQLite lists and the
-rows of `sqlite_schema` do not agree, one to one, which only a file whose schema
-was written to by hand brings about. Where the names of two virtual tables fit,
+rows of `sqlite_schema` do not agree, one to one and by name, which only a file
+whose schema was written to by hand brings about. Where the names of two virtual tables fit,
 `virtual_table` is `None`.
 
 `not_compared` is one of these words:
@@ -396,9 +398,11 @@ was written to by hand brings about. Where the names of two virtual tables fit,
 
 `diff_coverage` does not vouch for what `diff` does with an `"unknown"` table.
 `diff` gives the rows of one that may be a shadow table. Where the schema and
-SQLite do not agree, it can pass over the table, compare it by another statement
-than SQLite reads it by, or raise. Where the coverage sees that `diff` raises at
-a table, it has `"no_key"` or `"refused"` instead.
+SQLite do not agree it raises `SqliteError`, unless it does not read the table by
+the schema that is at odds: a table that is gone it does not read, and of one
+whose statement changed only what the second snapshot has. Where the coverage
+sees that `diff` raises for another reason, it has `"no_key"` or `"refused"`
+instead.
 
 A table that is new is compared: each of its rows was inserted. More reasons
 and classes can come, so take a word you do not know for a table that was not

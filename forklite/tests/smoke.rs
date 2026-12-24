@@ -3633,10 +3633,53 @@ fn a_long_name_takes_no_longer_than_its_length() -> Result<(), Error> {
     Ok(())
 }
 
-/// SQLite takes a row of the schema for a table's in more cases than a diff
-/// does, which misses such a table or reads it by the statement of another.
-/// What SQLite lists and what the rows of the schema say then do not agree,
-/// and neither call says that such a table was compared.
+/// SQLite takes the type of a row of the schema in any case, and up to a zero
+/// byte. There is no doubt which table such a row is for, and all four calls
+/// compare it.
+#[test]
+fn a_table_whose_type_is_written_in_capitals_is_compared_like_any_other() -> Result<(), Error> {
+    let made = |change: &str| {
+        format!(
+            "CREATE TABLE k(a, b, PRIMARY KEY (b)) WITHOUT ROWID; INSERT INTO k VALUES (1, 1);
+             CREATE TABLE t(v); INSERT INTO t VALUES (1), (2); {change}"
+        )
+    };
+    let (one, two) = (made(""), made("UPDATE t SET v = 7 WHERE v = 1; DELETE FROM k"));
+    let whole = {
+        let [first, second] = edited([(&one, ""), (&two, "")])?;
+        first.diff(&second)?
+    };
+    assert_eq!(whole.tables.len(), 2);
+    for typed in ["'TABLE'", "'tAbLe'", "'table' || char(0)", "'TABLE' || char(0) || 'view'"] {
+        let typed = format!("UPDATE sqlite_schema SET type = {typed}");
+        let [first, second] = edited([(&one, &typed), (&two, &typed)])?;
+        assert_eq!(first.diff(&second)?, whole, "{typed}");
+        let tables = ["k: application", "t: application"];
+        assert_eq!(covered(&first.diff_coverage(&second)?), tables, "{typed}");
+        let counts = [("k".to_owned(), Ok([1, 0, 0])), ("t".to_owned(), Ok([0, 0, 1]))];
+        assert_eq!(told(&first, &second)?, counts, "{typed}");
+        let (limits, summary) = (PreviewLimits::default(), first.diff_summary(&second)?);
+        is_part(&first.diff_preview(&second, &limits)?, limits, &whole, &summary);
+        // In one of the two alone it is another row of the schema, and the
+        // table is given whole, as one whose statement changed.
+        for (images, inserted) in
+            [([(&one, typed.as_str()), (&two, "")], 2), ([(&one, ""), (&two, typed.as_str())], 2)]
+        {
+            let [first, second] = edited(images.map(|(sql, edit)| (sql.as_str(), edit)))?;
+            let diff = first.diff(&second)?;
+            assert_eq!((diff.schema_removed.len(), diff.schema_added.len()), (2, 2), "{typed}");
+            let of_t: Vec<_> = diff.tables.iter().map(|t| (&*t.name, t.inserted.len())).collect();
+            assert_eq!(of_t, [("t", inserted)], "{typed}");
+            let replaced = |name| format!("{name}: application, changed, not compared: replaced");
+            assert_eq!(covered(&first.diff_coverage(&second)?), ["k", "t"].map(replaced));
+        }
+    }
+    Ok(())
+}
+
+/// Where SQLite lists another table than the rows of the schema say, a diff
+/// that would have to read it fails and says so, and the other calls say of the
+/// table that it is not known.
 #[test]
 fn a_table_on_which_sqlite_and_the_schema_do_not_agree_is_not_known() -> Result<(), Error> {
     let of_t = |change: &str| {
@@ -3652,51 +3695,53 @@ fn a_table_on_which_sqlite_and_the_schema_do_not_agree_is_not_known() -> Result<
     let as_one = "UPDATE sqlite_schema SET name = 't', tbl_name = 't',
                       sql = 'CREATE TABLE IF NOT EXISTS t' || substr(sql, 15)
                   WHERE name IN ('a', 'b');";
-    let (one, two) = (of_t(""), of_t("UPDATE t SET v = 2"));
+    let one = of_t("");
     let (longer, shorter) = (twice("(v, w DEFAULT 7)", "(v)"), twice("(v)", "(v, w DEFAULT 7)"));
-    let in_capitals = "UPDATE sqlite_schema SET type = 'TABLE' WHERE name = 't';";
-    let to_a_zero = "UPDATE sqlite_schema SET type = 'table' || char(0) WHERE name = 't';";
+    let gone = "CREATE TABLE u(v)".to_owned();
     let named_t = "UPDATE sqlite_schema SET name = 'T', tbl_name = 'T' WHERE name = 't';";
     let longer_name =
         "UPDATE sqlite_schema SET sql = 'CREATE TABLE IF NOT EXISTS t(v)' WHERE name = 't';";
-    // The row a diff goes by is the one SQLite does not.
-    let beside = "UPDATE sqlite_schema SET type = 'TABLE' WHERE name = 't' AND rowid = 1;";
-    let beside = &format!("{as_one} {beside}");
+    let beside = &format!(
+        "{as_one} UPDATE sqlite_schema SET type = 'TABLE' WHERE name = 't' AND rowid = 1;"
+    );
     let zero_beside = &beside.replace("'TABLE'", "'table' || char(0)");
     let other_name = &format!("{as_one} UPDATE sqlite_schema SET name = 'T' WHERE rowid = 1;");
     let unknown = |name: &str| format!("{name}: unknown, not compared: unknown");
     let changed = |name: &str| format!("{name}: unknown, changed, not compared: unknown");
+    let known_in_second = "t: application, changed, not compared: unknown".to_owned();
     let u = "u: application".to_owned();
-    // The last says whether a diff finds nothing, where it does not fail.
-    for (images, tables, empty) in [
-        ([(&one, in_capitals), (&two, in_capitals)], vec![unknown("t"), u.clone()], Some(true)),
-        ([(&one, to_a_zero), (&two, to_a_zero)], vec![unknown("t"), u.clone()], Some(true)),
-        // In one of the two alone. The class is as the second has it.
+    // The last says at which table a diff fails and in which snapshot, or how
+    // many rows it gives.
+    for (images, tables, answer) in [
+        // Of these two SQLite reads one by the first row and one by the other.
+        ([(&longer, as_one), (&shorter, as_one)], vec![unknown("t"), u.clone()], Err("t second")),
+        ([(&longer, as_one), (&longer, as_one)], vec![unknown("t"), u.clone()], Err("t second")),
+        ([(&longer, beside), (&shorter, beside)], vec![changed("t"), u.clone()], Err("t second")),
         (
-            [(&one, in_capitals), (&two, "")],
-            vec!["t: application, changed, not compared: unknown".to_owned(), u.clone()],
-            Some(false),
+            [(&longer, zero_beside), (&shorter, zero_beside)],
+            vec![changed("t"), u.clone()],
+            Err("t second"),
         ),
-        ([(&one, ""), (&two, in_capitals)], vec![changed("t"), u.clone()], Some(false)),
-        ([(&longer, as_one), (&shorter, as_one)], vec![unknown("t"), u.clone()], Some(true)),
         // The first has a row more than the second, which has one like the
         // other.
         (
             [(&longer, as_one), (&one, longer_name)],
-            vec!["t: application, changed, not compared: unknown".to_owned(), u.clone()],
-            Some(false),
+            vec![known_in_second.clone(), u.clone()],
+            Err("t first"),
         ),
-        ([(&longer, beside), (&shorter, beside)], vec![changed("t"), u.clone()], Some(false)),
+        ([(&one, longer_name), (&longer, as_one)], vec![changed("t"), u.clone()], Err("t second")),
+        // Nothing of the first is read here, and nothing is left out.
+        ([(&longer, as_one), (&one, "")], vec![known_in_second, u.clone()], Ok(1)),
+        ([(&longer, as_one), (&gone, "")], vec![unknown("t"), u.clone()], Ok(0)),
         (
-            [(&longer, zero_beside), (&shorter, zero_beside)],
-            vec![changed("t"), u.clone()],
-            Some(false),
+            [(&one, named_t), (&one, named_t)],
+            vec![unknown("T"), unknown("t"), u.clone()],
+            Err("T second"),
         ),
-        ([(&one, named_t), (&two, named_t)], vec![unknown("T"), unknown("t"), u.clone()], None),
         (
             [(&longer, other_name), (&longer, other_name)],
             vec![unknown("T"), unknown("t"), u.clone()],
-            None,
+            Err("T second"),
         ),
     ] {
         let what = format!("{images:?}");
@@ -3709,12 +3754,23 @@ fn a_table_on_which_sqlite_and_the_schema_do_not_agree_is_not_known() -> Result<
         let expected: Vec<Told> = unknown.chain([("u".to_owned(), Ok([0; 3]))]).collect();
         assert_eq!(told(&first, &second)?, expected, "{what}");
         assert!(!first.diff_summary(&second)?.is_empty(), "{what}");
-        assert_eq!(first.diff(&second).ok().map(|diff| diff.is_empty()), empty, "{what}");
+        assert!(!first.diff_preview(&second, &PreviewLimits::default())?.finished, "{what}");
+        match (first.diff(&second), answer) {
+            (Ok(diff), Ok(rows)) => {
+                let given: usize = diff.tables.iter().map(|table| table.inserted.len()).sum();
+                assert_eq!(given, rows, "{what}");
+                assert_eq!(diff.schema_removed.len(), 2, "{what}");
+            }
+            (Err(Error::Sqlite(why)), Err(at)) => {
+                let (table, snapshot) = at.split_once(' ').unwrap();
+                let said = why.to_string();
+                assert!(said.starts_with(&format!("table {table} cannot be compared")), "{said}");
+                assert!(said.contains(&format!("in the {snapshot} snapshot")), "{said}");
+                assert_eq!(why.sqlite_error_code(), Some(rusqlite::ErrorCode::Unknown), "{said}");
+            }
+            (given, _) => panic!("{what}: {given:?}"),
+        }
     }
-    // What differs in the first of these is what a query of `t` reads.
-    let [first, second] = edited([(&one, in_capitals), (&two, in_capitals)])?;
-    let v = |of: &Snapshot| of.read(|conn| conn.query_row("SELECT v FROM t", [], |r| r.get(0)));
-    assert_eq!((v(&first)?, v(&second)?), (1, 2));
     // A view that comes first is what the name means, and SQLite lists it.
     let both = "CREATE TABLE a(v); CREATE VIEW b AS SELECT 1 AS v; CREATE TABLE u(v)";
     let table_first = "UPDATE sqlite_schema SET name = 't', tbl_name = 't',
@@ -3724,8 +3780,28 @@ fn a_table_on_which_sqlite_and_the_schema_do_not_agree_is_not_known() -> Result<
     let view_first =
         &format!("{table_first} UPDATE sqlite_schema SET rowid = -1 WHERE type = 'view';");
     let [first, second] = edited([(both, table_first), (both, view_first)])?;
-    assert_eq!(covered(&first.diff_coverage(&second)?), [unknown("t"), u]);
-    assert!(!first.diff_summary(&second)?.is_empty());
+    // SQLite does not compare a table with a view, which says more.
+    let refused = "t: application, not compared: refused".to_owned();
+    for (from, to, snapshot, t) in
+        [(&first, &second, "second", unknown("t")), (&second, &first, "first", refused)]
+    {
+        assert_eq!(covered(&from.diff_coverage(to)?), [t, u.clone()]);
+        assert!(!from.diff_summary(to)?.is_empty());
+        let failed = from.diff(to).unwrap_err().to_string();
+        assert!(failed.contains(&format!("in the {snapshot} snapshot")), "{failed}");
+    }
+    // With this setting SQLite does not hold a row of what it attaches to its
+    // statement, and lists a table that no row says there is.
+    let lax: ConnectHook = Arc::new(|conn| conn.execute_batch("PRAGMA writable_schema=ON"));
+    let an_index = "UPDATE sqlite_schema SET type = 'index' WHERE name = 't';";
+    let alone = "CREATE TABLE t(v); INSERT INTO t VALUES (1)".to_owned();
+    for with_t in [&one, &alone] {
+        let [first, second] = edited([(&gone, ""), (with_t, an_index)])?;
+        let first = hooked(&first.export_bytes(), Some(&lax))?.head();
+        assert_eq!(covered(&first.diff_coverage(&second)?)[0], unknown("t"));
+        let failed = first.diff(&second).unwrap_err().to_string();
+        assert!(failed.contains("table t cannot be compared"), "{failed}");
+    }
     Ok(())
 }
 

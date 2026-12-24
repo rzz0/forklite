@@ -1083,6 +1083,42 @@ def test_a_table_that_was_not_compared_is_told_with_the_reason():
     assert words["NotCompared"] == set(reasons.values()) - {None}
 
 
+def written_by_hand(setup, edit):
+    """A snapshot of an image whose schema was written to by hand."""
+    with sqlite3.connect(":memory:", isolation_level=None) as conn:
+        conn.executescript(f"{setup}; PRAGMA writable_schema=ON; {edit}")
+        image = conn.serialize()
+    conn.close()
+    return forklite.loads(image).head
+
+
+def test_a_table_the_schema_names_in_another_way_is_compared_or_refused():
+    # SQLite takes the type of a table in any case.
+    capitals = "UPDATE sqlite_schema SET type = 'TABLE';"
+    first = written_by_hand("CREATE TABLE t(v); INSERT INTO t VALUES (1), (2);", capitals)
+    second = written_by_hand("CREATE TABLE t(v); INSERT INTO t VALUES (1), (3);", capitals)
+    (table,) = first.diff(second).tables
+    assert (table.name, [row.values for row in table.updated]) == ("t", [(3,)])
+    assert told(first.diff_coverage(second)) == {"t": None}
+    assert not first.diff_summary(second).is_empty
+
+    # Of two rows for one table SQLite reads it by the one that comes first.
+    two_rows = """UPDATE sqlite_schema SET name = 't', tbl_name = 't',
+                  sql = 'CREATE TABLE IF NOT EXISTS t' || substr(sql, 15);"""
+    first = written_by_hand(
+        "CREATE TABLE a(v, w); CREATE TABLE b(v); INSERT INTO a VALUES (1, 2);", two_rows
+    )
+    second = written_by_hand(
+        "CREATE TABLE a(v); CREATE TABLE b(v, w); INSERT INTO a VALUES (1);", two_rows
+    )
+    with pytest.raises(forklite.SqliteError, match="table t cannot be compared") as failed:
+        first.diff(second)
+    assert failed.value.code == failed.value.extended_code == sqlite3.SQLITE_ERROR
+    assert told(first.diff_coverage(second)) == {"t": "unknown"}
+    assert told(first.diff_summary(second)) == {"t": "unknown"}
+    assert not first.diff_preview(second).finished
+
+
 def test_a_summary_and_a_coverage_do_not_change_and_say_what_they_hold():
     first, second = two_on_a_fork(
         "CREATE TABLE t(v); CREATE TABLE u(v); CREATE VIRTUAL TABLE r USING rtree(id, a, b);",
