@@ -47,17 +47,22 @@ import traceback
 from _thread import start_new_thread
 from concurrent.futures import ThreadPoolExecutor
 from queue import Empty, SimpleQueue
+from time import perf_counter_ns
 from types import GenericAlias
 
-from . import Database, Snapshot
+from . import Database, Snapshot, SqliteError
 from . import load as _load
 from . import loads as _loads
+from ._forklite import _Counts
 
 __all__ = ["Environment", "Episode", "Outcome"]
 
 # How long the thread that called `map` waits before it looks up, in seconds:
 # before Python 3.14 it takes no interrupt on Windows while it waits.
 _MOMENT = 0.05
+
+# SQLite's result codes for an error of the SQL and for a refusal.
+_SQLITE_ERROR, _SQLITE_AUTH = 1, 23
 
 
 class Environment:
@@ -624,6 +629,14 @@ class Outcome:
         return self._exception
 
 
+def _is_refusal(error):
+    # The codes of SQLite: a function that is refused has that of a misspelt
+    # one, and only the message, which SQLite begins with these words, tells.
+    return error.code == _SQLITE_AUTH or (
+        error.code == _SQLITE_ERROR and str(error).startswith("not authorized to use function")
+    )
+
+
 class Episode:
     """A line of snapshots that starts at the base of its environment, or
     where another episode was if it is a branch of that one.
@@ -633,7 +646,7 @@ class Episode:
     the snapshot they found, and the statement of one of them is lost.
     """
 
-    __slots__ = ("_current", "_environment")
+    __slots__ = ("_counts", "_current", "_environment")
 
     def __init__(self, environment):
         if not isinstance(environment, Environment):
@@ -642,6 +655,7 @@ class Episode:
             )
         self._environment = environment
         self._current = environment.base
+        self._counts = _Counts()
 
     @property
     def environment(self):
@@ -657,10 +671,19 @@ class Episode:
         was, with nothing of what it wrote. One that writes nothing leaves
         the episode at the same snapshot.
         """
-        with self._current.begin() as transaction:
-            rows = transaction.query(statement, params)
-        self._current = transaction.snapshot
-        return rows
+        began = perf_counter_ns()
+        transaction, refused = None, False
+        try:
+            with self._current.begin() as transaction:
+                rows = transaction.query(statement, params)
+            self._current = transaction.snapshot
+            return rows
+        except SqliteError as error:
+            refused = _is_refusal(error)
+            raise
+        finally:
+            given = transaction is not None and transaction._given
+            self._counts.add(given, given and refused, perf_counter_ns() - began)
 
     def checkpoint(self):
         """The snapshot the episode is at. It never changes, and it is kept
@@ -711,3 +734,45 @@ class Episode:
         """What differs between the base and the snapshot the episode is at,
         as `base.diff(checkpoint())`."""
         return self._environment.base.diff(self._current)
+
+    def stats(self):
+        """What the episode did so far, and how far it is from the base, as a
+        `dict` with four keys.
+
+        `statements` is how many calls of `sql` handed their statement to
+        SQLite, whatever became of it: one that fails, is refused, is stopped
+        by the deadline or is over a limit or the quota counts as one that
+        returns does. A call that raises before that does not count: its
+        statement is not a `str` or has a NUL character, its parameters are
+        not a sequence or a mapping of values SQLite has, or there was no
+        connection to be had. Too few or too many parameters are found by
+        asking SQLite, so that call counts.
+
+        `refused` is how many of `statements` the policy refused: those that
+        raised `SqliteError` with the code `SQLITE_AUTH`, or with the message
+        `not authorized to use function`. A `SAVEPOINT` that a page quota
+        refuses is among them.
+
+        `sql_seconds` is the time spent inside `sql`, from the start of each
+        call to its end. The wait for a connection, one of the pool or a new
+        one, is in it, and so are the calls that are not in `statements`. The
+        time between two calls is not.
+
+        `pages_changed` is how many pages of 4 KiB of the snapshot the
+        episode is at are not shared with the base. It says what was copied
+        and not which rows differ, and is not the memory the episode holds
+        alone: a checkpoint or a branch may share these pages.
+
+        The first three are of the work: `rewind` and `reset` keep them, and
+        a `branch` starts at zero. The last is of where the episode is and
+        moves with it. A call from another thread is counted too, also one
+        whose statement is lost because two ran at once. What a subclass
+        does in a `sql` of its own is counted if it calls this one.
+        """
+        statements, refused, seconds = self._counts.read()
+        return {
+            "statements": statements,
+            "refused": refused,
+            "sql_seconds": seconds,
+            "pages_changed": self._current._pages_not_shared_with(self._environment.base),
+        }

@@ -1996,6 +1996,21 @@ impl Snapshot {
         }
     }
 
+    /// How many 4 KiB pages of this snapshot `other` does not share: those
+    /// written since the two were one version, and all of them when they
+    /// never were. A page that only `other` has, because this database is
+    /// shorter, is not a page of this snapshot and is not counted.
+    ///
+    /// It says what was copied and not what differs: a page written back to
+    /// the bytes it had can be counted. No page is read, and the cost
+    /// follows what the two do not share, not the size of the database.
+    ///
+    /// Not part of the stable API.
+    #[doc(hidden)]
+    pub fn pages_not_shared_with(&self, other: &Snapshot) -> u64 {
+        self.table.count_pages_not_shared_with(&other.table)
+    }
+
     /// The database as a SQLite file image.
     pub fn export_bytes(&self) -> Vec<u8> {
         self.table.to_bytes()

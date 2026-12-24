@@ -320,6 +320,7 @@ before = episode.checkpoint()         # a snapshot, kept for as long as you keep
 episode.sql("DELETE FROM users WHERE id = ?", (2,))
 changes = episode.diff()              # from the base to where the episode is
 other = episode.branch()              # a second episode, from where this one is
+counts = episode.stats()              # what it ran, and the pages it changed
 episode.rewind(before)                # back to the checkpoint
 episode.reset()                       # back to the base
 
@@ -341,7 +342,7 @@ failures = [outcome.error_message for outcome in outcomes if not outcome.ok]
 | Object | What it is |
 |---|---|
 | `Environment` | A database and a base: `database`, `base`, `episode()` for a new episode, `run`, `map`. `Environment(database, base=None)` is of a database you opened; `Environment.load(path)` and `Environment.loads(data)` open one |
-| `Episode` | A line of snapshots, from the base or from where another episode was: `sql`, `checkpoint`, `branch`, `rewind`, `reset`, `diff`, and `environment` |
+| `Episode` | A line of snapshots, from the base or from where another episode was: `sql`, `checkpoint`, `branch`, `rewind`, `reset`, `diff`, `stats`, and `environment` |
 | `Outcome` | What became of one item of `map`: `ok`, `value`, `error_type`, `error_message`, `error_text`, `exception` |
 
 **What holds the SQL is the database.** An episode runs its statements under
@@ -391,6 +392,31 @@ its own and nothing to close, and its SQL is held to what the database was
 opened with. `episode.checkpoint().fork()` opens a `Fork` of where an episode
 is. The two are two episodes, and each may be on a thread of its own.
 `branch()` is a use of the first: call it on the thread that has that one.
+
+**`stats()` says what an episode did**, as a `dict`:
+
+| Key | What it is |
+|---|---|
+| `statements` | The calls of `sql` that handed their statement to SQLite, whatever became of it: one that fails, is refused, is stopped by the deadline or is over a limit or the quota counts as one that returns does |
+| `refused` | Those of `statements` the policy refused: they raised `SqliteError` with `sqlite3.SQLITE_AUTH`, or with the message `not authorized to use function`. A `SAVEPOINT` that a page quota refuses is among them |
+| `sql_seconds` | The time spent inside `sql`, from the start of each call to its end. The wait for a connection, one of the pool or a new one, is in it |
+| `pages_changed` | How many pages of 4 KiB of the snapshot the episode is at are not shared with the base |
+
+A call that raises before SQLite has its statement is not in `statements`,
+and its time is in `sql_seconds`: the statement is not a `str` or has a NUL
+character, the parameters are not a sequence or a mapping of values SQLite
+has, or there was no connection to be had. Too few or too many parameters are
+found by asking SQLite, so that call counts. The time between two calls is in
+none of the four.
+
+The first three are of the work: `rewind` and `reset` keep them, and a
+`branch()` starts at zero. `pages_changed` is of where the episode is and
+moves with it. It says what was copied and not which rows differ: a change
+that a second statement undoes leaves an empty `diff()` and pages that were
+written. Nor is it the memory the episode holds alone, as a checkpoint or a
+branch may share those pages. With `map`, `on_outcome` is given the episode
+and can ask it. What a subclass does in a `sql` of its own is counted if it
+calls the one of `Episode`.
 
 **`run(task, episodes, workers=None)`** calls `task(episode)` for each of
 `episodes` new episodes on a pool of threads and returns what the calls

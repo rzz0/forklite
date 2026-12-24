@@ -766,14 +766,14 @@ impl PageTable {
         self.each_changed(other, |_| ControlFlow::Break(())).is_continue()
     }
 
-    /// How many indexes [`PageTable::changed_pages`] would list, with no
-    /// list made. Nothing in the library asks for it yet, so it is built
-    /// for the tests alone, which hold the walk to it.
-    #[cfg(test)]
-    pub(crate) fn count_changed_pages(&self, other: &PageTable) -> u64 {
+    /// How many of the indexes [`PageTable::changed_pages`] would list are
+    /// pages of this table, with no list made. Those past its end are not:
+    /// they are pages `other` has and this table, which is shorter, has not.
+    pub(crate) fn count_pages_not_shared_with(&self, other: &PageTable) -> u64 {
+        let end = self.page_count();
         let mut count = 0_u64;
-        let ControlFlow::Continue(()) = self.each_changed(other, |_| {
-            count = count.saturating_add(1);
+        let ControlFlow::Continue(()) = self.each_changed(other, |index| {
+            count = count.saturating_add(u64::from(index < end));
             ControlFlow::<Infallible>::Continue(())
         });
         count
@@ -1257,8 +1257,8 @@ mod tests {
     /// What `changed_pages` answers, and how many nodes it looked into to
     /// find it. Whichever table is asked, the answer is the same, and the
     /// two other uses of the walk agree with it: the count is of that list
-    /// and looks into the same nodes, and every page is shared when the
-    /// list is empty.
+    /// up to the end of the table asked, and looks into the same nodes, and
+    /// every page is shared when the list is empty.
     fn changed(a: &PageTable, b: &PageTable) -> (Vec<u64>, u64) {
         probe::take_nodes_walked();
         let changed = a.changed_pages(b);
@@ -1266,7 +1266,8 @@ mod tests {
         assert_eq!(b.changed_pages(a), changed, "asked the other way round");
         assert_eq!(probe::take_nodes_walked(), walked, "nodes looked into the other way round");
         for (x, y) in [(a, b), (b, a)] {
-            assert_eq!(x.count_changed_pages(y), changed.len() as u64);
+            let own = changed.iter().filter(|&&index| index < x.page_count()).count();
+            assert_eq!(x.count_pages_not_shared_with(y), own as u64);
             assert_eq!(probe::take_nodes_walked(), walked, "nodes the count looked into");
             assert_eq!(first_change(x, y).0, !changed.is_empty());
         }
@@ -1694,10 +1695,13 @@ mod tests {
                     let changed = a.changed_pages(b);
                     prop_assert!(changed.windows(2).all(|pair| pair[0] < pair[1]));
                     prop_assert_eq!(&changed, &b.changed_pages(a));
-                    // The other uses of the walk say the same of the list
-                    // and do not make it. One is asked each way round: a
-                    // walk is most of what this test costs under Miri.
-                    prop_assert_eq!(a.count_changed_pages(b), changed.len() as u64);
+                    // The other uses of the walk say the same of the list,
+                    // the count of the pages `a` has, and do not make it.
+                    // One is asked each way round: a walk is most of what
+                    // this test costs under Miri.
+                    let end = model_a.len().div_ceil(PAGE_SIZE) as u64;
+                    let own = changed.iter().filter(|&&index| index < end).count();
+                    prop_assert_eq!(a.count_pages_not_shared_with(b), own as u64);
                     prop_assert_eq!(b.shares_every_page(a), changed.is_empty());
                     let pages = model_a.len().max(model_b.len()).div_ceil(PAGE_SIZE);
                     for page in 0..pages {

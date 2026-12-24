@@ -110,6 +110,10 @@ def test_the_example_of_the_episodes_runs(tmp_path, monkeypatch):
     assert (changes.schema_removed, changes.schema_added) == ((), ())
     (users,) = changes.tables
     assert (users.name, users.deleted, users.inserted, users.updated) == ("users", ((2,),), (), ())
+    # Two statements ran, and of the pages one row was deleted from and the
+    # first, which every write changes, there is no more.
+    counts = names["counts"]
+    assert (counts["statements"], counts["refused"], counts["pages_changed"]) == (2, 0, 2)
     # The branch is where the episode was when it was made, on the same base.
     other = names["other"]
     assert other is not episode and other.environment is env

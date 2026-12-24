@@ -1,6 +1,7 @@
 //! A transaction that Python holds open between calls.
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use forklite::rusqlite::Connection;
 use pyo3::prelude::*;
@@ -31,6 +32,8 @@ const ENDED: &str = "the transaction has ended";
 #[pyclass(module = "forklite", frozen)]
 pub(crate) struct Transaction {
     state: Mutex<State>,
+    /// Whether a statement was handed to SQLite here, whatever became of it.
+    given: AtomicBool,
     /// The limits and the mark of the database, for what a statement
     /// returns here and for the snapshot the transaction commits.
     home: Home,
@@ -38,7 +41,7 @@ pub(crate) struct Transaction {
 
 impl Transaction {
     pub(crate) fn begun(tx: forklite::OpenTransaction, home: Home) -> Self {
-        Transaction { state: Mutex::new(State::Open(tx)), home }
+        Transaction { state: Mutex::new(State::Open(tx)), given: AtomicBool::new(false), home }
     }
 
     /// Runs `work` on the connection of the transaction, with the
@@ -48,9 +51,13 @@ impl Transaction {
         py: Python<'_>,
         work: impl FnOnce(&Connection) -> Result<T, Fail> + Send,
     ) -> PyResult<T> {
-        let state = &self.state;
+        let (state, given) = (&self.state, &self.given);
         let done = py.detach(|| match &*lock(state) {
-            State::Open(tx) => work(tx.conn().ok_or(Fail::Closed(ENDED))?),
+            State::Open(tx) => {
+                let conn = tx.conn().ok_or(Fail::Closed(ENDED))?;
+                given.store(true, Ordering::Relaxed);
+                work(conn)
+            }
             State::Committed(_) | State::RolledBack => Err(Fail::Closed(ENDED)),
         })?;
         Ok(done)
@@ -168,6 +175,14 @@ impl Transaction {
     fn is_open(&self, py: Python<'_>) -> bool {
         let state = &self.state;
         py.detach(|| matches!(&*lock(state), State::Open(_)))
+    }
+
+    /// For `Episode.stats`, and no part of the API: whether a call got as
+    /// far as handing its statement to SQLite. One whose arguments cannot be
+    /// taken does not.
+    #[getter]
+    fn _given(&self) -> bool {
+        self.given.load(Ordering::Relaxed)
     }
 
     fn __enter__(slf: Bound<'_, Self>) -> Bound<'_, Self> {

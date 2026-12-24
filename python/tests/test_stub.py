@@ -26,7 +26,7 @@ MODULES = {
         30,
         3,
     ),
-    "forklite.env": (forklite.env, "env.pyi", {"T", "Item", "Policy"}, 10, 0),
+    "forklite.env": (forklite.env, "env.pyi", {"T", "Item", "Policy", "Stats"}, 10, 0),
 }
 EACH = pytest.mark.parametrize("name", MODULES)
 
@@ -189,3 +189,6 @@ def test_every_function_takes_what_the_stub_says(name):
 def test_stats_have_the_keys_the_stub_gives_them():
     fields = set(defined(defined(stub().body)["Stats"].body))
     assert fields == set(forklite.Database().stats())
+    fields = set(defined(defined(stub("env.pyi").body)["Stats"].body))
+    episode = forklite.env.Environment(forklite.Database()).episode()
+    assert fields == set(episode.stats())
