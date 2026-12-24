@@ -39,8 +39,9 @@
 //!
 //! Not part of the stable API.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
+use std::hash::{BuildHasher, RandomState};
 
 use rusqlite::types::{Value, ValueRef};
 use rusqlite::{Connection, Row, Rows, Statement, ffi};
@@ -550,33 +551,91 @@ fn objects(conn: &Connection, of: &str) -> rusqlite::Result<Vec<Object>> {
     .collect()
 }
 
+/// The rowids of objects, in the first schema and in the second.
+type Rowids = (BTreeSet<i64>, BTreeSet<i64>);
+
 /// Which objects both schemas have under one statement: their rowids in the
 /// first and in the second. SQLite compares the statements, so one that is
 /// in no answer is never copied out of it.
-fn unchanged(
-    conn: &Connection,
-    before: &[Object],
-    after: &[Object],
-) -> rusqlite::Result<(BTreeSet<i64>, BTreeSet<i64>)> {
-    let mut named: BTreeMap<_, Vec<i64>> = BTreeMap::new();
-    for is in after {
-        named.entry(&is.names).or_default().push(is.rowid);
+fn unchanged(conn: &Connection, before: &[Object], after: &[Object]) -> rusqlite::Result<Rowids> {
+    let mut named: BTreeMap<_, [Vec<i64>; 2]> = BTreeMap::new();
+    for (side, objects) in [before, after].into_iter().enumerate() {
+        for object in objects {
+            named.entry(&object.names).or_default()[side].push(object.rowid);
+        }
     }
-    let mut same = conn.prepare(&format!(
+    let mut stmt = conn.prepare(&format!(
         "SELECT a.sql IS b.sql FROM main.sqlite_schema AS a, {SECOND}.sqlite_schema AS b \
          WHERE a.rowid = ?1 AND b.rowid = ?2"
     ))?;
-    let (mut in_first, mut in_second) = (BTreeSet::new(), BTreeSet::new());
-    for was in before {
-        // One, but in a schema somebody wrote to by hand.
-        for is in named.get(&was.names).into_iter().flatten() {
-            if same.query_row([was.rowid, *is], |row| row.get(0))? {
-                in_first.insert(was.rowid);
-                in_second.insert(*is);
+    let mut same = |was, is| stmt.query_row([was, is], |row| row.get(0));
+    let mut out = Rowids::default();
+    let hashes = RandomState::new();
+    for rows in named.values() {
+        // One and one, but in a schema somebody wrote to by hand. That can
+        // have thousands under one name, too many to compare each with each.
+        if rows.iter().all(|rows| rows.len() <= 1) {
+            pair(rows, &mut same, &mut out)?;
+        } else if rows.iter().all(|rows| !rows.is_empty()) {
+            let mut alike: HashMap<u64, [Vec<i64>; 2]> = HashMap::new();
+            for (side, of) in ["main", SECOND].into_iter().enumerate() {
+                for rowid in &rows[side] {
+                    let hash = hash_of_statement(conn, of, *rowid, &hashes)?;
+                    alike.entry(hash).or_default()[side].push(*rowid);
+                }
+            }
+            for rows in alike.values() {
+                pair(rows, &mut same, &mut out)?;
             }
         }
     }
-    Ok((in_first, in_second))
+    Ok(out)
+}
+
+/// Puts each of `rows` in `out` that is the `same` as one of the other side.
+/// Where all of them are the same, each is compared once.
+fn pair(
+    [first, second]: &[Vec<i64>; 2],
+    same: &mut dyn FnMut(i64, i64) -> rusqlite::Result<bool>,
+    out: &mut Rowids,
+) -> rusqlite::Result<()> {
+    for was in first {
+        for is in second {
+            if same(*was, *is)? {
+                out.0.insert(*was);
+                out.1.insert(*is);
+                break;
+            }
+        }
+    }
+    // Of one and one the answer is known.
+    if first.len() <= 1 && second.len() <= 1 {
+        return Ok(());
+    }
+    for is in second {
+        if out.1.contains(is) {
+            continue;
+        }
+        for was in first {
+            if same(*was, *is)? {
+                out.1.insert(*is);
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A hash of the statement of row `rowid` of a schema, which is read where it
+/// is. SQLite reads no schema with a statement that is a number.
+fn hash_of_statement(
+    conn: &Connection,
+    of: &str,
+    rowid: i64,
+    hashes: &RandomState,
+) -> rusqlite::Result<u64> {
+    conn.prepare_cached(&format!("SELECT sql FROM {of}.sqlite_schema WHERE rowid = ?1"))?
+        .query_row([rowid], |row| Ok(hashes.hash_one(row.get_ref(0)?.as_bytes_or_null()?)))
 }
 
 /// The rows of `sqlite_schema` of database `of` for its `objects`, but for
@@ -717,6 +776,35 @@ struct Listed {
     /// `table`, `virtual` or `shadow`.
     kind: String,
     without_rowid: bool,
+}
+
+/// The tables of the two databases as SQLite lists them, by name, without
+/// `sqlite_schema`. SQLite lists all of them whichever it is asked for, so it
+/// is asked once in a call, and not for each table. To list them it opens the
+/// virtual tables, and the module of one may read what it keeps of its
+/// settings.
+fn listed(conn: &Connection, clock: &Clock) -> rusqlite::Result<[BTreeMap<String, Listed>; 2]> {
+    let mut out = [BTreeMap::new(), BTreeMap::new()];
+    // It is not stopped while it compiles the views of the two. The rows are
+    // told apart here and not by the statement, which is then shorter than
+    // the one that reads a schema, and has no condition: a limit that
+    // `on_connect` set and that takes the rest of a diff takes this too.
+    let mut stmt = prepared(conn, clock, "SELECT schema, name, type, wr FROM pragma_table_list")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let [first, second] = &mut out;
+        let side = match row.get_ref(0)?.as_bytes_or_null()? {
+            Some(b"main") => first,
+            Some(of) if of == SECOND.as_bytes() => second,
+            _ => continue,
+        };
+        // What an authorizer has read as NULL is no table to know.
+        let told = [row.get_ref(1)?.as_bytes_or_null()?, row.get_ref(2)?.as_bytes_or_null()?];
+        if !matches!(told, [None | Some(b"sqlite_schema"), _] | [_, None | Some(b"view")]) {
+            side.insert(row.get(1)?, Listed { kind: row.get(2)?, without_rowid: row.get(3)? });
+        }
+    }
+    Ok(out)
 }
 
 /// The shape of table `name` of the second snapshot, or why it has none. A
@@ -1163,18 +1251,17 @@ fn asked(
 /// database [`SECOND`], as long as `held` lets it.
 pub(crate) fn compare(conn: &Connection, held: &mut Held<'_>) -> rusqlite::Result<Diff> {
     let Schemas { removed, added, tables: names } = schemas(conn, held)?;
+    // With no table there is nothing to ask about.
+    let [_, listed] =
+        if names.is_empty() { Default::default() } else { listed(conn, &held.clock)? };
     let mut tables = Vec::new();
     for (name, unchanged) in names {
         // The statements about a small table are over before SQLite asks
         // the clock, and there can be any number of small tables.
         held.clock.check()?;
-        let listed = conn.query_row(
-            "SELECT type, wr FROM pragma_table_list WHERE schema = ?1 AND name = ?2",
-            [SECOND, &name],
-            |row| Ok(Listed { kind: row.get(0)?, without_rowid: row.get(1)? }),
-        )?;
+        let listed = listed.get(&name).ok_or(rusqlite::Error::QueryReturnedNoRows)?;
         let Asked { shape, deleted, inserted, updated, .. } =
-            match asked(conn, &name, &listed, unchanged)? {
+            match asked(conn, &name, listed, unchanged)? {
                 Ok(asked) => asked,
                 Err(NotCompared::Virtual) => continue,
                 Err(_) => {
@@ -1291,38 +1378,12 @@ struct Described {
     virtual_table: Option<String>,
 }
 
-/// The tables of the two databases as SQLite lists them, by name, without
-/// `sqlite_schema`. To list them SQLite opens the virtual tables, and the
-/// module of one may read what it keeps of its settings.
-fn described(
-    conn: &Connection,
-    clock: &Clock,
-) -> rusqlite::Result<[BTreeMap<String, Described>; 2]> {
-    let mut listed = [Vec::new(), Vec::new()];
-    // One question for both: SQLite lists every database whichever it is
-    // asked for, and is not stopped while it compiles their views.
-    let mut stmt = prepared(
-        conn,
-        clock,
-        "SELECT schema = 'main', name, type, wr FROM pragma_table_list \
-         WHERE schema IN ('main', ?1) AND type <> 'view' AND name <> 'sqlite_schema'",
-    )?;
-    let mut rows = stmt.query([SECOND])?;
-    while let Some(row) = rows.next()? {
-        let table = (row.get(1)?, Listed { kind: row.get(2)?, without_rowid: row.get(3)? });
-        let [first, second] = &mut listed;
-        if row.get(0)? { first.push(table) } else { second.push(table) }
-    }
-    let [first, second] = listed;
-    Ok([classed(conn, clock, "main", first)?, classed(conn, clock, SECOND, second)?])
-}
-
 /// Says of each table `listed` of database `of` what it is.
 fn classed(
     conn: &Connection,
     clock: &Clock,
     of: &str,
-    listed: Vec<(String, Listed)>,
+    listed: BTreeMap<String, Listed>,
 ) -> rusqlite::Result<BTreeMap<String, Described>> {
     // The virtual tables, and whether SQLite asked the module of each which
     // names are its own. It did not ask one it does not have, or that does
@@ -1472,7 +1533,9 @@ fn each_table(
     schemas: &Matched,
     mut then: impl FnMut(Table) -> rusqlite::Result<()>,
 ) -> rusqlite::Result<()> {
-    let [first, second] = described(conn, clock)?;
+    let [first, second] = listed(conn, clock)?;
+    let first = classed(conn, clock, "main", first)?;
+    let second = classed(conn, clock, SECOND, second)?;
     let mut names = BTreeMap::new();
     name_tables(&mut names, 0, clock, &schemas.before, &first)?;
     name_tables(&mut names, 1, clock, &schemas.after, &second)?;
@@ -1920,6 +1983,88 @@ mod tests {
             let empty = Db::new(Options::default()).unwrap().head();
             let failed = empty.diff(&second).unwrap_err().to_string();
             assert!(failed.contains(why), "{failed}");
+        }
+    }
+
+    /// Rows of one hash are most often of one statement, and need not be. Of
+    /// one statement each is compared once, and a hash that two statements
+    /// have changes no answer.
+    #[test]
+    fn rows_of_a_schema_are_paired_by_what_they_say_and_not_by_their_hash() {
+        let paired = |first: &[(i64, char)], second: &[(i64, char)]| {
+            let rowids = |of: &[(i64, char)]| of.iter().map(|(rowid, _)| *rowid).collect();
+            let says = |of: &[(i64, char)], rowid| of.iter().find(|row| row.0 == rowid).unwrap().1;
+            let (mut asked, mut out) = (0, Rowids::default());
+            let mut same = |was, is| {
+                asked += 1;
+                Ok(says(first, was) == says(second, is))
+            };
+            pair(&[rowids(first), rowids(second)], &mut same, &mut out).unwrap();
+            (Vec::from_iter(out.0), Vec::from_iter(out.1), asked)
+        };
+        assert_eq!(paired(&[(1, 'a')], &[(5, 'a')]), (vec![1], vec![5], 1));
+        assert_eq!(paired(&[(1, 'a')], &[(5, 'b')]), (vec![], vec![], 1));
+        assert_eq!(paired(&[(1, 'a')], &[]), (vec![], vec![], 0));
+        let (first, second, _) =
+            paired(&[(1, 'a'), (2, 'b'), (3, 'c')], &[(4, 'c'), (5, 'd'), (6, 'a'), (7, 'a')]);
+        assert_eq!((first, second), (vec![1, 3], vec![4, 6, 7]));
+        let many = |from: i64| (from..from + 100).map(|rowid| (rowid, 'a')).collect::<Vec<_>>();
+        let (first, second, asked) = paired(&many(0), &many(500));
+        assert_eq!((first.len(), second.len()), (100, 100));
+        assert!(asked < 200, "{asked}");
+    }
+
+    /// Many rows of one name, which only a schema written to by hand has. A
+    /// row is in the answer when the other schema has none like it.
+    #[test]
+    #[cfg_attr(miri, ignore = "calls into SQLite, which Miri cannot run")]
+    fn rows_of_a_schema_that_have_one_name_are_told_apart_by_their_statements() {
+        let view = |n: u8| format!("CREATE VIEW IF NOT EXISTS w AS SELECT {n}");
+        // Text, the same bytes as a blob, and what is no UTF-8.
+        let values = [
+            format!("'{}'", view(1)),
+            format!("CAST('{}' AS BLOB)", view(1)),
+            format!("'{}'", view(2)),
+            format!("CAST(CAST('{}' AS BLOB) || x'202d2dff' AS TEXT)", view(3)),
+            format!("'{}'", view(4)),
+        ];
+        let made = |rows: &[usize]| {
+            let fork = Db::new(Options::default()).unwrap().fork().unwrap();
+            fork.conn().execute_batch("CREATE TABLE t(v); PRAGMA writable_schema=ON").unwrap();
+            for at in rows {
+                let sql = format!(
+                    "INSERT INTO sqlite_schema VALUES ('view', 'w', 'w', 0, {})",
+                    values[*at]
+                );
+                fork.conn().execute_batch(&sql).unwrap();
+            }
+            fork.into_snapshot().unwrap()
+        };
+        // Only statements that are text, and so can be given, are in one alone.
+        for (first, second) in [
+            (vec![0, 1, 3, 2, 0], vec![3, 0, 1, 1]),
+            (vec![2, 2, 0], vec![4, 0, 0, 4]),
+            (vec![3, 3, 1], vec![1, 3]),
+            (vec![0, 2], vec![]),
+            (vec![2], vec![0, 2, 0]),
+        ] {
+            let only = |of: &[usize], other: &[usize]| {
+                let mut only: Vec<_> = of.iter().filter(|at| !other.contains(at)).collect();
+                only.sort();
+                only.into_iter().map(|at| values[*at].trim_matches('\'').to_owned()).collect()
+            };
+            let expected: [Vec<String>; 2] = [only(&first, &second), only(&second, &first)];
+            let (before, after) = (made(&first), made(&second));
+            let diff = before.diff(&after).unwrap();
+            let given = [diff.schema_removed, diff.schema_added].map(|rows| {
+                let mut given: Vec<_> = rows.into_iter().map(|row| row.sql.unwrap()).collect();
+                given.sort();
+                given
+            });
+            assert_eq!(given, expected, "{first:?} and {second:?}");
+            let summary = before.diff_summary(&after).unwrap();
+            let counted = [summary.schema_removed, summary.schema_added];
+            assert_eq!(counted, expected.map(|rows| number(rows.len())));
         }
     }
 

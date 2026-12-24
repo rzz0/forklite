@@ -2857,6 +2857,25 @@ mod tests {
         second.compared_on(&conn, &Clock::started(None), ask)
     }
 
+    /// A diff whose second snapshot has no table has nothing to ask of a list
+    /// of them, and goes by none.
+    #[test]
+    #[cfg_attr(miri, ignore = "calls into SQLite, which Miri cannot run")]
+    fn a_diff_with_no_table_to_read_does_not_ask_for_the_tables() {
+        let unlisted = |second: &str| {
+            let both = (snapshot_of("CREATE TABLE old(v)"), snapshot_of(second));
+            diff_after(&both, |conn| {
+                conn.authorizer(Some(|asked: AuthContext<'_>| match asked.action {
+                    AuthAction::Pragma { pragma_name: "table_list", .. } => Authorization::Deny,
+                    _ => Authorization::Allow,
+                }))
+            })
+        };
+        let diff = unlisted("CREATE VIEW w AS SELECT 1").unwrap();
+        assert_eq!((diff.schema_removed.len(), diff.schema_added.len()), (1, 1));
+        assert!(unlisted("CREATE TABLE new(v)").is_err());
+    }
+
     fn snapshot_of(sql: &str) -> Snapshot {
         let fork = Db::new(Options::default()).unwrap().fork().unwrap();
         fork.conn().execute_batch(sql).unwrap();
@@ -3057,6 +3076,62 @@ mod tests {
             ran
         };
         assert_eq!(instructions(5_000), instructions(5));
+    }
+
+    /// Four times the tables, or four times the rows of the schema under one
+    /// name, are four times the instructions in each of the four calls. A list
+    /// of the tables for each of them, or a comparison of each such row with
+    /// each, would be sixteen times as many.
+    #[test]
+    #[cfg_attr(miri, ignore = "calls into SQLite, which Miri cannot run")]
+    fn the_cost_of_a_diff_follows_the_number_of_tables_and_not_its_square() {
+        let tables = |n: u32| (0..n).map(|i| format!("CREATE TABLE t{i}(a, b);")).collect();
+        let keyed = |n: u32| {
+            let table = |i| format!("CREATE TABLE t{i}(a, b, PRIMARY KEY (a)) WITHOUT ROWID;");
+            (0..n).map(table).collect()
+        };
+        // Only a schema that was written to by hand has these.
+        let of_one_name = |n: u32, says: &str| {
+            format!(
+                "CREATE TABLE t1(a, b); PRAGMA writable_schema=ON;
+                 WITH c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < {n})
+                 INSERT INTO sqlite_schema
+                 SELECT 'view', 'w', 'w', 0, 'CREATE VIEW IF NOT EXISTS w AS SELECT ' || {says}
+                 FROM c;"
+            )
+        };
+        let equal = |n: u32| of_one_name(n, "1");
+        let unequal = |n: u32| of_one_name(n, "x");
+        let schemas: [(&str, &dyn Fn(u32) -> String); 4] = [
+            ("tables", &tables),
+            ("tables without a rowid", &keyed),
+            ("equal rows", &equal),
+            ("rows of one name", &unequal),
+        ];
+        for (what, schema) in schemas {
+            let ran = |n: u32| {
+                let schema = schema(n);
+                let insert = format!("{schema} INSERT INTO t1 VALUES (1, 2);");
+                let both = (snapshot_of(&schema), snapshot_of(&insert));
+                let clock = Clock::started(None);
+                let (diff, by_diff) = instructions_of(&both, |conn| {
+                    diff::compare(conn, &mut Held { clock: clock.clone(), count: None })
+                });
+                assert!(diff.schema_added.is_empty() && diff.tables[0].inserted.len() == 1);
+                let limits = PreviewLimits::default();
+                [
+                    by_diff,
+                    instructions_of(&both, |conn| diff::summarize(conn, &clock)).1,
+                    instructions_of(&both, |conn| diff::cover(conn, &clock, true)).1,
+                    instructions_of(&both, |conn| diff::preview(conn, &clock, &limits)).1,
+                ]
+            };
+            let (few, many) = (ran(100), ran(400));
+            assert!(
+                few.iter().zip(&many).all(|(few, many)| *many < few.checked_mul(6).unwrap()),
+                "{many:?} instructions of {few:?} for four times the {what}"
+            );
+        }
     }
 
     /// What `on_connect` sets on a connection stays while a diff compares on
