@@ -973,6 +973,68 @@ def episode(env):                         # for SQL nobody read
   on one `sqlite3` connection do, and
   [cost less](https://github.com/rzz0/forklite#when-not-to-use-it).
 
+### Keeping the databases of the tests that failed
+
+The recipe above is enough while nothing is to be kept. `forklite.pytest_plugin`
+has the same fixture, and writes the database a failed test started from and
+the one it ended with to files. It needs pytest 8 or later. Name it in the top
+`conftest.py` of the suite, or give pytest `-p forklite.pytest_plugin`, and
+define the base:
+
+<!-- example: a-pytest-plugin -->
+```python
+import forklite
+import pytest
+
+pytest_plugins = ["forklite.pytest_plugin"]
+
+@pytest.fixture(scope="session")
+def forklite_base():                      # what every test starts from
+    return forklite.load("app.db").head
+```
+
+A test takes `forklite_fork`, a `Fork` of that base for it alone, closed when
+the test ends:
+
+<!-- example: a-test-of-the-plugin -->
+```python
+def test_rename(forklite_fork):
+    forklite_fork.execute("UPDATE users SET name = 'Ada' WHERE id = 1")
+    assert forklite_fork.query("SELECT name FROM users WHERE id = 1") == [("Ada",)]
+```
+
+- **Another base** for some tests is the fixture `forklite_base` defined again,
+  in their module, their class or a `conftest.py` beside them. It can start
+  from the one above it: `forklite_base.execute(...)` is a snapshot too.
+  Several bases are its `params`.
+- **To keep the failures** run pytest with `--forklite-keep=DIRECTORY`, or put
+  `forklite_keep = DIRECTORY` in its configuration file, where the path starts
+  at that file. Write the `=`: after a space pytest takes the next word for the
+  directory. With no directory they go to `forklite` in pytest's temporary
+  directory, and stay as long as pytest's own settings keep that: it can be gone
+  as the run ends, or with the next. Name a directory for files that matter.
+- **What is written**: a directory for each failure, with `before.db`,
+  `after.db` and `failure.json`. The last has the id of the test, the versions
+  and the time, and is there only if the other two are whole. Nothing that is
+  there is replaced or removed. The end of the run names each directory.
+- **Which tests**: those pytest reports as failed, in setup, in the test or in
+  teardown, once there is a fork. One that was skipped or failed as `xfail`
+  expects is not kept.
+- **The state after** is what was committed when the fork is closed. A
+  write transaction that is still open is rolled back, and `failure.json` says
+  so. If the test closed the fork itself, or the run was stopped before a test
+  that had failed was over, nothing is kept, and the end of the run says that.
+- **How much**: 20 failures and 256 MiB in a run, before and after together, as
+  for a `Keep`. How many were left out is said at the end of the run.
+- **A write that fails** changes no result of a test. It is told at the end of
+  the run.
+- **Not under `@given`**, for the reason below: take `forklite_base` there, and
+  fork inside the test.
+
+**The files are the databases, all of them**, and `failure.json` has the whole
+id of the test with its parameters. The failures kept of a suite with personal
+data are personal data.
+
 ### Property tests with Hypothesis
 
 [Hypothesis](https://hypothesis.readthedocs.io) runs a test many times, and
@@ -1030,10 +1092,11 @@ def test_rename(name):
         assert db.query("SELECT name FROM users WHERE id = 1") == [(name,)]
 ```
 
-- **Not with the fixture `db`** of the section above. pytest makes it once for a
-  test, and Hypothesis runs all the examples in that one, so each would see what
-  the last one wrote. Hypothesis fails such a test by a health check: leave the
-  check on. `env` is of the session and is a fixture to use here.
+- **Not with the fixture `db`** of
+  [a database for each test](#a-database-for-each-test). pytest makes it once
+  for a test, and Hypothesis runs all the examples in that one, so each would
+  see what the last one wrote. Hypothesis fails such a test by a health check:
+  leave the check on. `env` is of the session and is a fixture to use here.
 - **A machine on a fork** opens it in `__init__` and closes it in `teardown`,
   which is called after a run that failed too.
 - **To compare with stock SQLite**, give the same statements to a `sqlite3`

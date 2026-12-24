@@ -504,6 +504,27 @@ def test_a_fork_from_a_fixture(pytester, monkeypatch, swept):
     assert env.base.query("SELECT name FROM users") == [("Augusta",)]
 
 
+def test_the_databases_of_the_tests_that_failed(pytester, swept):
+    with closing(sqlite3.connect(pytester.path / "app.db")) as stock:
+        stock.executescript(
+            "CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT);"
+            "INSERT INTO users VALUES (1, 'Augusta');"
+        )
+    pytester.makeconftest(example("a-pytest-plugin"))
+    pytester.makepyfile(
+        example("a-test-of-the-plugin")
+        + "\ndef test_fails(forklite_fork):\n    test_rename(forklite_fork)\n    assert False\n"
+    )
+    result = pytester.runpytest_inprocess("-p", "no:cacheprovider", "--forklite-keep=kept")
+    result.assert_outcomes(passed=1, failed=1)
+    (directory,) = (pytester.path / "kept").iterdir()
+    names = [
+        forklite.load(directory / file).head.query("SELECT name FROM users")
+        for file in ("before.db", "after.db")
+    ]
+    assert names == [[("Augusta",)], [("Ada",)]]
+
+
 USERS = [(1, "Augusta"), (2, "Grace"), (3, "Edsger")]
 
 
