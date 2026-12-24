@@ -12,6 +12,7 @@ import sqlite3
 import subprocess
 import sys
 import threading
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -303,6 +304,51 @@ def test_the_schema_of_a_file_is_held_to_the_policy_given_at_load(tmp_path):
     assert trusted.execute(trigger).query("SELECT v FROM t") == [(1,)]
 
 
+def test_code_with_its_own_connection_is_compared_with_the_state_it_began_at(tmp_path, monkeypatch):
+    names = ran("own-connection-by-file", tmp_path, monkeypatch)
+    base = names["base"]
+
+    def changed():
+        """What the one table that differs has, and that nothing else does."""
+        changes = names["changes"]
+        assert (changes.schema_removed, changes.schema_added) == ((), ())
+        (users,) = changes.tables
+        assert users.name == "users"
+        rows = [[(row.key, row.values) for row in rows] for rows in (users.inserted, users.updated)]
+        return users.deleted, *rows
+
+    assert changed() == ((), [], [((1,), (1, "Ada"))])
+    # The second goes on from the first, and starts at the same state.
+    exec(example("own-connection-in-memory"), names)
+    assert changed() == (((2,),), [], [])
+    (bundled,) = base.query("SELECT sqlite_version()")
+    assert names["versions"] == (sqlite3.sqlite_version, *bundled)
+
+    # In WAL mode the file is refused while the code has it open and after.
+    leave = example("leave-wal-mode")
+    idle = sqlite3.connect("test.db")
+    writer = sqlite3.connect("test.db")
+    assert writer.execute("PRAGMA journal_mode=WAL").fetchall() == [("wal",)]
+    with writer:
+        writer.execute("UPDATE users SET name = 'Barbara' WHERE id = 3")
+    with pytest.raises(forklite.InvalidImageError, match="WAL mode"):
+        forklite.load("test.db")
+    with monkeypatch.context() as patched:
+        # Not to wait the five seconds of the default.
+        connect = sqlite3.connect
+        patched.setattr(sqlite3, "connect", lambda path: connect(path, timeout=0))
+        with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+            exec(leave, names)
+    writer.close()
+    with pytest.raises(forklite.InvalidImageError, match="WAL mode"):
+        forklite.load("test.db")
+    # A connection that has run nothing is not in the way.
+    exec(leave, names)
+    idle.close()
+    names["changes"] = base.diff(forklite.load("test.db").head)
+    assert changed() == ((), [], [((1,), (1, "Ada")), ((3,), (3, "Barbara"))])
+
+
 def test_every_example_is_run():
     # By the tests above, so this one says something in a run of the whole file.
     assert ASKED == set(examples()), "holds in a run of the whole file, and of no part of it"
@@ -322,3 +368,285 @@ def test_the_readme_names_every_class_and_function():
             if not member.startswith("_"):
                 forms = (f"`{member}`", f"`{member}(", f".{member}`", f".{member}(")
                 assert any(form in text for form in forms), f"{cls.__name__}.{member}"
+
+
+# A state with one of each kind of thing, and what the code under test does.
+STATE = """
+CREATE TABLE item(id INTEGER PRIMARY KEY, name TEXT, data);
+CREATE TABLE log(line);
+CREATE TABLE price(code TEXT, day INTEGER, cents, PRIMARY KEY(code, day)) WITHOUT ROWID;
+CREATE INDEX item_name ON item(name);
+CREATE TRIGGER renamed AFTER UPDATE OF name ON item
+BEGIN INSERT INTO log VALUES (old.name || ' > ' || new.name); END;
+CREATE VIEW dear AS SELECT code FROM price WHERE cents > 100;
+INSERT INTO item VALUES (1, 'Zoë', NULL), (2, 'два', x'00ff'), (3, 'three', 3);
+INSERT INTO price VALUES ('é', 1, 50), ('é', 2, 150), ('z', 1, NULL);
+"""
+CODE = (
+    ("UPDATE item SET name = ?, data = ? WHERE id = 1", ("日本", b"\x00\xfe")),
+    ("DELETE FROM item WHERE id = 2", ()),
+    ("INSERT INTO item VALUES (?, ?, ?)", (4, None, "ß")),
+    ("UPDATE item SET data = 3.0 WHERE id = 3", ()),
+    ("UPDATE price SET cents = NULL WHERE code = ? AND day = 2", ("é",)),
+    ("DELETE FROM price WHERE code = 'z'", ()),
+    ("INSERT INTO price VALUES (?, ?, ?)", ("ñ", 1, b"")),
+    ("DROP VIEW dear", ()),
+    ("CREATE VIEW cheap AS SELECT code FROM price WHERE cents < 100", ()),
+    ("CREATE INDEX price_cents ON price(cents)", ()),
+)
+
+
+def run_the_code(conn):
+    with conn:
+        for sql, values in CODE:
+            conn.execute(sql, values)
+
+
+def by_file(base, code, path):
+    base.save(path)
+    with closing(sqlite3.connect(path)) as conn:
+        code(conn)
+    return forklite.load(path).head
+
+
+def in_memory(base, code, path):
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.deserialize(base.to_bytes())
+        code(conn)
+        return forklite.loads(conn.serialize()).head
+
+
+both_ways = pytest.mark.parametrize("way", [by_file, in_memory])
+
+
+@both_ways
+def test_a_round_trip_leaves_what_a_stock_database_has(way, tmp_path):
+    base = forklite.Database().head.executescript(STATE)
+    after = way(base, run_the_code, tmp_path / "test.db")
+    twin = sqlite3.connect(":memory:")
+    twin.executescript(STATE)
+    run_the_code(twin)
+    for sql in (
+        "SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY name",
+        "SELECT rowid, *, typeof(name), typeof(data) FROM item ORDER BY rowid",
+        "SELECT rowid, * FROM log ORDER BY rowid",
+        "SELECT *, typeof(cents) FROM price ORDER BY code, day",
+        "SELECT * FROM cheap",
+        "SELECT id FROM item INDEXED BY item_name WHERE name = '日本'",
+    ):
+        rows = after.query(sql)
+        assert rows and rows == twin.execute(sql).fetchall(), sql
+    assert after.fork().query("PRAGMA integrity_check") == [("ok",)]
+
+    # And the diff is what the code changed, with the line of the trigger.
+    changes = base.diff(after)
+    assert [(row.kind, row.name) for row in changes.schema_removed] == [("view", "dear")]
+    added = {(row.kind, row.name) for row in changes.schema_added}
+    assert added == {("view", "cheap"), ("index", "price_cents")}
+    assert {
+        table.name: (
+            table.key,
+            table.deleted,
+            [(row.key, row.values) for row in table.inserted],
+            [(row.key, row.values) for row in table.updated],
+        )
+        for table in changes.tables
+    } == {
+        "item": (
+            ("rowid",),
+            ((2,),),
+            [((4,), (4, None, "ß"))],
+            [((1,), (1, "日本", b"\x00\xfe")), ((3,), (3, "three", 3.0))],
+        ),
+        "log": (("rowid",), (), [((1,), ("Zoë > 日本",))], []),
+        "price": (
+            ("code", "day"),
+            (("z", 1),),
+            [(("ñ", 1), ("ñ", 1, b""))],
+            [(("é", 2), ("é", 2, None))],
+        ),
+    }
+
+
+@both_ways
+def test_what_comes_back_is_another_database(way, tmp_path):
+    options = {"policy": "read_only", "max_rows": 2, "deadline": 60.0, "quota_pages": 64}
+    base = forklite.loads(forklite.Database().head.executescript(STATE).to_bytes(), **options)
+    same = way(base.head, lambda conn: None, tmp_path / "test.db")
+    changes = base.head.diff_summary(same)
+    # Nothing differs, and no page is shared: every table was looked at.
+    assert changes.is_empty and not changes.same_image
+    assert [table.name for table in changes.tables] == ["item", "log", "price"]
+    assert not same.is_of(base)
+    # The policy of the first did not hold the code, nor does it what came back.
+    after = way(base.head, run_the_code, tmp_path / "test.db")
+    after.execute("DELETE FROM item")
+    # Its limit of rows does hold the diff, from either side.
+    for first, second in ((base.head, after), (after, base.head)):
+        with pytest.raises(forklite.LimitError, match="more than 2 rows"):
+            first.diff(second)
+    assert not forklite.loads(base.head.to_bytes()).head.diff(after).is_empty
+
+
+def said(words):
+    """Whether the README has these words, wherever its lines end."""
+    return words in " ".join(README.read_text(encoding="utf-8").split())
+
+
+# Three thousand rows, and a change to each that leaves its length as it is.
+MANY = """
+CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
+WITH n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n LIMIT 3000)
+INSERT INTO t SELECT i, printf('old %0100d', i) FROM n;
+"""
+CHANGE = "UPDATE t SET v = 'new' || substr(v, 4)"
+
+
+def changed_rows(snapshot):
+    ((count,),) = snapshot.query("SELECT count(*) FROM t WHERE v LIKE 'new%'")
+    return count
+
+
+def is_damaged(snapshot):
+    try:
+        return snapshot.fork().query("PRAGMA integrity_check") != [("ok",)]
+    except forklite.SqliteError:
+        return True
+
+
+@both_ways
+def test_a_transaction_that_is_open_is_not_noticed(way, tmp_path):
+    assert said("what comes back can have none, a part or all of what it changed, or be damaged")
+    base = forklite.Database().head.executescript(MANY)
+    path = tmp_path / "test.db"
+
+    def read_back(conn):
+        assert conn.in_transaction
+        return (forklite.load(path) if way is by_file else forklite.loads(conn.serialize())).head
+
+    def small(conn):
+        conn.execute(CHANGE + " WHERE id = 1")
+        assert changed_rows(read_back(conn)) == 0
+
+    def large(conn):
+        # Larger than the cache, so it is written to the database as it goes.
+        conn.execute("PRAGMA cache_size = 2")
+        conn.execute(CHANGE)
+        assert 0 < changed_rows(read_back(conn)) < 3000
+        # Open, and with no transaction, the connection does no harm.
+        conn.commit()
+        assert not conn.in_transaction
+        after = (forklite.load(path) if way is by_file else forklite.loads(conn.serialize())).head
+        assert changed_rows(after) == 3000 and not is_damaged(after)
+
+    def of_many_pages(conn):
+        conn.execute("PRAGMA cache_size = 2")
+        conn.execute(CHANGE)
+        assert is_damaged(read_back(conn))
+
+    way(base, small, path)
+    way(base, large, path)
+    way(base.execute("CREATE INDEX t_v ON t(v)"), of_many_pages, path)
+
+
+def test_the_example_in_memory_stops_at_a_commit_that_is_missing():
+    # A new connection gives all of what was not committed: the way of the
+    # text for an empty database.
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.execute("CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT)")
+        conn.execute("INSERT INTO users VALUES (2, 'Grace')")
+        assert conn.in_transaction
+        base = forklite.loads(conn.serialize()).head
+    assert base.query("SELECT name FROM users") == [("Grace",)]
+    code = example("own-connection-in-memory")
+    commits = "    with conn:\n        conn.execute("
+    assert commits in code
+    names = {"sqlite3": sqlite3, "closing": closing, "forklite": forklite, "base": base}
+    exec(code, dict(names))
+    with pytest.raises(AssertionError):
+        exec(code.replace(commits, "    conn.execute("), dict(names))
+
+
+def test_the_file_of_a_process_that_was_killed_is_mended(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    base = forklite.Database().head.executescript(MANY)
+    base.save("test.db")
+    killed = (
+        "import os, sqlite3; conn = sqlite3.connect('test.db');"
+        "conn.execute('PRAGMA cache_size = 2');"
+        f'conn.execute("{CHANGE}"); os._exit(7)'
+    )
+    assert subprocess.run([sys.executable, "-c", killed], timeout=60).returncode == 7
+    assert Path("test.db-journal").exists()
+    assert 0 < changed_rows(forklite.load("test.db").head) < 3000
+    exec(example("leave-wal-mode"), {"sqlite3": sqlite3, "closing": closing})
+    assert base.diff(forklite.load("test.db").head).is_empty
+
+
+def test_an_empty_database_is_not_deserialized(tmp_path):
+    empty = forklite.Database().head
+    assert empty.to_bytes() == b""
+    with closing(sqlite3.connect(":memory:")) as conn:
+        with pytest.raises(MemoryError):
+            conn.deserialize(b"")
+    with closing(sqlite3.connect(":memory:")) as conn:
+        assert empty.diff(forklite.loads(conn.serialize()).head).is_empty
+        conn.execute("CREATE TABLE t(v)")
+        (table,) = empty.diff(forklite.loads(conn.serialize()).head).schema_added
+        assert table.name == "t"
+    # A file has no such exception.
+    after = by_file(empty, lambda conn: conn.execute("CREATE TABLE t(v)"), tmp_path / "test.db")
+    assert [row.name for row in empty.diff(after).schema_added] == ["t"]
+
+
+def test_what_only_one_build_of_sqlite_has():
+    # A word no version knows stands for one that is newer than the reader.
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.executescript(
+            "CREATE TABLE t(v); CREATE TABLE later(v);"
+            "PRAGMA writable_schema = ON;"
+            "UPDATE sqlite_schema SET sql = sql || ' LATER' WHERE name = 'later';"
+        )
+        image = conn.serialize()
+    with pytest.raises(forklite.SqliteError, match="malformed database schema"):
+        forklite.loads(image).head.query("SELECT v FROM t")
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.deserialize(image)
+        with pytest.raises(sqlite3.DatabaseError, match="malformed database schema"):
+            conn.execute("SELECT v FROM t")
+
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.create_function("twice", 1, lambda value: 2 * value)
+        conn.create_collation("mine", lambda a, b: (a > b) - (a < b))
+        conn.executescript(
+            "CREATE TABLE t(v); INSERT INTO t VALUES (1);"
+            "CREATE VIEW doubled AS SELECT twice(v) FROM t;"
+        )
+        first = forklite.loads(conn.serialize()).head
+        assert first.query("SELECT v FROM t") == [(1,)]
+        with pytest.raises(forklite.SqliteError, match="no such function: twice"):
+            first.query("SELECT * FROM doubled")
+        with conn:
+            conn.execute("INSERT INTO t VALUES (2)")
+        assert len(first.diff(forklite.loads(conn.serialize()).head).tables) == 1
+
+        # A collation is needed for every column such a table stores, and for
+        # none of another table.
+        assert said("`WITHOUT ROWID` that stores a column with one, in its key or not")
+        for columns, compared in (
+            ("(k TEXT COLLATE mine PRIMARY KEY, v) WITHOUT ROWID", False),
+            ("(k PRIMARY KEY, v TEXT COLLATE mine) WITHOUT ROWID", False),
+            ("(k PRIMARY KEY, v AS (k) COLLATE mine) WITHOUT ROWID", True),
+            ("(k TEXT COLLATE mine PRIMARY KEY, v TEXT COLLATE mine)", True),
+        ):
+            conn.execute(f"CREATE TABLE k{columns}")
+            before = forklite.loads(conn.serialize()).head
+            with conn:
+                conn.execute("INSERT INTO k(k) VALUES ('a')")
+            after = forklite.loads(conn.serialize()).head
+            if compared:
+                assert [table.name for table in before.diff(after).tables] == ["k"], columns
+            else:
+                with pytest.raises(forklite.SqliteError):
+                    before.diff(after)
+            conn.execute("DROP TABLE k")
