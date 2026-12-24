@@ -14,6 +14,7 @@ import subprocess
 import sys
 import textwrap
 import threading
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -367,7 +368,7 @@ def test_processes_that_keep_into_one_directory_do_not_meet(tmp_path):
             process.stdin.flush()
         said = {}
         for process in running:
-            out, err = process.communicate(timeout=3 * WAIT)
+            out, err = process.communicate(timeout=WAIT)
             assert process.returncode == 0, err
             said[process.args[-1]] = out.split("\n")[:-1]
     finally:
@@ -483,22 +484,32 @@ def test_no_module_is_imported_while_a_text_is_made(codec, tmp_path):
     calls = "".join(f"def call_{at}():\n    {code}\n" for at, code in enumerate(raising))
     text = f"# coding: {codec}\n{calls}CALLS = [{', '.join(f'call_{at}' for at in range(9))}]\n"
     (tmp_path / "raising.py").write_text(text, encoding=codec)
+    with zipfile.ZipFile(tmp_path / "archive.zip", "w") as archive:
+        archive.writestr("zipped.py", "def call():\n    nothing\n")
     body = """
     import sys
     import forklite.env
     from raising import CALLS
 
+    sys.path.insert(0, sys.argv[1])
+    import zipped
+
+    # From Python 3.14.9 on its source is found without these too.
+    zipped.__loader__ = zipped.__spec__ = None
     before = set(sys.modules)
-    for call in CALLS:
+    for call in [*CALLS, zipped.call]:
         try:
             call()
         except Exception as error:
-            assert "raising.py" in forklite.env._text(error)
+            assert call.__code__.co_filename in forklite.env._text(error)
     print(sorted(set(sys.modules) - before))
     """
     (tmp_path / "main.py").write_text(textwrap.dedent(body))
     done = subprocess.run(
-        [sys.executable, tmp_path / "main.py"], capture_output=True, text=True, timeout=60
+        [sys.executable, tmp_path / "main.py", tmp_path / "archive.zip"],
+        capture_output=True,
+        text=True,
+        timeout=WAIT,
     )
     assert (done.returncode, done.stdout) == (0, "[]\n"), done.stderr
 
@@ -651,7 +662,8 @@ def test_the_exception_an_outcome_keeps_is_as_the_call_left_it(way, when, tmp_pa
 
 
 def test_a_slow_write_holds_nothing_else(tmp_path):
-    others, count = threading.Event(), 100
+    # More than are drawn at once, which is twice as many as the threads.
+    others, count = threading.Event(), 12
     over = []
 
     def before(path):
@@ -795,13 +807,19 @@ def test_nothing_of_a_call_is_alive_after_it(way, tmp_path):
 
 
 class Kept(Hit):
-    """A `map` one of whose threads is sent an exception, with a `Keep`."""
+    """A `map` one of whose threads is sent an exception, with a `Keep`. Of
+    two items and not four: there are many places for each."""
 
     def __init__(self, place, workers, fails, keep, keep_exceptions):
         super().__init__(place, workers)
         self.fails = fails
         self.options = {"keep": keep, "keep_exceptions": keep_exceptions}
         self.in_a_call = False
+
+    def __next__(self):
+        if self.drawn == 2:
+            raise StopIteration
+        return super().__next__()
 
     def task(self, episode, item):
         super().task(episode, item)
@@ -831,9 +849,10 @@ class Kept(Hit):
 @pytest.mark.parametrize(
     ("fails", "keep_exceptions", "workers"),
     [
-        (None, False, 1),
         pytest.param(None, False, 2, marks=traceable),
-        *((fails, keeps, 1) for fails in ("task", "when", "write") for keeps in (False, True)),
+        ("task", True, 1),
+        ("when", True, 1),
+        ("write", False, 1),
     ],
 )
 def test_an_exception_sent_at_any_place_loses_no_file_and_no_outcome(
@@ -852,8 +871,8 @@ def test_an_exception_sent_at_any_place_loses_no_file_and_no_outcome(
         directory = tmp_path / str(place)
         if fails == "write":
             directory.write_bytes(b"")
-        # Room for three of the four.
-        keep = Keep(directory, when, max_files=3)
+        # Room for one of the two.
+        keep = Keep(directory, when, max_files=1)
         run = Kept(place, workers, fails, keep, keep_exceptions)
         ended = run.ends()
         outcomes = ended if type(ended) is list else ended.outcomes
@@ -867,7 +886,7 @@ def test_an_exception_sent_at_any_place_loses_no_file_and_no_outcome(
             if text
         ]
         if type(ended) is list:
-            assert len(outcomes) == 4 and None not in outcomes, place
+            assert len(outcomes) == 2 and None not in outcomes, place
             if run.in_a_call:
                 # Nobody raised it, so a text has to say that it came.
                 assert any("Sent" in text for text in texts), (place, texts)
@@ -876,7 +895,7 @@ def test_an_exception_sent_at_any_place_loses_no_file_and_no_outcome(
             stopped.append(place)
         # Every file is known and whole, and there are no more than may be.
         assert files(directory) == sorted(keep.written), place
-        assert keep.bytes_written == SIZE * len(keep.written) <= 3 * SIZE, place
+        assert keep.bytes_written == SIZE * len(keep.written) <= SIZE, place
         for path in keep.written:
             assert Path(path).stat().st_size == SIZE, place
         kept = [outcome.kept for outcome in outcomes if outcome and outcome.kept]

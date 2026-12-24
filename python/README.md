@@ -470,7 +470,9 @@ frames and the episode of the call stay with it.
   of a call do, is the outcome of the call it ends. One that comes when the
   call is over stops the calls and is raised: no item is left out in silence.
   One that comes while the text of an exception is made is named in that text
-  or lost, because the code of Python that makes it catches some.
+  or lost, because the code of Python that makes it catches some. After one
+  that comes while Python imports a module, `map` can wait for good at a later
+  import.
 - **An interrupt** (`KeyboardInterrupt`) does the same. Another that follows
   does not cut the wait short, unless it comes in the few steps in which
   `map` puts an interrupt away: then it may leave at once, with calls still

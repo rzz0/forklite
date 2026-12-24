@@ -59,19 +59,23 @@ from ._writer import Writer as _Writer
 
 __all__ = ["Environment", "Episode", "Keep", "Outcome"]
 
-# What `traceback` imports when a text first needs it. If another thread sends
-# an exception right then, Python can keep the lock of its imports, and the
-# next text that imports something waits for good. Not every Python has them
-# all. The codec of a source file may be any: these are the usual ones.
+# What `traceback` and `linecache` import when a text first needs it. If another
+# thread sends an exception right then, Python can keep the lock of its imports,
+# and the next text that imports something waits for good. Which come late goes
+# by the release and by who built it: `codeop` does in the Python of Debian and
+# Ubuntu, `importlib.util` from 3.14.9 on. Not every Python has them all. The
+# codec of a source file may be any: these are the usual ones.
 for _late in (
     "_suggestions",
     "ast",
+    "codeop",
     "difflib",
     "tokenize",
     "unicodedata",
     "encodings.ascii",
     "encodings.latin_1",
     "encodings.utf_8_sig",
+    "importlib.util",
 ):
     try:
         import_module(_late)
