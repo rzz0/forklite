@@ -8,11 +8,11 @@
 use forklite::rusqlite::types::Value;
 use pyo3::PyTypeInfo;
 use pyo3::prelude::*;
-use pyo3::types::{PyEllipsis, PyTuple};
+use pyo3::types::PyTuple;
 
 use crate::fail::{Fail, back, through};
 use crate::sql::{Limits, Returned};
-use crate::values::{into_tuple, to_python};
+use crate::values::{cells, into_tuple, tuple_of_cells};
 
 /// Compares two snapshots, and holds the answer to `limits` as the library
 /// builds it: a row that is one too many ends the comparison before it is
@@ -354,18 +354,6 @@ impl DiffSummary {
 /// The values of a row of a preview, as the library has them.
 type Cells = Vec<Option<Value>>;
 
-/// The same as a tuple, with `...` for each that was cut.
-fn cells(py: Python<'_>, values: Cells) -> PyResult<Bound<'_, PyTuple>> {
-    let cells = values
-        .into_iter()
-        .map(|value| match value {
-            Some(value) => to_python(py, value.into()),
-            None => Ok(PyEllipsis::get(py).to_owned().into_any()),
-        })
-        .collect::<PyResult<Vec<_>>>()?;
-    PyTuple::new(py, cells)
-}
-
 /// The first rows of one table that differ, in a `DiffPreview`. A row is a
 /// tuple of values and not a `DiffRow`, because a value can be missing: `...`
 /// stands where a text or a blob was cut, and `None` is NULL.
@@ -427,13 +415,8 @@ impl TablePreview {
     }
 }
 
-fn tuple_of_cells(py: Python<'_>, rows: Vec<Cells>) -> PyResult<Py<PyTuple>> {
-    let rows = rows.into_iter().map(|row| cells(py, row)).collect::<PyResult<Vec<_>>>()?;
-    Ok(PyTuple::new(py, rows)?.unbind())
-}
-
 /// What a preview says of its end, for `repr`.
-fn ended(finished: bool) -> &'static str {
+pub(crate) fn ended(finished: bool) -> &'static str {
     if finished { "finished" } else { "not finished" }
 }
 

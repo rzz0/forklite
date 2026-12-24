@@ -37,7 +37,7 @@ has it.
 | Object | What it is | Its SQL methods return |
 |---|---|---|
 | `Database` | A pointer to the head snapshot: `head`, `fork`, `promote`, `compare_and_promote`, `stats`; and what it was opened with: `pool_size`, `policy`, `deadline`, `quota_pages` | |
-| `Snapshot` | A version that never changes: `query`, `query_dicts`, `execute`, `executemany`, `executescript`, `begin`, `fork`, `diff`, `diff_summary`, `diff_preview`, `diff_coverage`, `to_bytes`, `save`, `page_count`, `size_bytes`, `sqlite_page_size`, `same_as`, `is_of` | rows, or a **new snapshot** |
+| `Snapshot` | A version that never changes: `query`, `query_dicts`, `query_preview`, `execute`, `executemany`, `executescript`, `begin`, `fork`, `diff`, `diff_summary`, `diff_preview`, `diff_coverage`, `to_bytes`, `save`, `page_count`, `size_bytes`, `sqlite_page_size`, `same_as`, `is_of` | rows, or a **new snapshot** |
 | `Transaction` | A transaction in progress on a branch, from `snapshot.begin()`. It commits at the end of its `with` block and rolls back on an exception; `snapshot` is what it committed | rows, or the number of rows changed |
 | `Fork` | A branch with a connection of its own, from `snapshot.fork()`. Statements commit one by one, `snapshot()` gives what is committed, `close()` discards the rest | rows, or the number of rows changed |
 
@@ -208,6 +208,55 @@ snapshot of the call is an `InvalidImageError`.
 
 A policy says what a statement may do. It does not bound how long one runs
 or how many pages it fills: the next two sections do.
+
+### The first rows of a statement
+
+`query_preview`, of a `Snapshot` and of a `Transaction`, gives the first rows
+of a statement and says whether they are all of them, where `query` over its
+limit raises and returns nothing. It is for SQL whose answer is to be looked
+at, by a person or a model, and may be of any length.
+
+<!-- example: first-rows -->
+```python
+import forklite
+
+db = forklite.load("app.db")
+preview = db.head.query_preview("SELECT id, name FROM users ORDER BY id", max_rows=2)
+preview.columns     # ("id", "name")
+preview.rows        # ((1, "Augusta"), (2, "Grace"))
+preview.finished    # False
+```
+
+A `QueryPreview` has the names of the `columns`, the `rows`, each a tuple, and
+**`finished`**, which is true only if nothing the statement returned was left
+out or cut. A result of exactly as many rows as the limit is finished, because
+the limit is met at the row that is one too many.
+
+- **The limits** are `max_rows=100` and `max_bytes=1_048_576` unless told, and
+  of each the smaller holds, that of the call or that of the database. The bytes
+  are counted as for `query`, and cut by the rule of a
+  [preview of a diff](#the-first-rows-that-differ): a text or a blob longer than
+  what is left is `...`, the `Ellipsis` of Python, and counts as eight bytes,
+  and a row that finds no room even so ends the result. `None` is NULL.
+- **A statement that SQLite says only reads** is stopped at the limit, so the
+  first rows of a very long answer come at once. A sort has to read everything
+  first. What the statement would have done past that point does not happen, and
+  what it would have failed at there is not raised.
+- **Any other statement runs to its end**, whatever the limits: every change is
+  made, and only the rows handed back are cut. If it fails it raises, however
+  late. On a `Snapshot` what it wrote is discarded, as with `query`.
+- **The policy, the deadline and the quota** hold it as they hold `query`. An
+  error is that of `query`, a refusal of the policy included, and nothing is
+  returned, but it comes only if the statement gets to it. Text that is not
+  valid UTF-8 raises only where it would be handed back: not in a row past the
+  limit, nor in a value that is cut.
+- SQLite says "only reads" of some statements that can write. Examples are a
+  `SELECT` that calls `optimize()` of FTS3 or FTS4, which merges the index, and
+  one that reads the table `pragma_optimize`, which runs `ANALYZE`. Under
+  `"trusted"` a preview that is stopped before it gets there does not write
+  what `query` would. The other policies refuse both, but the second only as it
+  runs: a preview that is stopped before it gets there has its rows, where
+  `query` raises.
 
 ## How long a statement may run
 

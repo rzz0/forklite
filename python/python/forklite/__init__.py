@@ -28,7 +28,9 @@ The SQL of those calls is held to a policy, ``"dml_ddl"`` unless the database
 is opened with another: it reads and writes the tables of the database and
 changes its schema, and reaches nothing else. What one statement returns is
 bounded too, by ``max_rows`` and ``max_bytes``, and one that returns more
-raises :class:`LimitError`, as does a ``diff`` that has more. A
+raises :class:`LimitError`, as does a ``diff`` that has more.
+``query_preview`` gives the first rows of a statement in its place, as a
+:class:`QueryPreview` that says whether there are more. A
 :class:`Fork` is under no policy and has no limit: it is for SQL the program
 wrote itself.
 
@@ -50,6 +52,7 @@ from ._forklite import (
     Fork,
     InvalidImageError,
     LimitError,
+    QueryPreview,
     SchemaRow,
     Snapshot,
     SqliteError,
@@ -77,6 +80,7 @@ __all__ = [
     "Fork",
     "InvalidImageError",
     "LimitError",
+    "QueryPreview",
     "SchemaRow",
     "Snapshot",
     "SqliteError",

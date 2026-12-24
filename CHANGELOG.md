@@ -306,6 +306,12 @@ moving to a new major version of `rusqlite` counts as a breaking change.
   out as an `OpenTransaction`, for a caller that cannot give `apply` a
   closure. Both are hidden from the documentation and are not part of the
   stable API.
+- The Python package has `query_preview`, of a `Snapshot` and of a
+  `Transaction`: the first rows of a statement, up to a limit of rows and one
+  of bytes, and whether they are all of them, where `query` over its limit
+  raises and returns nothing. A statement that SQLite says only reads is
+  stopped at the limit, and does and fails at nothing past it. Any other runs
+  to its end. `query` answers as it did.
 - Tests: every cell of the variant matrix is compared with its record on each
   run, and the long differential run takes its first seed from
   `FORKLITE_FIRST_SEED`.

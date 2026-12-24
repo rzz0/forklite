@@ -8,6 +8,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyList};
 
 use crate::fail::{Error, Fail};
+use crate::preview::QueryPreview;
 use crate::sql::Sql;
 use crate::values::{to_many, to_params};
 use crate::{Home, Snapshot, lock, sql};
@@ -129,6 +130,24 @@ impl Transaction {
     ) -> PyResult<Bound<'py, PyList>> {
         let params = to_params(params)?;
         self.run(py, |conn| sql::query(conn, sql, &params, self.home.limits))?.into_dicts(py)
+    }
+
+    /// The first rows of one statement, and whether they are all of them, as
+    /// `Snapshot.query_preview` gives them. A statement that writes makes every
+    /// change, however few of its rows are given, unless SQLite says that it
+    /// only reads: that one is stopped, as there.
+    #[pyo3(signature = (sql, params=None, *, max_rows=100, max_bytes=1_048_576))]
+    fn query_preview(
+        &self,
+        py: Python<'_>,
+        sql: Sql<'_>,
+        params: Option<&Bound<'_, PyAny>>,
+        max_rows: u64,
+        max_bytes: u64,
+    ) -> PyResult<QueryPreview> {
+        let params = to_params(params)?;
+        let limits = self.home.limits.within(max_rows, max_bytes);
+        QueryPreview::new(py, self.run(py, |conn| sql::preview(conn, sql, &params, limits))?)
     }
 
     /// Runs one statement and returns how many rows it changed. A statement
