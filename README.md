@@ -148,7 +148,8 @@ Nothing ties a `Db` to a file afterwards.
 In the repository, import also refuses an image shorter than its header
 says, one that was cut short or is still being written. `import_file` gives
 back what it read while it builds the database, where the release holds both
-whole and needs twice the memory of the database. And `export_file`
+whole and needs twice the memory of the database. With a global allocator
+that cannot shrink a block where it is, it still does. And `export_file`
 copies the database to the file 256 KiB at a time, where the release builds
 the whole image in memory and then writes it. The file is the same. How it
 gets there is not, and three things are told apart:

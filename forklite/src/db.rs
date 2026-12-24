@@ -913,21 +913,31 @@ fn check_image(image: &[u8]) -> Result<(), Error> {
 const PART: usize = 256 * PAGE_SIZE;
 
 /// The table [`PageTable::from_bytes`] makes of `image`, without the whole
-/// of both in memory at any time.
+/// of both in memory at any time where the allocator can shrink a block in
+/// place. Where it cannot, no more is held than the whole of both.
 ///
 /// It is built from the end of the image to its start, because the end is
-/// what a `Vec` can give back. The parts are sixteen at most and not one for
-/// every few pages, because an allocator that cannot shrink a block where it
-/// is copies what is left of it each time.
-fn table_from(mut image: Vec<u8>) -> Result<PageTable, page_table::TableFull> {
+/// what a `Vec` can give back. `shrink` is [`Vec::shrink_to_fit`], but in a
+/// test that stands in for an allocator that copies.
+fn table_from(
+    mut image: Vec<u8>,
+    mut shrink: impl FnMut(&mut Vec<u8>),
+) -> Result<PageTable, page_table::TableFull> {
     let part = image.len().div_ceil(16).next_multiple_of(PAGE_SIZE).max(PART);
+    let block = image.as_ptr();
     let mut table = PageTable::new();
     for start in (0..image.len()).step_by(part).rev() {
         // An offset that no `u64` holds is past the largest table.
         let offset = u64::try_from(start).unwrap_or(u64::MAX);
         table.write_at(offset, &image[start..])?;
         image.truncate(start);
-        image.shrink_to_fit();
+        shrink(&mut image);
+        if image.as_ptr() != block {
+            // The allocator copied what is left, and as much as the whole of
+            // both was held for that. Another copy would save nothing.
+            table.write_at(0, &image)?;
+            break;
+        }
     }
     Ok(table)
 }
@@ -1510,7 +1520,9 @@ impl Db {
     ///
     /// The file is read in one go, and what was read is given back while the
     /// database is built from it. The call needs about a sixteenth more memory
-    /// than the database it returns, or 1 MiB more when that is larger.
+    /// than the database it returns, or 1 MiB more when that is larger. With a
+    /// global allocator that cannot shrink a block where it is, it needs twice
+    /// the memory of the database, and is slower.
     pub fn import_file(path: impl AsRef<Path>, opts: Options) -> Result<Db, Error> {
         #[expect(
             clippy::disallowed_methods,
@@ -1518,7 +1530,7 @@ impl Db {
         )]
         let image = std::fs::read(path)?;
         check_image(&image)?;
-        let table = table_from(image).map_err(|_| Error::TooLarge)?;
+        let table = table_from(image, Vec::shrink_to_fit).map_err(|_| Error::TooLarge)?;
         Self::with_table(table, opts)
     }
 
@@ -2483,20 +2495,36 @@ mod tests {
     }
 
     /// At lengths around one part, around sixteen of the smallest, and past
-    /// that, where the parts are larger. No two words of the image are alike.
+    /// that, where the parts are larger. No two words of the image are alike,
+    /// but for pages of zeros: one inside each of the smallest parts and one on
+    /// either side of its edge. They are pages of the tree as any other. The
+    /// tree is the same where a shrink moves the buffer, which happens once.
     #[test]
     #[cfg_attr(miri, ignore = "many bytes for Miri, and nothing of it is `unsafe`")]
     fn a_table_built_from_the_end_is_the_one_built_from_the_start() {
-        let whole: Vec<u8> = (0u32..).flat_map(u32::to_le_bytes).take(33 * PART).collect();
+        let mut whole: Vec<u8> = (0u32..).flat_map(u32::to_le_bytes).take(33 * PART).collect();
+        for part in whole.chunks_mut(PART) {
+            for page in [0, 100, 255] {
+                part[page * PAGE_SIZE..][..PAGE_SIZE].fill(0);
+            }
+        }
         let around = [PART, 16 * PART];
         let lengths = around.iter().flat_map(|&n| [n - 1, n, n + 1, n + PAGE_SIZE, 2 * n + 4097]);
         for len in [0, 1, 100, PAGE_SIZE, PAGE_SIZE + 1].into_iter().chain(lengths) {
             let image = &whole[..len];
             let forward = PageTable::from_bytes(image).unwrap();
-            let table = table_from(image.to_vec()).unwrap();
-            assert_eq!(table.size(), forward.size());
-            assert_eq!(table.stats(), forward.stats(), "another tree for {len} bytes");
-            assert!(table.to_bytes() == image, "other bytes than the {len} of the image");
+            let in_place = table_from(image.to_vec(), Vec::shrink_to_fit).unwrap();
+            let mut copies = 0;
+            let copied = table_from(image.to_vec(), |left| {
+                copies += 1;
+                *left = left.to_vec();
+            });
+            for table in [in_place, copied.unwrap()] {
+                assert_eq!(table.size(), forward.size());
+                assert_eq!(table.stats(), forward.stats(), "another tree for {len} bytes");
+                assert!(table.to_bytes() == image, "other bytes than the {len} of the image");
+            }
+            assert!(copies <= 1, "{len} bytes were copied {copies} times");
         }
     }
 

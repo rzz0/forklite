@@ -149,8 +149,11 @@ moving to a new major version of `rusqlite` counts as a breaking change.
 - `Db::import_file` gives back what it read of the file while it builds the
   database from it. It held both whole, so an import took twice the memory of
   the database it returned, and now takes about a sixteenth more, or 1 MiB
-  more when that is larger. It reads the file as it did, and answers the
-  same for every file.
+  more when that is larger. An import takes a few percent longer. With a
+  global allocator that cannot shrink a block where it is, it takes twice
+  the memory, as before, and up to half as long again, measured with a
+  simulated one. It reads the file as it did, and answers the same for every
+  file.
 - `Db::import_bytes` and `Db::import_file` refuse an image shorter than its
   header says, with `Error::InvalidImage`. Such an image used to load.
   SQLite reads the bytes a short file does not have as zeros: with a page
