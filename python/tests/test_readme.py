@@ -70,10 +70,11 @@ def ran(marker, tmp_path, monkeypatch, **names):
             errors.append(error)
 
     # On a thread that can be left: an example that runs calls on threads
-    # and does not end has to fail here, and not to hold the run.
+    # and does not end has to fail here, and not to hold the run. The wait is
+    # long, for a machine that is slow.
     thread = threading.Thread(target=run, daemon=True)
     thread.start()
-    thread.join(20)
+    thread.join(60)
     if errors:
         raise errors[0]
     assert not thread.is_alive(), "the example did not end"

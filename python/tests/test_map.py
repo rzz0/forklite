@@ -29,11 +29,13 @@ from forklite.env import Environment, Episode, Outcome
 
 ROWS = 30
 COUNT = "SELECT count(*) FROM t"
-WAIT = 10
+# Long, for a machine that is slow: only what hangs is to reach these. Three
+# that do are to end within the five minutes the tests have.
+WAIT = 60
 # A `map` that hangs hangs in most of these tests: the file is to end all the
 # same, and it is red by then.
 WAIT_AGAIN = 1
-HELD = 5
+HELD = 30
 
 
 def image():
