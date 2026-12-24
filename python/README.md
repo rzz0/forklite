@@ -1075,6 +1075,75 @@ other = episode.diff()
   `Environment.restore(f"{kept}/after.db", f"{kept}/before.db")` is
   [an episode there](#a-state-and-the-base-it-had).
 
+### States made from other states
+
+Tests that start where the orders are paid need not make the schema, the
+customers and the orders again. Each of these states is a snapshot, made once
+from the one before it. As fixtures of pytest, in a `conftest.py`:
+
+<!-- example: states-from-states -->
+```python
+import forklite
+import pytest
+
+@pytest.fixture(scope="session")
+def database():
+    return forklite.Database(deadline=5.0)
+
+@pytest.fixture(scope="session")
+def schema(database):
+    return database.head.executescript("""
+        CREATE TABLE customers(id INTEGER PRIMARY KEY, name TEXT);
+        CREATE TABLE orders(id INTEGER PRIMARY KEY, customer REFERENCES customers, state TEXT);
+    """)
+
+@pytest.fixture(scope="session")
+def customers(schema):
+    return schema.execute("INSERT INTO customers VALUES (1, 'Ada'), (2, 'Grace')")
+
+@pytest.fixture(scope="session", params=[1, 3])
+def ordered(customers, request):          # by code that needs a connection
+    with customers.fork() as db:
+        for _ in range(request.param):
+            db.execute("INSERT INTO orders(customer, state) VALUES (2, 'open')")
+        return db.snapshot()
+
+@pytest.fixture(scope="session")
+def paid(ordered):
+    return ordered.execute("UPDATE orders SET state = 'paid'")
+```
+
+A test takes the state it starts from:
+
+<!-- example: tests-at-a-state -->
+```python
+from forklite.env import Environment
+
+def test_refund(paid):
+    with paid.fork() as db:
+        db.execute("UPDATE orders SET state = 'refunded' WHERE id = 1")
+        assert db.query("SELECT id FROM orders WHERE state = 'refunded'") == [(1,)]
+
+def test_cleanup(database, paid):         # for SQL nobody read
+    episode = Environment(database, base=paid).episode()
+    episode.sql("DELETE FROM orders WHERE state = 'paid'")
+    assert episode.sql("SELECT id FROM orders") == []
+```
+
+- **No test spoils a state for another**, on one thread or on many: a snapshot
+  never changes. So a fixture of any scope can hold it.
+- **The rest is pytest's.** A fixture takes its parent, and a state no test asks
+  for is not made. With `params` a state and those below it are made once for
+  each: both tests here run twice.
+- **A state is a value.** What is done to its parent later gives another
+  snapshot, and does not reach the state. Make it again from that one.
+- **What a state costs** is the pages it does not share with its parent. It
+  lives as long as something holds it, such as its fixture, and does not need
+  its parent for that. `live_pages` of `database.stats()` counts the pages of
+  4 KiB of the whole process.
+- **An episode** is held to what `database` was opened with, here a deadline and
+  the policy `"dml_ddl"`. The `base` has to be a snapshot of that database.
+
 ### Property tests with Hypothesis
 
 [Hypothesis](https://hypothesis.readthedocs.io) runs a test many times, and
