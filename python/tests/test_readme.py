@@ -593,6 +593,133 @@ def test_orphan(forklite_fork):
         fork.execute(orphan)
 
 
+def dump_of(snapshot, path):
+    """As `dump`, by a file: not every `sqlite3` has `deserialize`."""
+    snapshot.save(path)
+    with closing(sqlite3.connect(path)) as conn:
+        return list(conn.iterdump())
+
+
+class Made:
+    """A plugin of pytest that keeps the snapshots the fixtures give, and what
+    each has when it is made."""
+
+    def __init__(self, path):
+        self.path, self.states = path, []
+
+    @pytest.hookimpl(wrapper=True)
+    def pytest_fixture_setup(self, fixturedef):
+        value = yield
+        if isinstance(value, forklite.Snapshot):
+            self.states.append((fixturedef.argname, value, dump_of(value, self.path)))
+        return value
+
+
+# A test for each state, which leaves nothing there of what it was given.
+SPOILS = """
+def spoil(database, state):
+    with state.fork() as db:
+        db.executescript("DROP TABLE orders; DELETE FROM customers;")
+        assert db.query("SELECT name FROM sqlite_schema") == [("customers",)]
+    episode = Environment(database, base=state).episode()
+    episode.sql("DELETE FROM orders")
+    episode.sql("UPDATE customers SET name = 'x'")
+    episode.sql("CREATE TABLE more(v)")
+    state.execute("INSERT INTO customers VALUES (7, 'more')")
+"""
+
+
+def test_states_made_from_other_states(pytester, swept):
+    pytester.makeconftest(example("states-from-states"))
+    names = ["schema", "customers", "ordered", "paid"]
+    tests = [
+        f"\ndef test_{turn}_{name}(database, {name}):\n    spoil(database, {name})\n"
+        for turn in ("first", "again")
+        for name in names
+    ]
+    pytester.makepyfile(example("tests-at-a-state") + SPOILS + "".join(tests))
+    made = Made(pytester.path / "state.db")
+    result = pytester.runpytest_inprocess("-p", "no:cacheprovider", plugins=[made])
+    # The two of the README and two of each of these, for one order and for three.
+    result.assert_outcomes(passed=2 * 2 + 2 * (1 + 1 + 2 + 2))
+    assert sorted(name for name, _, _ in made.states) == sorted(names + names[2:])
+
+    # Each has what a stock database has at that step, also after the tests.
+    twin = {}
+    for orders in (1, 3):
+        with closing(sqlite3.connect(":memory:")) as conn:
+            for name, sql in (
+                (
+                    "schema",
+                    "CREATE TABLE customers(id INTEGER PRIMARY KEY, name TEXT);"
+                    "CREATE TABLE orders(id INTEGER PRIMARY KEY,"
+                    " customer REFERENCES customers, state TEXT);",
+                ),
+                ("customers", "INSERT INTO customers VALUES (1, 'Ada'), (2, 'Grace');"),
+                ("ordered", "INSERT INTO orders(customer, state) VALUES (2, 'open');" * orders),
+                ("paid", "UPDATE orders SET state = 'paid';"),
+            ):
+                conn.executescript(sql)
+                twin.setdefault(name, []).append(list(conn.iterdump()))
+    for name, state, first in made.states:
+        assert first in twin[name], name
+        assert dump_of(state, made.path) == first, name
+    assert len({tuple(first) for _, _, first in made.states}) == len(made.states)
+
+    # What no test asks for is not made.
+    made.states.clear()
+    asks = ("-k", "test_first_customers")
+    result = pytester.runpytest_inprocess("-p", "no:cacheprovider", *asks, plugins=[made])
+    result.assert_outcomes(passed=1, deselected=15)
+    assert [name for name, _, _ in made.states] == names[:2]
+
+
+def test_a_state_costs_the_pages_it_does_not_share_with_its_parent(tmp_path, swept):
+    assert said("**What a state costs** is the pages it does not share with its parent.")
+    # The quota is there for its count of the pages that are written.
+    database = forklite.Database(quota_pages=10_000)
+    stats = database.stats
+    empty = stats()["live_pages"]
+    base = database.head.executescript(MANY)
+    first = stats()["live_pages"]
+    assert first - empty >= base.page_count > 80
+    states, wrote = [base], 0
+    for step in range(20):
+        parent = states[-1]
+        already = stats()["quota_written_pages"]
+        states.append(parent.execute(f"{CHANGE} WHERE id = ?", (100 * step + 1,)))
+        written = stats()["quota_written_pages"] - already
+        episode = forklite.env.Environment(database, base=parent).episode()
+        episode.rewind(states[-1])
+        assert 0 < episode.stats()["pages_changed"] <= written
+        wrote += episode.stats()["pages_changed"]
+    # All of them together are the base and what each wrote, which is less than
+    # the base once more.
+    assert stats()["live_pages"] == first + wrote < 2 * first - empty
+    assert [changed_rows(state) for state in states] == list(range(21))
+
+    # A change to a parent is another state, and none of the others has it.
+    assert said("does not reach the state. Make it again from that one.")
+    dumps = [dump_of(state, tmp_path / "state.db") for state in states]
+    assert changed_rows(states[1].execute("DELETE FROM t")) == 0
+    database.promote(states[1].execute("DROP TABLE t"))
+    database.promote(base)
+    assert [dump_of(state, tmp_path / "state.db") for state in states] == dumps
+
+    # The last does not need those before it, and with it the pages go.
+    assert said("such as its fixture, and does not need its parent for that.")
+    held = stats()["live_pages"]
+    del parent, episode, base, states[:-1]
+    gc.collect()
+    database.promote(states[0])
+    assert dump_of(states[0], tmp_path / "state.db") == dumps[-1]
+    assert stats()["live_pages"] < held
+    database.promote(forklite.Database().head)
+    states.clear()
+    gc.collect()
+    assert stats()["live_pages"] == empty
+
+
 USERS = [(1, "Augusta"), (2, "Grace"), (3, "Edsger")]
 
 
