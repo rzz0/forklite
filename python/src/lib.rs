@@ -786,6 +786,7 @@ fn _forklite(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Transaction>()?;
     m.add_class::<Fork>()?;
     m.add_class::<counts::Counts>()?;
+    m.add_class::<counts::Tally>()?;
     m.add_class::<Mark>()?;
     m.add_class::<Diff>()?;
     m.add_class::<TableDiff>()?;

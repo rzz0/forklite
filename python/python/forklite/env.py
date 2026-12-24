@@ -34,6 +34,10 @@ from there.
 what is left of an exception, so a call that fails does not end the others.
 With a :class:`Keep` it writes the states of those that failed to files.
 
+:meth:`Episode.record` gives a :class:`Record` of what an episode and its
+branches do after it: the statements, how each ended, and the states they
+moved between. There is none unless it is asked for.
+
 The SQL of an episode is held to what its database was opened with: the
 policy, the limits on what a statement returns, the deadline and the page
 quota. :meth:`Environment.load`, :meth:`Environment.loads` and
@@ -49,6 +53,7 @@ whose base is the one it had.
 
 import operator
 import os
+import sys
 import threading
 import traceback
 from _thread import start_new_thread
@@ -61,9 +66,19 @@ from . import Database, Error, Snapshot
 from . import load as _load
 from . import loads as _loads
 from ._forklite import _Counts
+from ._record import Record, RecordedEpisode, RecordedEvent, RecordedState
 from ._writer import Writer as _Writer
 
-__all__ = ["Environment", "Episode", "Keep", "Outcome"]
+__all__ = [
+    "Environment",
+    "Episode",
+    "Keep",
+    "Outcome",
+    "Record",
+    "RecordedEpisode",
+    "RecordedEvent",
+    "RecordedState",
+]
 
 # What `traceback` and `linecache` import when a text first needs it. If another
 # thread sends an exception right then, Python can keep the lock of its imports,
@@ -907,7 +922,7 @@ class Episode:
     the snapshot they found, and the statement of one of them is lost.
     """
 
-    __slots__ = ("_counts", "_current", "_environment")
+    __slots__ = ("_counts", "_current", "_environment", "_number", "_record")
 
     def __init__(self, environment):
         if not isinstance(environment, Environment):
@@ -917,6 +932,9 @@ class Episode:
         self._environment = environment
         self._current = environment.base
         self._counts = _Counts()
+        # The record the episode is in, if any, and its number there.
+        self._record = None
+        self._number = None
 
     @property
     def environment(self):
@@ -932,17 +950,45 @@ class Episode:
         was, with nothing of what it wrote. One that writes nothing leaves
         the episode at the same snapshot.
         """
+        record = self._record
+        here = self._current
         began = self._counts.now()
-        transaction = None
+        transaction = after = None
         try:
-            with self._current.begin() as transaction:
+            with here.begin() as transaction:
                 rows = transaction.query(statement, params)
             after = transaction.snapshot
         finally:
-            self._counts.add(transaction, began)
+            counts = self._counts.add(transaction, began)
+            if record is not None:
+                # The error is under no name here: this frame is in its
+                # traceback, and the two would hold each other.
+                try:
+                    record._add(
+                        "sql",
+                        self._number,
+                        here._mark(),
+                        None if after is None else after._mark(),
+                        (
+                            statement,
+                            params,
+                            counts,
+                            sys.exception() if after is None else None,
+                        ),
+                    )
+                except (MemoryError, RecursionError):
+                    # The statement ran, and its caller is to have what it
+                    # gave. The record ends here. This one call is of the
+                    # extension: it needs no memory, and can be made where the
+                    # stack has no room for a function of Python.
+                    record._left_out.add()
+            # Nor is the snapshot, which a traceback that is kept would keep.
+            here = None
         # The last thing, with no call after it: Python raises an interrupt,
         # or an exception that another thread sends, when a call returns, and
-        # one that is raised here is to find the episode where it was.
+        # one that is raised here is to find the episode where it was. So a
+        # record has the event before the episode moves. It can then have one
+        # of a move that was not made, and lacks none of a move that was.
         self._current = after
         return rows
 
@@ -965,10 +1011,19 @@ class Episode:
         connection of its own and nothing to close. An episode of a subclass
         gives one of that subclass, made by calling the class with the
         environment alone and not by `Environment.episode`, so what the
-        subclass adds starts anew.
+        subclass adds starts anew. A branch of an episode with a `Record` is
+        in that record.
         """
         branch = type(self)(self._environment)
         branch._current = self._current
+        record = self._record
+        if record is not None:
+            try:
+                here = branch._current._mark()
+                branch._number = record._add("branch", self._number, here, here)
+            except (MemoryError, RecursionError):
+                record._left_out.add()  # as in `sql`
+            branch._record = record
         return branch
 
     def rewind(self, snapshot):
@@ -979,17 +1034,64 @@ class Episode:
         from: one made by another episode, or by the program itself, is
         taken. A snapshot of another database raises `ValueError`.
         """
-        if not isinstance(snapshot, Snapshot):
+        # By `type`, as `isinstance` believes the `__class__` of an object.
+        if not issubclass(type(snapshot), Snapshot):
             raise TypeError(
                 f"an episode is rewound to a Snapshot, not to {type(snapshot).__name__}"
             )
         if not snapshot.is_of(self._environment.database):
             raise ValueError("the snapshot is of another database than the episode")
+        record = self._record
+        if record is not None:
+            try:
+                record._add("rewind", self._number, self._current._mark(), snapshot._mark())
+            except (MemoryError, RecursionError):
+                record._left_out.add()  # as in `sql`
         self._current = snapshot
 
     def reset(self):
         """Puts the episode at the base of its environment."""
-        self._current = self._environment.base
+        base = self._environment.base
+        record = self._record
+        if record is not None:
+            try:
+                record._add("reset", self._number, self._current._mark(), base._mark())
+            except (MemoryError, RecursionError):
+                record._left_out.add()  # as in `sql`
+        self._current = base
+
+    def record(self, *, max_events=10_000):
+        """Keeps what the episode does from now on, and what its branches do,
+        and returns the `Record` that has it. Nothing from before is in it.
+
+        Each call of `sql`, `rewind`, `reset` and `branch` that does what it
+        is there for is an event; of `sql`, each call whatever became of it. A
+        `rewind` that raises, as to a snapshot of another database, is none.
+        The record has the states the events left and reached as numbers, and
+        for each state the one it was made from. It keeps no snapshot: a state
+        that is to be gone back to needs a `checkpoint`.
+
+        `max_events` of them are kept, and those that come after are counted
+        and not kept. That is the only bound: each statement is kept whole,
+        however long. The parameters of a statement are not kept, nor what the
+        exception of one with parameters said. Values that are written in a
+        statement, or in the message of one without parameters, are in the
+        record, which is therefore to be treated as the data is.
+
+        An episode has one record. A second call returns the one there is,
+        which goes on with the `max_events` it has. A branch that was made
+        before the record was turned on is not in it.
+        """
+        max_events = operator.index(max_events)
+        if max_events < 0:
+            raise ValueError("max_events is the number of events to keep, not less than 0")
+        if self._record is None:
+            database = self._environment.database
+            timed, bounded = database.deadline is not None, database.quota_pages is not None
+            record = Record(self._current._mark(), max_events, timed, bounded)
+            self._number = 1
+            self._record = record
+        return self._record
 
     def diff(self):
         """What differs between the base and the snapshot the episode is at,
