@@ -32,6 +32,7 @@ wrote itself.
 
 :mod:`forklite.env` is a layer over these for evaluating a program that
 writes SQL: one base, and many episodes that each go their own way from it.
+:mod:`forklite.catalog` keeps snapshots under names in a directory.
 """
 
 from ._forklite import (

@@ -568,6 +568,87 @@ and the interpreter lock is released while SQLite runs. A `Transaction` and a
 `Fork` can be passed between threads too; each lets one thread in at a time.
 A database lives in one process; another process has to load its own.
 
+## A catalog of images: `forklite.catalog`
+
+A directory in which snapshots are saved under a name and found again, by this
+process or by another one:
+
+<!-- example: catalog -->
+```python
+import forklite
+from forklite.catalog import Catalog
+
+catalog = Catalog("images")           # a directory; the first put makes it
+base = forklite.load("app.db").head
+catalog.put("shop", base)             # FileExistsError if the name is taken
+smaller = base.execute("DELETE FROM users WHERE id > 1")
+catalog.put("shop", smaller, replace=True)
+
+image = catalog.get("shop")           # name, path, size_bytes, sha256
+db = forklite.load(image.path, policy="dml", deadline=5.0)
+```
+
+| Object | What it is |
+|---|---|
+| `Catalog` | The images of a directory: `put(name, snapshot, *, replace=False)`, `get(name)`, `names()`, `remove(name)` |
+| `Image` | What was put: `name`; `path`, of a file any SQLite opens; `size_bytes`, that of the snapshot; `sha256`, of its bytes, in hexadecimal |
+
+`get` opens no database. **No policy and no limit is in a catalog**: give them
+at `load`, as for any other file.
+
+- **Names** are 1 to 64 of the characters `a-z`, `0-9`, `.`, `_` and `-`, with
+  a letter or a digit at both ends. Any other raises `ValueError`, on every
+  system: capitals, which Windows and macOS take for small letters, accents,
+  separators, `..`, a dot at the end. `con` and the others that Windows keeps
+  for itself are names like any other, as every file has more in its name.
+- **How long an image is kept**: until its name is replaced or removed. Nothing
+  else removes one, and nothing is removed for its age or its size. `get` and
+  `remove` raise `FileNotFoundError` for a name that is not there.
+- **Which is believed**: a name is what its manifest says, a small file beside
+  the images, one for each name. `get` compares the size of the image with it
+  and raises `InvalidImageError` if they differ or the image is gone. The name
+  is still taken then: replace or remove it. A manifest that cannot be read,
+  or that is of another name, raises the same error from every call but
+  `names()` and is left for you to look at.
+- **The digest** is of the bytes that were put, and no call here checks it: that
+  means to read the whole file, which `get` does not. To check it, read the
+  file once and load what was read:
+  `data = open(image.path, "rb").read()`, compare
+  `hashlib.sha256(data).hexdigest()` with `image.sha256`, and
+  `forklite.loads(data)`. It tells of damage and of mistakes. It is no defence
+  against somebody who can write to the directory, who can write a manifest
+  that agrees. To make it, `put` holds a copy of the database in memory.
+- **A call that was interrupted**, by an exception or because its process was
+  killed, was made whole or not at all: after a `put` the name is at the new
+  image, or it is at the old one or free, as it was. Files that no name is at
+  can be left. The next `put` or `remove` of the name takes them away, and
+  `remove` does so for a name that is not there too. An `OSError` of `put`
+  says that the name is as it was.
+- **A path is of one `put`** and is never written again. Once the name is
+  replaced or removed, the file is gone: `load` raises `FileNotFoundError`, and
+  another `get` has the new path. A database that was loaded is not touched, as
+  it is in memory. A program that has the file open goes on reading the old
+  image on Linux and macOS. On Windows a file stays while Python or SQLite has
+  it open: `put` leaves it for the next `put` or `remove` of the name, and
+  `remove` takes the name away and raises `PermissionError`; call it again when
+  the file is closed. Open an image to read: what writes to it changes it for
+  everyone.
+- **Threads and processes** of one machine can use a directory at once. A call
+  waits for its turn, which is short, as images are written outside of it. The
+  turn is a lock of the system on `catalog.lock`, and a process that ends has
+  it no more, however it ends. A call that has no turn for a minute raises
+  `TimeoutError`. Of two that put one name without `replace`, one is refused.
+- **The files of others**: the catalog takes for its own `catalog.lock`, which
+  is to stay where it is, and `image-<name>.json`, `image-<name>.<digits>` and
+  `image-<name>.<digits>.tmp`, with 16 hexadecimal digits. It changes and
+  removes nothing else, nor an `image-<name>.json` that it did not write. A
+  file of yours in the directory of an image stays there, and `remove` then
+  raises `OSError` when the name and the image are gone.
+
+Use a local drive: a network drive was not tried, and not all of them have
+such locks. That an image outlives a loss of power is not promised, as for
+`save`.
+
 ## Not there yet
 
 - A policy, a deadline and a quota bound what the SQL of a call may do,
