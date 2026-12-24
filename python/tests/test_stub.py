@@ -94,6 +94,8 @@ def test_the_package_says_it_is_typed():
 def test_every_module_of_the_package_has_a_stub():
     files = {entry.name for entry in resources.files("forklite").iterdir()}
     modules = {name for name in files if name.endswith(".py")}
+    # But one that is private, which no program is to import.
+    modules.remove("_writer.py")
     assert modules == {"__init__.py", "env.py"}
     assert {name + "i" for name in modules} <= files
     assert {file for _, file, _, _, _ in MODULES.values()} == {name + "i" for name in modules}
