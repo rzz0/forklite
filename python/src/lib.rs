@@ -608,7 +608,8 @@ impl Snapshot {
     /// comparison, the opening of its connection included, and one that is
     /// out of time raises `SqliteError` with the code `SQLITE_INTERRUPT`.
     /// Nothing of the answer is returned then. Of two databases with two
-    /// limits the smaller holds.
+    /// limits the smaller holds. The deadline is no useful bound where SQL
+    /// may create views: SQLite compiles them, and is not stopped.
     ///
     /// Tables are matched by name and their rows by rowid, or by primary key
     /// for a table `WITHOUT ROWID`. A table that is new, or whose `CREATE
@@ -624,8 +625,9 @@ impl Snapshot {
     /// How much differs between this snapshot and `other`: for each table how
     /// many rows `diff` would list as deleted, inserted and updated, and how
     /// many rows of the schema. No row is kept or returned, so `max_rows` and
-    /// `max_bytes` have no say in it. The tables are read as `diff` reads
-    /// them, and the `deadline` is the time of the whole call.
+    /// `max_bytes` have no say in it. The `deadline` is the time of the whole
+    /// call, and no useful bound where SQL may create views: SQLite compiles
+    /// them all to list the tables, and is not stopped.
     ///
     /// Each table that was not compared is listed with the reason, and then
     /// `is_empty` is false: a virtual table and its shadow tables, a table
@@ -640,8 +642,8 @@ impl Snapshot {
     /// What `diff` with `other` looks at and what it does not: for each table
     /// of either snapshot whether its rows are compared and why not, what the
     /// table is, and whether its statement changed; and what no diff looks
-    /// at. No row of a table is read for it. The `deadline` is the time of
-    /// the whole call.
+    /// at. No row of a table is read for it. The `deadline` is that of
+    /// `diff_summary`, with the same limit.
     fn diff_coverage(&self, py: Python<'_>, other: &Snapshot) -> PyResult<DiffCoverage> {
         let (first, second) = (&self.snapshot, &other.snapshot);
         let coverage = py.detach(|| first.diff_coverage(second)).map_err(Fail::Lib)?;

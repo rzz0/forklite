@@ -2669,11 +2669,12 @@ fn a_table_on_which_sqlite_and_the_schema_do_not_agree_is_not_known() -> Result<
     Ok(())
 }
 
-/// Without the order a diff asks for, SQLite can read a table by an index
-/// that has all its columns. In a damaged database that index can lack a
-/// row. A count is the length of the list a diff gives, whichever that read.
+/// A count is that of the rows of the table. SQLite can read a table by an
+/// index that has all its columns, and in a damaged database that index can
+/// lack a row. The count is still the length of the list of a diff that read
+/// the table, and is not that of one that read the index.
 #[test]
-fn a_count_is_the_length_of_the_list_in_a_damaged_database_too() -> Result<(), Error> {
+fn a_count_is_that_of_the_table_in_a_damaged_database_too() -> Result<(), Error> {
     let by_hand =
         |sql: &str| format!("PRAGMA writable_schema=ON; {sql}; PRAGMA writable_schema=RESET;");
     let damage = by_hand("UPDATE sqlite_schema SET sql = sql || ' WHERE v < 3' WHERE name = 'i'")
@@ -2707,8 +2708,45 @@ fn a_count_is_the_length_of_the_list_in_a_damaged_database_too() -> Result<(), E
         let of_t = diff.tables.iter().find(|table| table.name == "t").unwrap();
         assert_eq!(of_t.inserted.len(), listed, "{table}");
         let told = told(&first, &second)?;
-        assert!(told.contains(&("t".to_owned(), Ok([0, listed as u64, 0]))), "{table}: {told:?}");
+        assert!(told.contains(&("t".to_owned(), Ok([0, 3, 0]))), "{table}: {told:?}");
     }
+    // The same for rows that were updated, whichever side is the damaged one.
+    let table = format!(
+        "CREATE TABLE t(k INTEGER PRIMARY KEY, v, g AS (hex(v) || '{}') STORED) WITHOUT ROWID;
+         CREATE INDEX i ON t(v);
+         INSERT INTO t VALUES (1, 1), (2, 2), (3, 3);",
+        "x".repeat(40)
+    );
+    let (first, second) = two(&table, &format!("UPDATE t SET v = v * 2; {damage}"))?;
+    for (from, to) in [(&first, &second), (&second, &first)] {
+        assert_eq!(from.diff(to)?.tables[0].updated.len(), 3);
+        assert_eq!(told(from, to)?, [("t".to_owned(), Ok([0, 0, 3]))]);
+    }
+    Ok(())
+}
+
+/// A limit on the length of a statement can refuse the query of a diff, and
+/// take the shorter one that counts its rows.
+#[test]
+fn a_table_is_not_counted_where_only_the_count_is_not_refused() -> Result<(), Error> {
+    let column = "c".repeat(1000);
+    let (first, second) = two("", &format!("CREATE TABLE t({column}); INSERT INTO t VALUES (1)"))?;
+    let mut seen = BTreeSet::new();
+    for longest in 1040..1080 {
+        let held = |snapshot: &Snapshot| {
+            let on_connect: ConnectHook = Arc::new(move |conn| {
+                conn.set_limit(Limit::SQLITE_LIMIT_SQL_LENGTH, longest).map(|_| ())
+            });
+            let opts = Options { on_connect: Some(on_connect), ..Options::default() };
+            Ok::<_, Error>(Db::import_bytes(&snapshot.export_bytes(), opts)?.head())
+        };
+        let (first, second) = (held(&first)?, held(&second)?);
+        let Ok(told) = told(&first, &second) else { continue };
+        let counted = told == [("t".to_owned(), Ok([0, 1, 0]))];
+        assert_eq!(counted, first.diff(&second).is_ok(), "{longest}: {told:?}");
+        seen.insert(counted);
+    }
+    assert_eq!(seen.len(), 2);
     Ok(())
 }
 

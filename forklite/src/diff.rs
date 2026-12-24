@@ -635,6 +635,9 @@ fn shape(
 struct Query {
     rows: String,
     order: String,
+    /// What `rows` ends with when they are only counted. It keeps SQLite at
+    /// the table where, with no order to keep, an index would do.
+    by_table: &'static str,
     /// For a query that joins the two tables, how it has to be run.
     joined: Option<Box<Joined>>,
 }
@@ -653,6 +656,12 @@ struct Joined {
 impl Query {
     fn in_order(&self) -> String {
         format!("{} ORDER BY {}", self.rows, self.order)
+    }
+
+    /// The query for a caller that counts the rows. It has nothing to sort,
+    /// and so holds none.
+    fn to_count(&self) -> String {
+        format!("{}{}", self.rows, self.by_table)
     }
 }
 
@@ -872,6 +881,7 @@ impl Queries {
         Query {
             rows: format!("SELECT {} FROM {}", self.row_of_b, self.second),
             order: self.order_of_b.clone(),
+            by_table: " NOT INDEXED",
             joined: None,
         }
     }
@@ -893,6 +903,7 @@ impl Queries {
                 same = self.same_key,
             ),
             order: self.order_of_a.clone(),
+            by_table: "",
             joined: None,
         }
     }
@@ -909,6 +920,7 @@ impl Queries {
                 same = self.same_key,
             ),
             order: self.order_of_b.clone(),
+            by_table: "",
             joined: None,
         }
     }
@@ -928,6 +940,7 @@ impl Queries {
                 differs = self.differs,
             ),
             order: self.order_of_b.clone(),
+            by_table: "",
             joined: None,
         };
         Query {
@@ -940,6 +953,7 @@ impl Queries {
                 differs = self.differs,
             ),
             order: self.order_of_b.clone(),
+            by_table: "",
             joined: Some(Box::new(Joined {
                 plan: ["SCAN b".to_owned(), self.looked_up.clone()],
                 otherwise,
@@ -1042,9 +1056,9 @@ fn refuses(why: &rusqlite::Error) -> bool {
 }
 
 /// The queries a diff asks of a table, compiled, in the order deleted,
-/// inserted and updated. They are those a diff runs, but only `to_count` its
-/// rows a query is compiled without its sort. It keeps the sort where SQLite
-/// would read something else without it, or does not say.
+/// inserted and updated. When their rows are only `to_count`, each is
+/// compiled a second time, without its order, and that one is given. The join
+/// keeps its order: in the plan a diff runs it by, it is not sorted.
 fn compiled<'c>(
     conn: &'c Connection,
     clock: &Clock,
@@ -1055,26 +1069,18 @@ fn compiled<'c>(
     let queries = [asked.deleted.as_ref(), Some(&asked.inserted), asked.updated.as_ref()];
     for (out, query) in out.iter_mut().zip(queries) {
         let Some(query) = query else { continue };
-        let (query, steps) = chosen(conn, clock, query, to_count);
-        let unsorted = to_count && reads_the_same(&steps, &plan(conn, clock, &query.rows));
-        let sql = if unsorted { &query.rows } else { &query.in_order() };
-        match prepared(conn, clock, sql) {
+        let (query, _) = chosen(conn, clock, query, false);
+        let mut stmt = prepared(conn, clock, &query.in_order());
+        if to_count && query.joined.is_none() {
+            stmt = stmt.and_then(|_| prepared(conn, clock, &query.to_count()));
+        }
+        match stmt {
             Ok(stmt) => *out = Some(stmt),
             Err(why) if refuses(&why) => return Ok(Err(NotCompared::Refused)),
             Err(why) => return Err(why),
         }
     }
     Ok(Ok(out))
-}
-
-/// Whether the plan `unsorted` is the plan `ordered` without its sort. A
-/// query can be read from the table or from an index that holds all its
-/// columns, and the order it is asked for can decide which. In a sound
-/// database both have the same rows. In a damaged one they may not, and a
-/// count is that of the rows a diff lists.
-fn reads_the_same(ordered: &[Vec<u8>], unsorted: &[Vec<u8>]) -> bool {
-    let is_sort = |step: &&Vec<u8>| step.starts_with(b"USE TEMP B-TREE FOR ");
-    !unsorted.is_empty() && ordered.iter().filter(|step| !is_sort(step)).eq(unsorted)
 }
 
 /// What one snapshot says of one of its tables.
@@ -1094,7 +1100,7 @@ fn described(
 ) -> rusqlite::Result<[BTreeMap<String, Described>; 2]> {
     let mut listed = [Vec::new(), Vec::new()];
     // One question for both: SQLite lists every database whichever it is
-    // asked for, and is not stopped while it finds out about their views.
+    // asked for, and is not stopped while it compiles their views.
     let mut stmt = prepared(
         conn,
         clock,
@@ -1292,7 +1298,7 @@ fn each_table(
 }
 
 /// Counts what [`compare`] would give, for the tables a summary looks at,
-/// and keeps no row.
+/// and keeps no row: see [`compiled`].
 pub(crate) fn summarize(conn: &Connection, clock: &Clock) -> rusqlite::Result<DiffSummary> {
     let schemas = matched(conn)?;
     let mut held = Held { clock: clock.clone(), count: None };
@@ -1593,8 +1599,12 @@ mod tests {
         // SQLite does not ask while it compiles, so each query is asked for
         // before that, also one that has no row.
         let (up, fork) = (Clock::started(Some(Duration::ZERO)), both.1.fork().unwrap());
-        let none =
-            Query { rows: "SELECT 1 WHERE 0".to_owned(), order: "1".to_owned(), joined: None };
+        let none = Query {
+            rows: "SELECT 1 WHERE 0".to_owned(),
+            order: "1".to_owned(),
+            by_table: "",
+            joined: None,
+        };
         assert!(prepared(fork.conn(), &up, &none.rows).is_err());
         assert!(rows(fork.conn(), &none, 1, &mut Held { clock: up, count: None }).is_err());
         // A table that is refused tells whether anything of it was read
@@ -1798,14 +1808,23 @@ mod tests {
              ANALYZE {{of}}; INSERT INTO {{of}}.t VALUES (2, 2), (3, 3), (4, 4);
              ANALYZE {{of}}.sqlite_autoindex_t_1;"
         );
-        for (table, unchanged) in [(both_ways, false), (both_ways, true), (&an_index, false)] {
+        // Here the rows with one `a` are sorted by the rest of the key. With
+        // no order SQLite would leave the table for the index, which is
+        // shorter: it is without the column that no diff reads.
+        let shorter = "CREATE TABLE {of}.t(a, b, g AS (hex(a) || hex(zeroblob(40))) STORED,
+                                            PRIMARY KEY (a, b DESC)) WITHOUT ROWID;
+                       CREATE INDEX {of}.i ON t(b);
+                       INSERT INTO {of}.t VALUES (1, 1), (1, 2);";
+        for (table, unchanged) in [
+            (both_ways, false),
+            (both_ways, true),
+            (&an_index, false),
+            (shorter, false),
+            (shorter, true),
+        ] {
             assert!(sorted(table, unchanged, false), "{table}");
             assert!(!sorted(table, unchanged, true), "{table}");
         }
-        // The table is read by its key where a diff reads it so, and not by
-        // the index SQLite would take without the order.
-        let covering = format!("{of_key} CREATE INDEX {{of}}.i ON t(v);");
-        assert!(!sorted(&covering, false, true));
     }
 
     /// What SQLite counted while it ran a statement to its end.

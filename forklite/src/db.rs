@@ -1846,8 +1846,10 @@ impl Snapshot {
     ///   milliseconds for a database of gigabytes;
     /// - compiling a statement, which takes longer the more columns a table
     ///   has, tens of milliseconds for one of 1,900, and the longer their
-    ///   names are; and the question what a table is, for which SQLite lists
-    ///   them all and compiles the views, two seconds for 20,000 views;
+    ///   names are; and the question what a table is, for which SQLite
+    ///   compiles the views, some of them many times. That has no useful
+    ///   bound where SQL may create views: a dozen that each join the one
+    ///   before with itself took over a second;
     /// - one step of SQLite, such as the comparison of two long values, or
     ///   the sort of the rows one table has in the answer. SQLite sorts them
     ///   for a table `WITHOUT ROWID` whose primary key has columns of both
@@ -1913,12 +1915,16 @@ impl Snapshot {
 
     /// How much differs between this snapshot and `other`: for each table how
     /// many rows [`Snapshot::diff`] would list as deleted, inserted and
-    /// updated, and how many rows of the schema. No row is kept, so the
-    /// memory of the call does not follow what changed, unless SQLite has to
-    /// sort the rows to read what a diff reads. It can have to for a table
-    /// that is new, by the statistics `ANALYZE` left, and for any table where
-    /// an authorizer or a limit keeps it from giving its plan. It reads the
-    /// tables as `diff` does, on a connection of its own.
+    /// updated, and how many rows of the schema. The rows are read on a
+    /// connection of its own, not sorted, and none is kept, so the memory of
+    /// the call does not follow what changed. Only for updated rows can they
+    /// be sorted, where a limit or an authorizer set by `on_connect` refuses
+    /// the query that needs no sort.
+    ///
+    /// The rows counted are those of the table itself. In a damaged database
+    /// an index can have others, and `diff` can read a new table by an index,
+    /// by the statistics `ANALYZE` left: its list can then be of another
+    /// length.
     ///
     /// The answer lists every table of either snapshot, and says of each that
     /// was not compared why. A virtual table is not, and neither are its
@@ -1929,11 +1935,8 @@ impl Snapshot {
     /// fails. With any such table [`DiffSummary::is_empty`] is false.
     ///
     /// The deadline is that of a diff, and the call can be late by what a
-    /// diff can. One more thing is compiled first, a question for the list of
-    /// all tables. With views in the schema, or a virtual table that does not
-    /// open, its time can grow with the square of the number of tables and
-    /// views, and SQLite is not stopped: that took 0.1 s for 5,000 views and
-    /// two seconds for 20,000. A diff asks it too, for its first table.
+    /// diff can. So it has no useful bound either where SQL may create views,
+    /// which SQLite compiles for the list of the tables and is not stopped.
     ///
     /// Two snapshots of one size that share every page are one image, and the
     /// answer says so at once, with nothing counted.

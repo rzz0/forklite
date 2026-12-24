@@ -147,12 +147,18 @@ reads nodes and no page. With every node of both trees copied and every page
 still shared, the longest walk there is, it took 0.3 ms for 1 GiB and 3 ms for
 3 GiB on one desktop, and it is followed by a look at the clock. The others
 are compiling a statement, which takes longer the more columns a table has and
-made one stop 73 ms late for a table of 1,900, and which for the list of all
-tables (`PRAGMA table_list`) can take a time that grows with the square of their
-number, where there are views or a virtual table does not open: 0.1 s late with
-5,000 views and 2.3 s with 20,000; one step of SQLite, such as the comparison of
-two long values; what `on_connect` does outside SQL; and freeing the rows that
-were already copied, some tens of milliseconds for 400,000 of them.
+made one stop 73 ms late for a table of 1,900; one step of SQLite, such as the
+comparison of two long values; what `on_connect` does outside SQL; and freeing
+the rows that were already copied, some tens of milliseconds for 400,000 of
+them.
+
+Of these, compiling has no useful bound where SQL may create views. For the
+list of the tables (`PRAGMA table_list`) SQLite compiles the views inside one
+statement, to know their columns, and one of them as many times as a database
+has tables and views: where it does not find the columns, and in the second
+database, whose views it looks up without the name of the database and so finds
+those of the first. A dozen views that each join the one before with itself took
+over a second, whatever the deadline.
 
 The size of the answer is bounded by the caller, through
 `Snapshot::diff_counting`: a closure is told of each row, how many values it
@@ -207,11 +213,14 @@ below.
 Two more calls ask about the same two snapshots, on a connection opened in
 the same way and held to the same deadline. `Snapshot::diff_summary` gives
 how many rows a diff would list for each table. It runs the queries of the
-diff, steps through their rows and keeps none; it does not use `count()`,
-which an authorizer could refuse. Where a diff has the rows sorted, it leaves
-the order out, but only when the plan is the same without the sort: with no
-order to keep, SQLite may read an index that has all the columns instead of
-the table, and in a damaged database the two do not have as many rows.
+diff without their order, steps through their rows and keeps none; it does not
+use `count()`, which an authorizer could refuse. With no order to keep, SQLite
+could read an index that has all the columns instead of the table, and in a
+damaged database the two may not have as many rows. So the table is read `NOT
+INDEXED`. The count then differs from the list of a diff only where the diff
+itself reads such an index, which it can for a new table, by its statistics. The
+join is run in order, in the one plan that has no sort. It is run in another
+plan, which may sort, only where the query in its place is refused.
 `Snapshot::diff_coverage` says which tables a diff compares. It compiles the
 queries and runs none of them. One function, `asked` in `diff.rs`, says what a
 diff asks of a table or why it asks nothing, and all three go by it.
