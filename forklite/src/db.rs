@@ -882,6 +882,56 @@ fn length_in_header(image: &[u8]) -> Option<u64> {
     u64::from(page).checked_mul(u64::from(pages))
 }
 
+/// Refuses what no import takes, as [`Db::import_bytes`] describes it. No
+/// bytes at all are an empty database.
+fn check_image(image: &[u8]) -> Result<(), Error> {
+    if image.is_empty() {
+        return Ok(());
+    }
+    if image.len() < 100 || &image[..16] != SQLITE_MAGIC {
+        return Err(Error::InvalidImage("not a SQLite database file"));
+    }
+    if image[18] == WAL_FORMAT || image[19] == WAL_FORMAT {
+        return Err(Error::InvalidImage(
+            "database is in WAL mode; run `PRAGMA journal_mode=DELETE` on it first",
+        ));
+    }
+    // SQLite reads the bytes a short file does not have as zeros,
+    // and with a few of them missing it returns rows with no error.
+    let held = u64::try_from(image.len()).unwrap_or(u64::MAX);
+    if length_in_header(image).is_some_and(|said| held < said) {
+        return Err(Error::InvalidImage(
+            "the image is shorter than its header says: it was cut short, or is still \
+             being written",
+        ));
+    }
+    Ok(())
+}
+
+/// The least [`table_from`] gives back at a time. With parts of a quarter of
+/// this an import of 2 MB took an eighth longer.
+const PART: usize = 256 * PAGE_SIZE;
+
+/// The table [`PageTable::from_bytes`] makes of `image`, without the whole
+/// of both in memory at any time.
+///
+/// It is built from the end of the image to its start, because the end is
+/// what a `Vec` can give back. The parts are sixteen at most and not one for
+/// every few pages, because an allocator that cannot shrink a block where it
+/// is copies what is left of it each time.
+fn table_from(mut image: Vec<u8>) -> Result<PageTable, page_table::TableFull> {
+    let part = image.len().div_ceil(16).next_multiple_of(PAGE_SIZE).max(PART);
+    let mut table = PageTable::new();
+    for start in (0..image.len()).step_by(part).rev() {
+        // An offset that no `u64` holds is past the largest table.
+        let offset = u64::try_from(start).unwrap_or(u64::MAX);
+        table.write_at(offset, &image[start..])?;
+        image.truncate(start);
+        image.shrink_to_fit();
+    }
+    Ok(table)
+}
+
 /// Opens a connection on `table`. With a `slot` the connection is one whose
 /// calls have a page quota: it is opened on the VFS of the slot, and its
 /// files, the temporary ones included, charge to the budget of the slot.
@@ -1457,13 +1507,19 @@ impl Db {
     /// use, make it with SQLite first (`VACUUM INTO` or the backup API) and
     /// import the copy. Files in WAL mode are refused, and so is a file
     /// shorter than its header says, as [`Db::import_bytes`] describes.
+    ///
+    /// The file is read in one go, and what was read is given back while the
+    /// database is built from it. The call needs about a sixteenth more memory
+    /// than the database it returns, or 1 MiB more when that is larger.
     pub fn import_file(path: impl AsRef<Path>, opts: Options) -> Result<Db, Error> {
         #[expect(
             clippy::disallowed_methods,
             reason = "reading the file is what this function is for"
         )]
         let image = std::fs::read(path)?;
-        Self::import_bytes(&image, opts)
+        check_image(&image)?;
+        let table = table_from(image).map_err(|_| Error::TooLarge)?;
+        Self::with_table(table, opts)
     }
 
     /// Loads a SQLite database image, as produced by `sqlite3_serialize` or
@@ -1474,25 +1530,7 @@ impl Db {
     /// here. Any other damage loads, and is SQLite's to report when the
     /// database is read; `PRAGMA integrity_check` looks for it.
     pub fn import_bytes(image: &[u8], opts: Options) -> Result<Db, Error> {
-        if !image.is_empty() {
-            if image.len() < 100 || &image[..16] != SQLITE_MAGIC {
-                return Err(Error::InvalidImage("not a SQLite database file"));
-            }
-            if image[18] == WAL_FORMAT || image[19] == WAL_FORMAT {
-                return Err(Error::InvalidImage(
-                    "database is in WAL mode; run `PRAGMA journal_mode=DELETE` on it first",
-                ));
-            }
-            // SQLite reads the bytes a short file does not have as zeros,
-            // and with a few of them missing it returns rows with no error.
-            let held = u64::try_from(image.len()).unwrap_or(u64::MAX);
-            if length_in_header(image).is_some_and(|said| held < said) {
-                return Err(Error::InvalidImage(
-                    "the image is shorter than its header says: it was cut short, or is still \
-                     being written",
-                ));
-            }
-        }
+        check_image(image)?;
         let table = PageTable::from_bytes(image).map_err(|_| Error::TooLarge)?;
         Self::with_table(table, opts)
     }
@@ -2442,6 +2480,24 @@ mod tests {
         write_pieces(&table, &mut sink).unwrap();
         assert_eq!(sink.taken.len(), image.len());
         assert!(sink.taken == image, "other bytes than the image");
+    }
+
+    /// At lengths around one part, around sixteen of the smallest, and past
+    /// that, where the parts are larger. No two words of the image are alike.
+    #[test]
+    #[cfg_attr(miri, ignore = "many bytes for Miri, and nothing of it is `unsafe`")]
+    fn a_table_built_from_the_end_is_the_one_built_from_the_start() {
+        let whole: Vec<u8> = (0u32..).flat_map(u32::to_le_bytes).take(33 * PART).collect();
+        let around = [PART, 16 * PART];
+        let lengths = around.iter().flat_map(|&n| [n - 1, n, n + 1, n + PAGE_SIZE, 2 * n + 4097]);
+        for len in [0, 1, 100, PAGE_SIZE, PAGE_SIZE + 1].into_iter().chain(lengths) {
+            let image = &whole[..len];
+            let forward = PageTable::from_bytes(image).unwrap();
+            let table = table_from(image.to_vec()).unwrap();
+            assert_eq!(table.size(), forward.size());
+            assert_eq!(table.stats(), forward.stats(), "another tree for {len} bytes");
+            assert!(table.to_bytes() == image, "other bytes than the {len} of the image");
+        }
     }
 
     /// Two snapshots of a database whose diff finds its time up as soon as it
