@@ -1461,6 +1461,86 @@ fn import_goes_by_the_length_of_the_file_where_sqlite_does() -> Result<(), Error
     Ok(())
 }
 
+/// What an import gave: the bytes of the database, or the text of the error.
+fn outcome(imported: Result<Db, Error>) -> Result<Vec<u8>, String> {
+    imported.map(|db| db.head().export_bytes()).map_err(|error| error.to_string())
+}
+
+/// `import_file` gives back what it read while it builds the database, and
+/// `import_bytes` cannot. Files of a few megabytes are taken in several
+/// parts, whose edges lie inside a page of SQLite's when that is 65536.
+#[test]
+fn a_file_is_imported_as_its_bytes_are() -> Result<(), Error> {
+    let scratch = Scratch::new("imported");
+    let path = &scratch.0;
+    let hold = |file: &[u8], what: &str| -> Result<bool, Error> {
+        fs::write(path, file)?;
+        let from_file = outcome(Db::import_file(path, Options::default()));
+        let from_bytes = outcome(Db::import_bytes(file, Options::default()));
+        assert!(from_file == from_bytes, "{what}: {:?}", from_file.err().or(from_bytes.err()));
+        assert!(from_file.as_ref().is_ok_and(|held| held == file) || from_file.is_err(), "{what}");
+        Ok(from_file.is_ok())
+    };
+    assert!(hold(&[], "an empty file")?);
+    assert!(!hold(&[7; 5_000], "a file of something else")?);
+
+    for page_size in [512, 4096, 65_536] {
+        let mut stock = Connection::open_in_memory()?;
+        stock.execute_batch(&format!(
+            "PRAGMA page_size={page_size};
+             CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER NOT NULL, b BLOB);
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3000)
+             INSERT INTO t SELECT i, i, randomblob(1000) FROM n;"
+        ))?;
+        let image = stock.serialize("main")?.to_vec();
+        let whole = image.len();
+        assert!(whole > 3_000_000);
+        assert!(hold(&image, "a sound file")?);
+        Db::import_file(path, Options::default())?.head().read(integrity_ok)?;
+
+        for kept in [99, 100, page_size, 1 << 20, whole - page_size, whole - 1] {
+            assert!(!hold(&image[..kept], &format!("{kept} bytes of {whole}"))?);
+        }
+        for more in [1, 4095, 4096, 1 << 20, 20_000_001] {
+            let mut longer = image.clone();
+            longer.extend((0..more).map(|at| at as u8));
+            assert!(hold(&longer, &format!("{more} bytes more than {whole}"))?);
+        }
+        // The magic, the page size, the two marks of WAL mode, the change
+        // counter by which SQLite takes or leaves the count of pages, that
+        // count, and a byte no import looks at.
+        for (at, loads) in [
+            (3, false),
+            (16, true),
+            (18, false),
+            (19, false),
+            (27, true),
+            (28, false),
+            (whole / 2, true),
+        ] {
+            let mut damaged = image.clone();
+            damaged[at] = if at == 18 || at == 19 { 2 } else { damaged[at] ^ 0x5A };
+            let what = format!("byte {at} of {whole}, page size {page_size}");
+            assert_eq!(hold(&damaged, &what)?, loads, "{what}");
+            // The same in a file that was cut as well.
+            hold(&damaged[..whole - 1], &format!("{what}, cut"))?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_file_that_cannot_be_read_is_not_imported() {
+    let scratch = Scratch::new("absent");
+    for path in [scratch.0.as_path(), &std::env::temp_dir()] {
+        let plain = fs::read(path).unwrap_err();
+        let Err(Error::Io(error)) = Db::import_file(path, Options::default()) else {
+            panic!("{} was imported", path.display());
+        };
+        assert_eq!(error.raw_os_error(), plain.raw_os_error(), "{error}, {plain}");
+    }
+}
+
 /// What stock SQLite says of an image: the size of a page, and the bytes
 /// of all the pages.
 fn stock_says(image: &[u8]) -> rusqlite::Result<(u32, u64)> {
