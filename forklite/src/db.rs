@@ -832,10 +832,11 @@ impl From<std::io::Error> for Error {
     }
 }
 
-/// Returned by [`Db::compare_and_promote`] when another promotion won.
+/// Returned by [`Db::compare_and_promote`] when the head is not the expected
+/// snapshot: another promotion won, or that snapshot never was the head.
 #[derive(Clone)]
 pub struct HeadMoved {
-    /// The head at the time of the failed call.
+    /// The head at the time of the failed call, as [`Db::head`] gives it.
     pub current: Snapshot,
 }
 
@@ -1595,6 +1596,19 @@ impl Db {
     }
 
     /// Makes `winner` the head unconditionally and returns the previous head.
+    ///
+    /// `winner` may be a snapshot of another `Db`. The head is then that
+    /// version, and a snapshot of this database: the head, the previous one
+    /// that is returned, and what is made from either run on connections of
+    /// this database, under its [`Options`]. `winner` itself stays with the
+    /// database it came from, which may be dropped before this one.
+    ///
+    /// Nothing in `winner` is read or checked: a schema SQLite cannot read
+    /// fails the first call on the head, and not this one. If the schema uses
+    /// a function, a collation or a virtual table module that
+    /// [`Options::on_connect`] registers, this database has to register it
+    /// too, and the same one: an index searched by another collation of that
+    /// name can miss rows.
     pub fn promote(&self, winner: &Snapshot) -> Snapshot {
         let (table, schema_id) = std::mem::replace(
             &mut *self.inner.head.lock(),
@@ -1605,6 +1619,12 @@ impl Db {
     }
 
     /// Makes `winner` the head only if the head is still `expected`.
+    ///
+    /// The two are compared as [`Snapshot::ptr_eq`] compares them, by version
+    /// and not by database: `expected` may be a snapshot of another `Db`,
+    /// whose version was promoted here. A head that was replaced and then
+    /// promoted again is the expected one. `winner` may be of another `Db`
+    /// too, and [`Db::promote`] says what that means.
     pub fn compare_and_promote(
         &self,
         expected: &Snapshot,
@@ -1917,7 +1937,9 @@ impl Snapshot {
         Ok(diff)
     }
 
-    /// True when both snapshots are the same version.
+    /// True when both snapshots are the same version, whichever [`Db`] each
+    /// is a snapshot of. Two databases that hold equal bytes, such as two
+    /// imports of one image, do not have a version in common.
     pub fn ptr_eq(&self, other: &Snapshot) -> bool {
         self.table.ptr_eq(&other.table)
     }

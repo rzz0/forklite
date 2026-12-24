@@ -73,6 +73,14 @@ fork, and of what `db.promote` returns. It says which database and not which
 line of versions, and it is not about contents: a database loaded from the
 bytes of a snapshot is another database.
 
+`db.promote` and `db.compare_and_promote` take a snapshot of another database
+too. The head is then that version, as a snapshot of `db` and under what `db`
+was opened with, and the snapshot you passed stays with its own database.
+Nothing in it is checked. A trigger, a view or a constraint that `db` would
+not have let a statement write is held as in a file you load: `db.policy`
+decides what it may do. `compare_and_promote` compares versions, so
+`expected` may be of either database.
+
 Parameters are a sequence for `?` or a mapping for `:name`, `@name` and
 `$name`: a dict, or any other `collections.abc.Mapping`, such as a
 `types.MappingProxyType` or a `ChainMap`. Values are `None`, `int`, `float`,

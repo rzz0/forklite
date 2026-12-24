@@ -78,6 +78,19 @@ fn dropping_everything_frees_every_page_and_node() -> Result<(), Error> {
         let grown = unsafe { rusqlite::ffi::sqlite3_memory_used() } - sqlite_bytes;
         assert!(grown < 256 * 1024, "SQLite memory grew by {grown} bytes over the soak");
         assert!(db.stats().pooled_connections >= 1);
+
+        // Another database takes the head in: no page and no node is copied,
+        // and what both hold is freed with the last of them.
+        let other = Db::new(Options::default())?;
+        let alone = (live_pages(), live_nodes());
+        let empty = other.promote(&base);
+        assert_eq!((live_pages(), live_nodes()), alone);
+        drop((db, base, empty));
+        assert_eq!(live_pages(), loaded);
+        let read = |c: &rusqlite::Connection| {
+            c.query_row("SELECT count(*) FROM t", [], |row| row.get::<_, i64>(0))
+        };
+        assert_eq!(other.head().read(read)?, 5_000);
     }
     assert_eq!((live_pages(), live_nodes()), (0, 0));
     Ok(())

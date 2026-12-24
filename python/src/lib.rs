@@ -328,12 +328,20 @@ impl Database {
     /// Makes `winner` the head and returns the head it replaces. Both the
     /// new head and the one returned are snapshots of this database,
     /// whichever database `winner` was of.
+    ///
+    /// `winner` itself stays a snapshot of its own database. Nothing in it is
+    /// checked: a schema that the policy of this database would not have let
+    /// a statement write is held as that of a file that was loaded.
     fn promote(&self, winner: &Snapshot) -> Snapshot {
         Snapshot { snapshot: self.db.promote(&winner.snapshot), home: self.home.clone() }
     }
 
     /// Makes `winner` the head only if the head is still `expected`, and
     /// returns whether it did.
+    ///
+    /// The head is `expected` when both are the same version, as `same_as`
+    /// says, whichever database `expected` is of. `winner` may be of another
+    /// database, as in `promote`.
     fn compare_and_promote(&self, expected: &Snapshot, winner: &Snapshot) -> bool {
         self.db.compare_and_promote(&expected.snapshot, &winner.snapshot).is_ok()
     }
