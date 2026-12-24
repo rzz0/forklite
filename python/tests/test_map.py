@@ -3,7 +3,7 @@
 What runs on threads is put in order by events and barriers. No wait is
 without an end: a call that waits for what never comes fails after `HELD`
 seconds, and a `map` that does not return fails its test after `WAIT`, or
-after `WAIT_AGAIN` if one before it did not.
+after `WAIT_AGAIN` if three before it still have not.
 """
 
 import _thread
@@ -49,7 +49,8 @@ IMAGE = image()
 DATABASE = forklite.loads(IMAGE)
 
 
-hung = []
+# The threads of the calls that ran out of their wait.
+late = []
 
 
 def within(call):
@@ -63,11 +64,14 @@ def within(call):
         except BaseException as error:
             ended.put((None, error))
 
-    threading.Thread(target=work, daemon=True).start()
+    thread = threading.Thread(target=work, daemon=True)
+    # One that is slow, on a machine that is, is not to take the next with it.
+    hung = sum(other.is_alive() for other in late) >= 3
+    thread.start()
     try:
         value, error = ended.get(timeout=WAIT_AGAIN if hung else WAIT)
     except queue.Empty:
-        hung.append(call)
+        late.append(thread)
         pytest.fail("`map` did not return")
     if error is not None:
         raise error
@@ -96,6 +100,11 @@ def values(outcomes):
 
 class Boom(Exception):
     pass
+
+
+class Sent(Exception):
+    """What a package that puts a limit on the time of a thread sends to it,
+    with `PyThreadState_SetAsyncExc`."""
 
 
 class Halt(BaseException):
@@ -638,6 +647,128 @@ def test_what_map_raised_goes_with_the_last_name_for_it(where, monkeypatch):
     gc.collect()
     try:
         assert within(call)() is None and left
+    finally:
+        gc.enable()
+
+
+class Unmade(Environment):
+    """Makes one episode and no second."""
+
+    def episode(self):
+        if hasattr(self, "made"):
+            raise Boom("no episode")
+        self.made = True
+        return super().episode()
+
+
+class Asks(threading.Event):
+    """A cancel that fails when it is asked for the `last` time."""
+
+    def __init__(self, last):
+        super().__init__()
+        self.left = itertools.count(1 - last)
+
+    def is_set(self):
+        if next(self.left) == 0:
+            raise Boom("the cancel")
+        return super().is_set()
+
+
+WAYS_OUT = {
+    "return": None,
+    "no items": None,
+    "failures": None,
+    "cancel": None,
+    "items": Boom,
+    "episode": Boom,
+    "hook": Boom,
+    "hook exit": Halt,
+    "task exit": Halt,
+    "cancel fails at once": Boom,
+    "cancel fails": Boom,
+    "interrupt": KeyboardInterrupt,
+    "no starter": RuntimeError,
+    "no thread": RuntimeError,
+    "sent": Sent,
+}
+
+
+@pytest.mark.parametrize("way", WAYS_OUT)
+def test_what_map_was_given_goes_with_it_without_the_collector(way, monkeypatch):
+    send = ctypes.pythonapi.PyThreadState_SetAsyncExc
+    done, called, let_go = [], [], queue.SimpleQueue()
+
+    class Queue(queue.SimpleQueue):
+        def get(self, *args, **options):
+            if way == "interrupt" and options and threading.get_ident() == done[0]:
+                if len(done) == 1:
+                    done.append(None)
+                    raise KeyboardInterrupt
+            return super().get(*args, **options)
+
+        def put(self, token):
+            super().put(token)
+            if way == "sent" and called == [threading.get_ident()]:
+                # Its call is over: this comes to `map`.
+                called.append(None)
+                send(ctypes.c_ulong(called[0]), ctypes.py_object(Sent))
+
+    def refuse(*_args):
+        raise RuntimeError("can't start new thread")
+
+    def call():
+        kept = Thing()
+
+        def task(_episode, item):
+            if way == "task exit" and item == 2:
+                raise Halt
+            if way == "failures":
+                raise Boom
+            return item
+
+        def hook(_outcome, item, _index, _episode, kept=kept):
+            if way.startswith("hook") and item == 2:
+                raise WAYS_OUT[way]
+            if way == "cancel":
+                cancel.set()
+            if not called:
+                called.append(threading.get_ident())
+
+        def items():
+            yield from range(0 if way == "no items" else 6)
+            if way == "items":
+                raise Boom
+
+        refs.extend(weakref.ref(one, let_go.put) for one in (task, hook, kept))
+        done.append(threading.get_ident())
+        cancel = Asks({"cancel fails at once": 1, "cancel fails": 4}.get(way, 0))
+        env = (Unmade if way == "episode" else Environment).loads(IMAGE)
+        if way == "no starter":
+            monkeypatch.setattr("forklite.env.start_new_thread", refuse)
+        if way == "no thread":
+            monkeypatch.setattr(threading.Thread, "start", refuse)
+        try:
+            # One thread for what is sent: Python 3.11 may give it to one that
+            # this one is starting.
+            workers = 1 if way == "sent" else 2
+            env.map(task, items(), workers, on_outcome=hook, cancel=cancel)
+        except (Boom, Halt, KeyboardInterrupt, RuntimeError, Sent) as error:
+            assert error.outcomes is not None
+            return type(error)
+        finally:
+            monkeypatch.undo()
+
+    refs = []
+    monkeypatch.setattr("forklite.env.SimpleQueue", Queue)
+    gc.collect()
+    gc.disable()
+    try:
+        assert within(call) is WAYS_OUT[way]
+        # A thread that said it is over has a few steps left to its end.
+        for _ in refs:
+            let_go.get(timeout=1)
+    except queue.Empty:
+        pytest.fail(f"{[ref() for ref in refs]} wait for the collector")
     finally:
         gc.enable()
 
@@ -1815,11 +1946,6 @@ def test_interrupts_at_places_in_a_row_leave_no_thread_behind(more, monkeypatch)
         return run.raised
 
     assert every_place(rehearse) > 10
-
-
-class Sent(Exception):
-    """What a package that puts a limit on the time of a thread sends to it,
-    with `PyThreadState_SetAsyncExc`."""
 
 
 class Hit(Interrupted):

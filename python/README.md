@@ -344,9 +344,9 @@ returned, `None` included. If the call raised, asking for `value` raises
 class of the exception, its `str()`, and the text Python would print for it.
 `map` keeps no episode and no exception, and takes the tracebacks off an
 exception it does not keep, and off its causes: one that the task stored
-somewhere has lost its own. `keep_exceptions=True` leaves them on and gives the exception as
-`exception`, with the `code` of a `SqliteError`, and the frames and the
-episode of the call stay with it.
+somewhere has lost its own. `keep_exceptions=True` leaves them on and gives
+the exception as `exception`, with the `code` of a `SqliteError`, and the
+frames and the episode of the call stay with it.
 
 - **Items** are drawn one at a time, on the thread that called `map`, and
   taken by the threads in their order. At most twice as many as there are
@@ -368,7 +368,7 @@ episode of the call stay with it.
   `Exception`, such as `SystemExit`. Those that had begun are waited for, and
   the error has the outcomes so far as its attribute `outcomes`, with `None`
   in the place of a call that ended without one. An error that comes before
-  the first item is asked for, such as that of a wrong argument, has no
+  `map` has set itself up, such as that of a wrong argument, has no
   `outcomes`.
 - **An exception that is sent to a thread**, as packages that limit the time
   of a call do, is the outcome of the call it ends. One that comes when the
