@@ -12,6 +12,7 @@ import run_suites  # noqa: F401  (that it can be imported and starts nothing)
 import suites
 import test_checker as planted
 import ways
+import workers as workers_part
 
 
 @pytest.fixture(scope="module")
@@ -19,9 +20,9 @@ def base(tmp_path_factory):
     return bases.make(bases.Shape(1, tables=5), tmp_path_factory.mktemp("bases"))
 
 
-def timed(given, name, base, directory):
+def timed(given, name, base, directory, **options):
     """One sample of a cell, as a round takes it."""
-    cell = suites.cell("group", base, given, name, 100, directory)
+    cell = suites.cell("group", base, given, name, 100, directory, **options)
     sample, _ = cell.open()
     return dict(zip(cell.figures, sample(0), strict=True))
 
@@ -107,20 +108,53 @@ def test_the_look_of_the_check_finds_foreign_keys_that_are_off(base, tmp_path):
     ],
     ids=lambda what: getattr(what, "name", what),
 )
-def test_a_suite_that_is_timed_finds_what_a_test_left(given, name, base, tmp_path):
+@pytest.mark.parametrize("workers", [0, 2])
+def test_a_suite_that_is_timed_finds_what_a_test_left(given, name, workers, base, tmp_path):
     with pytest.raises(suites.SuiteFailed, match="of 100 tests did not pass"):
-        timed(given, name, base, tmp_path)
+        timed(given, name, base, tmp_path, workers=workers)
 
 
+@pytest.mark.parametrize("workers", [0, 2])
 @pytest.mark.parametrize("name", ["nothing", "commit"])
 @pytest.mark.parametrize("way", [LeaksLate, ForgetsForeignKeysLate])
-def test_the_look_finds_what_no_test_of_a_timed_suite_reads(way, name, base, tmp_path):
+def test_the_look_finds_what_no_test_of_a_timed_suite_reads(way, name, workers, base, tmp_path):
     jobs, _ = suites.expected(base, name, suites.IN_A_FILE)
     assert not any(" t4 " in job.back and ROW in job.ids for job in jobs)
     given = suites.of(way)
     suites.check(given, base, tmp_path)  # which does not find it
     with pytest.raises(suites.SuiteFailed, match="the look at the end"):
-        timed(given, name, base, tmp_path)
+        timed(given, name, base, tmp_path, workers=workers)
+
+
+DIES = """
+
+import os
+
+def {hook}(session):
+    if os.environ.get("PYTEST_XDIST_WORKER") == "gw1":
+        os._exit(3)
+"""
+
+
+@pytest.mark.parametrize("hook", ["pytest_sessionstart", "pytest_sessionfinish"])
+def test_a_worker_that_dies_leaves_no_figure(hook, base, tmp_path):
+    """xdist starts another in its place, every test passes and pytest ends with 0."""
+    plugin = suites.PLUGIN
+    dies = suites.Given(
+        "dies", plugin.conftest + DIES.format(hook=hook), plugin.takes, plugin.db
+    )
+    with pytest.raises(suites.SuiteFailed, match="1 workers died, the first gw1"):
+        timed(dies, "commit", base, tmp_path, workers=2)
+
+
+def test_the_times_of_the_workers_are_told(base, tmp_path):
+    cell = suites.cell(
+        "group", base, suites.PLUGIN, "commit", 100, tmp_path,
+        workers=2, told=workers_part.OF_WORKERS, figures=workers_part.of_workers,
+    )
+    sample, _ = cell.open()
+    whole, _, _, _, ready, collected = sample(0)
+    assert 0 < ready < collected < whole
 
 
 def test_a_suite_that_did_not_run_whole_has_no_figure(base, tmp_path):
