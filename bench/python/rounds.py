@@ -34,8 +34,13 @@ class Cell:
     # (count, seconds): the first count whose samples fit in the seconds.
     counts: tuple = ((1000, 10), (100, 10), (10, 30))
     figures: tuple = ("",)
-    unit: str = "ns"  # or "/s" or "MiB", which take one sample a round
+    # "ns", or "/s" or "MiB", which take one sample a round. A cell whose sample is
+    # a process has a tuple, with "time", "/s" or "MiB" for each figure.
+    unit: str | tuple = "ns"
     not_run: str = ""
+    # Where a whole sample is too much for a try: tries less, and returns the
+    # seconds a sample will take. The cell then has one sample a round.
+    guess: Callable = None
     count: int = 0
     cost: float = 0.0  # seconds of one round, as far as the tries tell
     rounds: list = field(default_factory=list)
@@ -50,12 +55,16 @@ def time_of(ns):
     return f"{ns / size:.0f} {unit}" if unit == "ns" else f"{ns / size:.4g} {unit}"
 
 
-def in_words(cell, value):
+def unit_of(cell, figure):
+    return cell.unit if isinstance(cell.unit, str) else cell.unit[figure]
+
+
+def in_words(unit, value):
     if isinstance(value, str):
         return value
-    if cell.unit == "ns":
+    if unit in ("ns", "time"):
         return time_of(value)
-    return f"{value:.0f} /s" if cell.unit == "/s" else f"{value / 2**20:.1f} MiB"
+    return f"{value:.0f} /s" if unit == "/s" else f"{value / 2**20:.1f} MiB"
 
 
 def percentile(ordered, of):
@@ -76,13 +85,13 @@ def told(samples, unit):
     return numbers | {"max": ordered[-1], "mean": statistics.fmean(ordered)}
 
 
-def over_rounds(cell, values):
+def over_rounds(unit, values):
     """The median of the rounds, the least and the most."""
     numbers = [value for value in values if not isinstance(value, str)]
     if not numbers:
         return values[0]
     of = statistics.median(numbers), min(numbers), max(numbers)
-    middle, least, most = (in_words(cell, value) for value in of)
+    middle, least, most = (in_words(unit, value) for value in of)
     left = f" in {len(numbers)} of {len(values)} rounds" if len(numbers) < len(values) else ""
     return f"{middle} [{least} .. {most}]{left}"
 
@@ -118,6 +127,9 @@ class DoesNotFit(Exception):
 
 
 def try_out(cell):
+    if cell.guess:
+        cell.count, cell.cost = 1, cell.guess()
+        return
     began = time.perf_counter()
     tried = TRIED + 1 if cell.unit == "ns" else 1
     took = []
@@ -183,15 +195,17 @@ def run(cells, rounds, seed, wait, say, estimate_only=False):
             except DoesNotFit as why:
                 say(line(cell, f"not run in this round: {why}  ({cell.group})"))
                 continue
-            cell.rounds.append([told(of, cell.unit) for of in zip(*samples)])
-            for figure, numbers in zip(cell.figures, cell.rounds[-1]):
-                tail = "  ".join(f"{k} {in_words(cell, v)}".strip() for k, v in numbers.items())
+            cell.rounds.append(
+                [told(of, unit_of(cell, at)) for at, of in enumerate(zip(*samples))]
+            )
+            for at, (figure, numbers) in enumerate(zip(cell.figures, cell.rounds[-1])):
+                unit = unit_of(cell, at)
+                tail = "  ".join(f"{k} {in_words(unit, v)}".strip() for k, v in numbers.items())
                 name = f"{figure}: {tail}" if figure else tail
                 say(line(cell, f"{name}  (n={cell.count})  ({cell.group})"))
         took = time.perf_counter() - began
-        # The memory of a cell is that of a process of its own, which is another
-        # one to this.
-        apart = cells[0].unit == "MiB"
+        # A cell that is a process of its own is another one to this.
+        apart = cells[0].unit == "MiB" or isinstance(cells[0].unit, tuple)
         who = "other processes, the measured among them," if apart else "other processes"
         say(f"# round {number} took {took:.0f} s; used by {who} in it: {others.share()}")
 
@@ -209,8 +223,9 @@ def run(cells, rounds, seed, wait, say, estimate_only=False):
                 ran += f", in {len(cell.rounds)} of the rounds"
             for at, figure in enumerate(cell.figures):
                 tail = []
+                unit = unit_of(cell, at)
                 for key in cell.rounds[0][at]:
-                    tail.append(f"{key} {over_rounds(cell, [r[at][key] for r in cell.rounds])}")
+                    tail.append(f"{key} {over_rounds(unit, [r[at][key] for r in cell.rounds])}")
                 tail[0] = tail[0].strip()
                 if figure:
                     tail[0] = f"{figure}: {tail[0]}"
