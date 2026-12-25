@@ -467,6 +467,38 @@ def test_an_exception_that_cuts_a_text_short_is_named_in_it(tmp_path, monkeypatc
     assert "failed with Sent" in outcome.error_message
 
 
+def test_a_text_that_fails_has_the_frames_and_the_message():
+    class Odd(SyntaxError):
+        @property
+        def msg(self):
+            raise LookupError
+
+    def task(_episode, _item):
+        raise Odd("the message")
+
+    (outcome,) = mapped(Environment.loads(IMAGE), task, [0])
+    text = outcome.error_text
+    assert text.startswith("Traceback (most recent call last):\n")
+    assert __file__ in text and 'raise Odd("the message")' in text
+    assert "Odd: the message\n" in text and "failed with LookupError" in text
+
+
+def test_the_text_of_a_package_that_does_not_import_has_its_frames(tmp_path, monkeypatch):
+    # From Python 3.15 on the text imports the package again, which fails again.
+    source = tmp_path / "forklite_half" / "__init__.py"
+    source.parent.mkdir()
+    source.write_text("import forklite_half.missing\n")
+    monkeypatch.syspath_prepend(tmp_path)
+
+    def task(_episode, _item):
+        import forklite_half  # noqa: F401
+
+    (outcome,) = mapped(Environment.loads(IMAGE), task, [0])
+    assert outcome.error_text.startswith("Traceback (most recent call last):\n")
+    assert str(source) in outcome.error_text
+    assert "ModuleNotFoundError: No module named 'forklite_half.missing'" in outcome.error_text
+
+
 @pytest.mark.parametrize("codec", ["utf-8", "utf-8-sig", "ascii", "latin-1"])
 def test_no_module_is_imported_while_a_text_is_made(codec, tmp_path):
     # In a process of its own, where nothing else has imported it.
@@ -477,32 +509,37 @@ def test_no_module_is_imported_while_a_text_is_made(codec, tmp_path):
         "''.uper",
         "from os import pth",
         "import nothing",
+        # Of a package that is there, which Python 3.15 looks through.
+        "import concurrent.nothing",
         "compile('whille True: pass', 'file', 'exec')",
         "compile('a b', 'file', 'exec')",
         "raise ExceptionGroup('of', [ValueError(1), KeyError(2)])",
         "b'\\xff'.decode()",
     ]
     calls = "".join(f"def call_{at}():\n    {code}\n" for at, code in enumerate(raising))
-    text = f"# coding: {codec}\n{calls}CALLS = [{', '.join(f'call_{at}' for at in range(9))}]\n"
+    names = ", ".join(f"call_{at}" for at in range(len(raising)))
+    text = f"# coding: {codec}\n{calls}CALLS = [{names}]\n"
     (tmp_path / "raising.py").write_text(text, encoding=codec)
     with zipfile.ZipFile(tmp_path / "archive.zip", "w") as archive:
         archive.writestr("zipped.py", "def call():\n    nothing\n")
+        archive.writestr("packed/__init__.py", "def call():\n    import packed.nothing\n")
     body = """
     import sys
     import forklite.env
     from raising import CALLS
 
     sys.path.insert(0, sys.argv[1])
-    import zipped
+    import packed, zipped
 
     # From Python 3.14.9 on its source is found without these too.
     zipped.__loader__ = zipped.__spec__ = None
     before = set(sys.modules)
-    for call in [*CALLS, zipped.call]:
+    for call in [*CALLS, zipped.call, packed.call]:
         try:
             call()
         except Exception as error:
-            assert call.__code__.co_filename in forklite.env._text(error)
+            text = forklite.env._text(error)
+            assert call.__code__.co_filename in text and "its text failed" not in text
     print(sorted(set(sys.modules) - before))
     """
     (tmp_path / "main.py").write_text(textwrap.dedent(body))

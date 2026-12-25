@@ -725,7 +725,9 @@ frames and the episode of the call stay with it.
   One that comes while the text of an exception is made is named in that text
   or lost, because the code of Python that makes it catches some. After one
   that comes while Python imports a module, `map` can wait for good at a later
-  import.
+  import. The text of an exception can import too: to say more of an error,
+  Python may import the module or the package it is about, once more if that
+  failed, and read attributes of the object that lacks one.
 - **An interrupt** (`KeyboardInterrupt`) does the same. Another that follows
   does not cut the wait short, unless it comes in the few steps in which
   `map` puts an interrupt away: then it may leave at once, with calls still
