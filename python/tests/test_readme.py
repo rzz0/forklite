@@ -61,15 +61,19 @@ def example(marker):
     return found[marker]
 
 
+# What `app.db` holds, the file that the examples open.
+APP = (
+    "CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT);"
+    "INSERT INTO users VALUES (1, 'Augusta'), (2, 'Grace'), (3, 'Edsger');"
+)
+
+
 def ran(marker, tmp_path, monkeypatch, **names):
     """The names an example of the README leaves, run where `app.db` is and
     with `names` to begin with."""
     code = example(marker)
     stock = sqlite3.connect(tmp_path / "app.db")
-    stock.executescript(
-        "CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT);"
-        "INSERT INTO users VALUES (1, 'Augusta'), (2, 'Grace'), (3, 'Edsger');"
-    )
+    stock.executescript(APP)
     stock.close()
     monkeypatch.chdir(tmp_path)
     run_to_its_end(code, names)
@@ -114,8 +118,12 @@ def dump(snapshot):
         return list(conn.iterdump())
 
 
-def test_the_first_example_runs(tmp_path, monkeypatch):
-    names = ran("first-look", tmp_path, monkeypatch)
+def test_the_first_example_runs_with_no_file_there(tmp_path, monkeypatch):
+    # Without `ran`, which makes one: whoever pastes the example has none.
+    names = {}
+    monkeypatch.chdir(tmp_path)
+    run_to_its_end(example("first-look"), names)
+    assert list(tmp_path.iterdir()) == []
 
     names_of = "SELECT name FROM users ORDER BY id"
     assert names["rows"] == [("Augusta",)]
@@ -132,6 +140,13 @@ def test_the_first_example_runs(tmp_path, monkeypatch):
     assert (users.name, users.key, users.columns) == ("users", ("rowid",), ("id", "name"))
     assert (users.deleted, users.inserted) == ((), ())
     assert [(row.key, row.values) for row in users.updated] == [((1,), (1, "Ada"))]
+    # The file the other examples open is the one the text says how to write.
+    save = 'base.save("app.db")'
+    assert f"`{save}` writes it" in README.read_text(encoding="utf-8")
+    exec(save, names)
+    with closing(sqlite3.connect(":memory:")) as stock:
+        stock.executescript(APP)
+        assert dump(forklite.load("app.db").head) == list(stock.iterdump())
 
 
 def test_the_example_of_the_catalog_runs(tmp_path, monkeypatch):
