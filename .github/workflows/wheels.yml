@@ -4,8 +4,10 @@ name: wheels
 # arm64, Windows x86-64 and macOS arm64, each on a hosted runner of that
 # platform and with the Python the runner comes with. Every job builds the
 # wheel from the lock file, installs it in a virtual environment the run
-# makes and tests what was installed. A wheel that passed is kept as an
-# artifact of the run, for a person to download.
+# makes and tests what was installed. It then does the same with that wheel,
+# not built again, on the oldest Python the package declares
+# (`just python-oldest`). A wheel that passed both is kept as an artifact of
+# the run, for a person to download.
 #
 # Nothing here publishes. No step uploads to a package index, makes a release
 # or a tag, or writes to the repository: the artifacts of the run are the
@@ -74,17 +76,26 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - run: rustup toolchain install
       - run: cargo xtask python
-      - name: Show the evidence file, the wheel and its Python on the run's page
+      # The oldest Python of python/pyproject.toml, put first on the PATH
+      # after the wheel was built with the one that was there. The command
+      # refuses any other, and a test in xtask/ holds the two equal.
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+      - run: cargo xtask python-oldest
+      - name: Show the evidence files, the wheel and its Pythons on the run's page
         if: always()
         shell: bash
         run: |
-          if [ -s target/verify/python/evidence.md ]; then
-            cat target/verify/python/evidence.md >> "$GITHUB_STEP_SUMMARY"
-          fi
+          for run in python python-oldest; do
+            if [ -s "target/verify/$run/evidence.md" ]; then
+              cat "target/verify/$run/evidence.md" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
           {
             echo; echo "### wheel"; echo '```text'
             ls target/python/wheels || true
-            grep -h -E "^platform " target/verify/python/logs/*.log || true
+            grep -h -E "^platform " target/verify/python*/logs/*.log || true
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
       # Only after the tests passed: an artifact of this workflow is a wheel

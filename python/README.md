@@ -1863,8 +1863,9 @@ a Rust toolchain.
 A workflow of the repository (`.github/workflows/wheels.yml`) runs the same
 command on Linux x86-64 and arm64, Windows x86-64 and macOS arm64, so each
 of the four wheels is built and tested on the platform it is for. Its weekly
-run covers the four, and its run for a pull request leaves macOS out. A wheel
-that passed is kept as an artifact of the run. The workflow publishes
+run covers the four, and its run for a pull request leaves macOS out. Each
+wheel is tested on the Python of the runner and on 3.11, the oldest it is for.
+A wheel that passed is kept as an artifact of the run. The workflow publishes
 nothing, and its Linux wheels are not manylinux2014 wheels: they need a
 glibc as new as the runner's.
 

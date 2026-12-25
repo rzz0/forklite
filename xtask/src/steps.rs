@@ -4,6 +4,7 @@
 //! checking something the full run does not, and so that the toolchains the
 //! slower checks need are named in one place.
 
+use crate::python::Venv;
 use std::time::Duration;
 
 /// The nightly that Miri and the sanitizers run on, named here and nowhere
@@ -143,11 +144,15 @@ pub enum Mode {
     /// needs a Python from 3.11 on, and the network for the two tools it
     /// installs in the environment.
     Python,
+    /// The wheel `python` built, installed on the oldest Python the package
+    /// declares and tested there. That Python has to be the one of the
+    /// machine: another is refused.
+    PythonOldest,
 }
 
 impl Mode {
     #[cfg(test)]
-    pub const ALL: [Mode; 13] = [
+    pub const ALL: [Mode; 14] = [
         Mode::Fast,
         Mode::Full,
         Mode::Msrv,
@@ -161,6 +166,7 @@ impl Mode {
         Mode::TrunkSqlite,
         Mode::Seeds,
         Mode::Python,
+        Mode::PythonOldest,
     ];
 
     pub fn name(self) -> &'static str {
@@ -178,6 +184,7 @@ impl Mode {
             Mode::TrunkSqlite => "sqlite-trunk",
             Mode::Seeds => "seeds",
             Mode::Python => "python",
+            Mode::PythonOldest => "python-oldest",
         }
     }
 
@@ -254,11 +261,15 @@ pub enum Action {
     WithTrunk { argv: &'static [&'static str] },
     /// One program with `FORKLITE_FIRST_SEED` taken from the clock.
     NewSeeds { argv: &'static [&'static str] },
-    /// A new virtual environment under `target/python`, in place of what the
-    /// run before left there: its environment and the wheel it built.
-    NewVenv,
+    /// A new virtual environment, in place of what the run before left in its
+    /// directory: for `Venv::Built`, the environment and the wheel it built.
+    NewVenv { venv: Venv },
     /// The Python of that environment with these arguments.
-    InVenv { argv: &'static [&'static str], env: &'static [(&'static str, &'static str)] },
+    InVenv {
+        venv: Venv,
+        argv: &'static [&'static str],
+        env: &'static [(&'static str, &'static str)],
+    },
 }
 
 /// A command with what it sets in the environment before it.
@@ -298,13 +309,18 @@ impl Step {
             Action::NewSeeds { argv } => {
                 format!("FORKLITE_FIRST_SEED=<from the clock> {}", typed(argv, &[]))
             }
-            Action::NewVenv => {
-                format!("a new virtual environment in {}", crate::python::VENV)
+            Action::NewVenv { venv } => {
+                let of = if *venv == Venv::Oldest {
+                    ", of the oldest Python the package declares"
+                } else {
+                    ""
+                };
+                format!("a new virtual environment in {}{of}", venv.dir())
             }
-            Action::InVenv { argv, env } => {
+            Action::InVenv { venv, argv, env } => {
                 let mut words = vec!["python"];
                 words.extend_from_slice(argv);
-                format!("in {}: {}", crate::python::VENV, typed(&words, env))
+                format!("in {}: {}", venv.dir(), typed(&words, env))
             }
         }
     }
@@ -315,6 +331,22 @@ const fn command(argv: &'static [&'static str]) -> Action {
 }
 
 const BOTH: &[Mode] = &[Mode::Fast, Mode::Full];
+
+/// Installs the wheel `python` built. From its directory and from nowhere
+/// else, so what is installed is what that run built.
+const INSTALL_THE_WHEEL: &[&str] = &[
+    "-m",
+    "pip",
+    "install",
+    "--disable-pip-version-check",
+    "--no-index",
+    "--find-links",
+    crate::python::WHEELS,
+    "forklite",
+];
+
+/// The tests of the Python package, on what the environment has installed.
+const TEST_WHAT_IS_INSTALLED: &[&str] = &["-m", "pytest", "-p", "no:cacheprovider", "python/tests"];
 
 /// The lints of the Python extension. The selftest plants a fault for it.
 pub const PYTHON_CLIPPY: &[&str] = &[
@@ -928,10 +960,16 @@ pub fn all() -> Vec<Step> {
             modes: &[Mode::Python],
             limit: None,
         },
-        Step { name: "python-venv", action: Action::NewVenv, modes: &[Mode::Python], limit: None },
+        Step {
+            name: "python-venv",
+            action: Action::NewVenv { venv: Venv::Built },
+            modes: &[Mode::Python],
+            limit: None,
+        },
         Step {
             name: "python-tools",
             action: Action::InVenv {
+                venv: Venv::Built,
                 argv: &[
                     "-m",
                     "pip",
@@ -951,6 +989,7 @@ pub fn all() -> Vec<Step> {
             // The wheel a user gets: optimized, from the lock file.
             name: "python-wheel",
             action: Action::InVenv {
+                venv: Venv::Built,
                 argv: &[
                     "-m",
                     "maturin",
@@ -968,34 +1007,64 @@ pub fn all() -> Vec<Step> {
             limit: None,
         },
         Step {
-            // From the directory of the wheel and from nowhere else, so
-            // what is installed is what the step above built.
             name: "python-install",
-            action: Action::InVenv {
-                argv: &[
-                    "-m",
-                    "pip",
-                    "install",
-                    "--disable-pip-version-check",
-                    "--no-index",
-                    "--find-links",
-                    crate::python::WHEELS,
-                    "forklite",
-                ],
-                env: &[],
-            },
+            action: Action::InVenv { venv: Venv::Built, argv: INSTALL_THE_WHEEL, env: &[] },
             modes: &[Mode::Python],
             limit: None,
         },
         Step {
             name: "python-test",
             action: Action::InVenv {
-                argv: &["-m", "pytest", "-p", "no:cacheprovider", "python/tests"],
+                venv: Venv::Built,
+                argv: TEST_WHAT_IS_INSTALLED,
                 env: &[(crate::python::TESTS_THE_WHEEL, "1")],
             },
             modes: &[Mode::Python],
             // The slowest green run seen: 199 s. Ten minutes would do by that, but
             // a slow runner took 282 s for a run in which one test failed.
+            limit: minutes(15),
+        },
+        Step {
+            name: "oldest-venv",
+            action: Action::NewVenv { venv: Venv::Oldest },
+            modes: &[Mode::PythonOldest],
+            limit: None,
+        },
+        Step {
+            // What the tests need and no more: nothing is built here.
+            name: "oldest-tools",
+            action: Action::InVenv {
+                venv: Venv::Oldest,
+                argv: &[
+                    "-m",
+                    "pip",
+                    "install",
+                    "--disable-pip-version-check",
+                    pytest!(),
+                    hypothesis!(),
+                    pytest_xdist!(),
+                ],
+                env: &[],
+            },
+            modes: &[Mode::PythonOldest],
+            limit: None,
+        },
+        Step {
+            // The wheel that `python` built, from the directory it is in.
+            name: "oldest-install",
+            action: Action::InVenv { venv: Venv::Oldest, argv: INSTALL_THE_WHEEL, env: &[] },
+            modes: &[Mode::PythonOldest],
+            limit: None,
+        },
+        Step {
+            name: "oldest-test",
+            action: Action::InVenv {
+                venv: Venv::Oldest,
+                argv: TEST_WHAT_IS_INSTALLED,
+                env: &[(crate::python::TESTS_THE_WHEEL, "1")],
+            },
+            modes: &[Mode::PythonOldest],
+            // That of `python-test`: the same tests on the same machines.
             limit: minutes(15),
         },
     ]
@@ -1066,7 +1135,7 @@ mod tests {
             Action::InVenv { argv, .. } => *argv,
             _ => panic!("{name} does not run in the environment"),
         };
-        assert!(matches!(steps[at("python-venv")].action, Action::NewVenv));
+        assert!(matches!(steps[at("python-venv")].action, Action::NewVenv { venv: Venv::Built }));
         let order =
             ["python-venv", "python-tools", "python-wheel", "python-install", "python-test"];
         assert!(order.windows(2).all(|pair| at(pair[0]) < at(pair[1])), "{order:?}");
@@ -1094,6 +1163,33 @@ mod tests {
         // Each tool the run installs is held to one version.
         for tool in argv("python-tools").iter().filter(|word| !word.starts_with('-')).skip(2) {
             assert!(tool.contains("=="), "{tool} is not held to a version");
+        }
+    }
+
+    /// The run on the oldest Python is of the wheel `python` built, and not of
+    /// one built with that Python: the two would be alike only if nothing in
+    /// the build asked which Python it has.
+    #[test]
+    fn the_oldest_python_is_given_the_wheel_that_was_built_and_builds_none() {
+        let steps = for_mode(Mode::PythonOldest);
+        let names: Vec<&str> = steps.iter().map(|step| step.name).collect();
+        assert_eq!(names, ["oldest-venv", "oldest-tools", "oldest-install", "oldest-test"]);
+        assert!(matches!(steps[0].action, Action::NewVenv { venv: Venv::Oldest }));
+        for step in &steps[1..] {
+            let Action::InVenv { venv, argv, .. } = &step.action else {
+                panic!("{} does not run in an environment", step.name);
+            };
+            assert_eq!(*venv, Venv::Oldest, "{}", step.name);
+            assert!(!argv.iter().any(|word| word.contains("maturin")), "{}", step.name);
+        }
+        // Installed and tested with the words of the run that built it.
+        let built = for_mode(Mode::Python);
+        for (oldest, name) in [(&steps[2], "python-install"), (&steps[3], "python-test")] {
+            let same = built.iter().find(|step| step.name == name).unwrap();
+            assert_eq!(
+                oldest.command_line(),
+                same.command_line().replace(Venv::Built.dir(), Venv::Oldest.dir())
+            );
         }
     }
 
@@ -1141,6 +1237,7 @@ mod tests {
             Mode::NewestSqlite,
             Mode::Seeds,
             Mode::Python,
+            Mode::PythonOldest,
         ] {
             assert!(mode.unsupported("windows", "x86_64").is_none(), "{}", mode.name());
         }
@@ -1228,7 +1325,10 @@ mod tests {
             | Action::InVenv { argv, .. }
             | Action::WithTrunk { argv }
             | Action::NewSeeds { argv } => Some(argv),
-            Action::PackagedCrate | Action::CopyTree | Action::TrunkBuild | Action::NewVenv => None,
+            Action::PackagedCrate
+            | Action::CopyTree
+            | Action::TrunkBuild
+            | Action::NewVenv { .. } => None,
         }
     }
 

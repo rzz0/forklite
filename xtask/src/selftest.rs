@@ -89,6 +89,16 @@ const LABEL_EVENTS: &[&str] =
     &["cargo", "test", "-p", "xtask", "--locked", "a_label_starts_the_guard_and_nothing_else"];
 const MACOS_WHEEL: &[&str] =
     &["cargo", "test", "-p", "xtask", "--locked", "no_macos_wheel_is_built_for_a_pull_request"];
+const OLDEST_PYTHON: &[&str] = &[
+    "cargo",
+    "test",
+    "-p",
+    "xtask",
+    "--locked",
+    "each_wheel_is_tested_on_the_oldest_python_before_it_is_kept",
+];
+const ACTIONS: &[&str] =
+    &["cargo", "test", "-p", "xtask", "--locked", "every_action_is_of_github_and_held_to_a_commit"];
 const MACOS_LIBRARY: &[&str] = &[
     "cargo",
     "test",
@@ -424,6 +434,24 @@ pub const CASES: &[Case] = &[
         Plant::Replace("&& 'macos-arm64' || 'none'", "&& 'none' || 'none'"),
         MACOS_WHEEL,
         &["no_macos_wheel_is_built_for_a_pull_request ... FAILED"],
+    ),
+    // What a wheel that is kept was tested on, and what the workflow runs.
+    case(
+        "a wheel kept without a run on the oldest Python",
+        ".github/workflows/wheels.yml",
+        Plant::Replace("run: cargo xtask python-oldest", "run: cargo xtask verify"),
+        OLDEST_PYTHON,
+        &["each_wheel_is_tested_on_the_oldest_python_before_it_is_kept ... FAILED"],
+    ),
+    case(
+        "an action held to a tag that can move",
+        ".github/workflows/wheels.yml",
+        Plant::Replace(
+            "actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0",
+            "actions/setup-python@v7",
+        ),
+        ACTIONS,
+        &["every_action_is_of_github_and_held_to_a_commit ... FAILED"],
     ),
     case(
         "the library tested on macOS for a pull request again",
