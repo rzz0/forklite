@@ -8,9 +8,11 @@ description = "Forkable in-memory SQLite databases with copy-on-write snapshots"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT OR Apache-2.0"
-# Copies of the two at the root: a pattern may not lead out of this directory.
-# tests/test_metadata.py holds what is installed equal to those.
-license-files = ["LICENSE-APACHE", "LICENSE-MIT"]
+# Copies of the two at the root, since a pattern may not lead out of this
+# directory, and the notice of rusqlite and libsqlite3-sys, which are linked in
+# and are MIT only. tests/test_metadata.py holds what is installed equal to the
+# originals, and fails when another crate needs a text that is not here.
+license-files = ["LICENSE-APACHE", "LICENSE-MIT", "LICENSE-rusqlite"]
 keywords = ["sqlite", "database", "snapshot", "copy-on-write", "branching"]
 classifiers = [
     "Development Status :: 3 - Alpha",

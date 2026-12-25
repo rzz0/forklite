@@ -333,6 +333,8 @@ moving to a new major version of `rusqlite` counts as a breaking change.
   longer has the SQL in it, nor the offset at which the function is. An error
   of an FTS5 table whose own name begins with `not authorized to use function`
   no longer counts as a refusal in `Episode.stats` and in a record.
+- The Python wheel carries its licence texts, the notice of rusqlite, and the
+  address of the repository.
 - Tests: every cell of the variant matrix is compared with its record on each
   run, and the long differential run takes its first seed from
   `FORKLITE_FIRST_SEED`.
