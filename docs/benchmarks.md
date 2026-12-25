@@ -1783,10 +1783,11 @@ in one table. The two states are there before the clock starts, on every side. p
   has to fail; with 1,000 rows, on 100 of them. That each timed call holds or fails as it
   should is checked at every number of rows. The time of one that fails has the making of
   its message in it.
-- `Changes` looks for each row it is told of among all that changed: for n rows, each named
-  by its key and with one new value, that is n² + 3n comparisons. Up to 10 rows that is
-  little beside the diff, at 100 it adds 40%, and with 1,000 rows the check takes 35 times
-  as long as the diff alone. With many rows, compare the rows of `diff`.
+- **The figures of `Changes` are from before its search was changed.** It looked for each
+  row it was told of among all that changed: for n rows, each named by its key and with one
+  new value, that is n² + 3n comparisons. Up to 10 rows that is little beside the diff, at
+  100 it adds 40%, and with 1,000 rows the check took 35 times as long as the diff alone.
+  It now looks a row up by its content. The figures have not been taken again since.
 - **The `FULL JOIN` is the faster comparison**: at each number of rows it takes
   about two thirds of the time of `Snapshot.diff`. `EXCEPT` takes twice as long as
   the diff.

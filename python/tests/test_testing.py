@@ -15,6 +15,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 import forklite
+from forklite import testing
 from forklite.testing import Changes, NotEvaluatedError
 from test_diff import ROOT, STEPS, deep_copy, exactly, grow, quoted
 
@@ -1075,3 +1076,125 @@ def test_a_column_of_an_inserted_row_that_nobody_names_is_not_checked():
     changes = Changes(first, second)
     changes.inserted("users", {"id": 4}, now={"name": "Barbara"})
     assert changes.no_other() == ()
+
+
+# ---------------------------------------------------------------------------
+# How a row is found.
+
+# Values that Python takes for one, or that have one hash, and are not one.
+ALIKE = st.sampled_from([0, 0.0, -0.0, 1, 1.0, "1", b"1", None, "", b"", 2**53, float(2**53)])
+
+
+@settings(max_examples=60, deadline=None)
+@given(
+    rows=st.lists(st.tuples(ALIKE, ALIKE, ALIKE), min_size=1, max_size=12),
+    asked=st.lists(
+        st.dictionaries(st.sampled_from(["rowid", "a", "b", "c"]), ALIKE, min_size=1),
+        min_size=1,
+        max_size=6,
+    ),
+)
+def test_the_rows_that_are_found_are_those_a_look_at_each_finds(rows, asked):
+    """The rows of `inserted`, `updated` and `deleted` that `where` names, and
+    their order, beside every row compared with it one by one."""
+    none = forklite.Database().head.execute("CREATE TABLE t(a, b, c)")
+    some = none.executemany("INSERT INTO t VALUES (?, ?, ?)", rows)
+    other = some.execute("UPDATE t SET a = 'x' || rowid")
+    for first, second, kind, has in (
+        (none, some, "inserted", some),
+        (some, none, "deleted", some),
+        (other, some, "updated", some),
+    ):
+        changes = Changes(first, second)
+        (table,) = changes.diff.tables
+        there = has.query_dicts("SELECT rowid, a, b, c FROM t ORDER BY rowid")
+        assert len(getattr(table, kind)) == len(there)
+        for where in asked:
+            wanted = [
+                at
+                for at, row in enumerate(there)
+                if all(exactly([row[name]]) == exactly([value]) for name, value in where.items())
+            ]
+            assert changes._matching(table, kind, where) == wanted
+
+
+class Either(str):
+    """A text of the caller that is equal to more than itself."""
+
+    def __eq__(self, other):
+        return str(other).lower() == str(self).lower()
+
+    __hash__ = None
+
+
+def test_a_value_with_an_equality_of_its_own_is_asked_of_each_row():
+    first, second = two(
+        "CREATE TABLE t(k TEXT PRIMARY KEY, v) WITHOUT ROWID;",
+        "INSERT INTO t VALUES ('One', 1), ('two', 2);",
+    )
+    changes = Changes(first, second)
+    changes.inserted("t", {"k": "two"}, now={"v": 2})
+    changes.inserted("t", {"k": Either("ONE")}, now={"v": 1})
+    assert changes.no_other() == ()
+
+
+NOT_UTF8 = "CREATE TABLE t(id INTEGER PRIMARY KEY, a, b);"
+
+
+def test_a_row_that_its_key_names_is_found_beside_one_that_cannot_be_read():
+    """The key goes first, so of the rows that are gone only the one it names is
+    read. By another column each is read, and every call says what it met."""
+    first, second = two(
+        NOT_UTF8 + "INSERT INTO t VALUES (1, 'x', 1), (2, CAST(x'ff' AS TEXT), 2);",
+        "DELETE FROM t;",
+    )
+    changes = Changes(first, second)
+    for _ in range(2):
+        assert "column a" in refused(NotEvaluatedError, changes.deleted, "t", {"a": "x"})
+    refused(AssertionError, changes.deleted, "t", {"rowid": 1, "a": "y"})
+    changes.deleted("t", {"rowid": 1, "a": "x"}, was={"b": 1})
+
+
+def test_an_error_is_of_the_first_column_that_the_caller_wrote():
+    first, second = two(
+        NOT_UTF8 + "INSERT INTO t VALUES (1, CAST(x'ff' AS TEXT), CAST(x'fe' AS TEXT));",
+        "DELETE FROM t;",
+    )
+    for names in (["a", "b"], ["b", "a"]):
+        where = dict.fromkeys(names, 1)
+        said = refused(NotEvaluatedError, Changes(first, second).deleted, "t", where)
+        assert f"column {names[0]} " in said
+
+
+@pytest.mark.parametrize("named_by", ["id", "code"])
+@pytest.mark.parametrize("kind", ["inserted", "updated", "deleted"])
+def test_to_name_every_row_costs_by_the_rows_and_not_by_their_square(monkeypatch, kind, named_by):
+    """The values that are compared, counted: by the key of the diff, and by a
+    key the table declares and the diff does not go by."""
+    empty = forklite.Database().head.execute(
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, code TEXT UNIQUE, v)"
+    )
+    looked = []
+    storage = testing._storage
+    monkeypatch.setattr(testing, "_storage", lambda value: looked.append(1) or storage(value))
+
+    def cost(count):
+        rows = [(at, f"c{at}", at) for at in range(count)]
+        some = empty.executemany("INSERT INTO t VALUES (?, ?, ?)", rows)
+        first, second = {
+            "inserted": (empty, some),
+            "updated": (some.execute("UPDATE t SET v = v + 1"), some),
+            "deleted": (some, empty),
+        }[kind]
+        changes = Changes(first, second)
+        looked.clear()
+        for id, code, v in rows:
+            where = {"id": id} if named_by == "id" else {"code": code}
+            getattr(changes, kind)("t", where, **{"was" if kind == "deleted" else "now": {"v": v}})
+        spent = len(looked)
+        assert changes.no_other() == ()
+        return spent
+
+    # Twice the rows, twice the work: the square would be four times.
+    few, many = cost(100), cost(200)
+    assert many <= 2 * few + 10
