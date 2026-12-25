@@ -10,9 +10,10 @@
 //! hook lets it: the agent may have a reason, and must say it. The hook
 //! informs; what merges is decided by CI.
 
+use crate::process;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 /// Set in the environment of the verification the hook starts, so that it
 /// writes its logs apart from those of a run by hand.
@@ -90,7 +91,7 @@ pub fn tree(root: &Path) -> Option<String> {
     fs::create_dir_all(&dir).ok()?;
     let index = dir.join("stop-index");
     let git = |args: &[&str]| -> Option<String> {
-        let output = Command::new("git")
+        let output = process::command("git")
             .args(args)
             .current_dir(root)
             .env("GIT_INDEX_FILE", &index)
@@ -139,7 +140,7 @@ pub fn run_verify(root: &Path) -> Run {
         Ok(program) => program,
         Err(e) => return failed(format!("the stop hook cannot find its own program: {e}")),
     };
-    let run = Command::new(program)
+    let run = process::command(program)
         .arg("verify")
         .env(RUN_BY_HOOK, "1")
         .current_dir(root)
@@ -222,7 +223,7 @@ mod tests {
     #[test]
     fn the_tree_follows_the_files_git_does_not_ignore() {
         let root = scratch("tree");
-        let git = Command::new("git").args(["init", "--quiet"]).current_dir(&root).status();
+        let git = process::command("git").args(["init", "--quiet"]).current_dir(&root).status();
         assert!(git.unwrap().success(), "git init");
         fs::write(root.join(".gitignore"), "/target\n*.log\n").unwrap();
         fs::write(root.join("a.txt"), "one\n").unwrap();
@@ -249,7 +250,7 @@ mod tests {
     fn outside_a_repository_there_is_no_tree() {
         let root = scratch("no-repo");
         // The temporary directory could itself sit inside a repository.
-        let inside = Command::new("git")
+        let inside = process::command("git")
             .args(["rev-parse", "--is-inside-work-tree"])
             .current_dir(&root)
             .stderr(Stdio::null())

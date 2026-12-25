@@ -194,8 +194,8 @@ pub fn check(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::process;
     use std::fs;
-    use std::process::Command;
 
     fn strings(items: &[&str]) -> Vec<String> {
         items.iter().map(|item| item.to_string()).collect()
@@ -407,7 +407,7 @@ mod tests {
     fn a_pull_request_is_read_from_git() {
         let root = crate::scratch::dir("guard-pr");
         let git = |args: &[&str]| {
-            let status = Command::new("git")
+            let status = process::command("git")
                 .args(["-c", "user.name=owner", "-c", "user.email=owner@example.com"])
                 .args(args)
                 .current_dir(&root)

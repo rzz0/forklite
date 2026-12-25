@@ -21,12 +21,13 @@
 //! to a file and a place that exist, so a case the code has moved away from
 //! fails the quick verification.
 
+use crate::process;
 use crate::prove;
 use crate::steps::{self, Action};
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 /// What is done to a file to break a rule.
 #[derive(Clone, Copy, Debug)]
@@ -138,6 +139,16 @@ const MACOS_LIBRARY: &[&str] = &[
     "xtask",
     "--locked",
     "the_library_is_tested_on_macos_weekly_and_not_for_a_pull_request",
+];
+const CLIPPY_XTASK: &[&str] =
+    &["cargo", "clippy", "-p", "xtask", "--all-targets", "--locked", "--", "-D", "warnings"];
+const GIT_VARIABLES: &[&str] = &[
+    "cargo",
+    "test",
+    "-p",
+    "xtask",
+    "--locked",
+    "the_tests_leave_alone_the_repository_that_git_hands_down",
 ];
 const PACKING_AGAIN: &[&str] = &["cargo", "test", "-p", "xtask", "--locked", "packing_is_"];
 const TIME_LIMIT_STEP: &[&str] =
@@ -588,6 +599,26 @@ pub const CASES: &[Case] = &[
         TIME_LIMIT_PROVE,
         &["a_check_that_ran_out_of_time_is_an_error_and_not_a_failure ... FAILED"],
     ),
+    // What git hands down to what it starts. The first is a command that
+    // skips the one place, the second that place letting everything through.
+    // The repository the second one's tests write to is one they made.
+    case(
+        "a program that xtask starts with the variables git hands down",
+        "xtask/src/evidence.rs",
+        Plant::Replace("process::command(program)", "std::process::Command::new(program)"),
+        CLIPPY_XTASK,
+        &["disallowed method `std::process::Command::new`"],
+    ),
+    case(
+        "the variables git hands down left in place",
+        "xtask/src/process.rs",
+        Plant::Replace("command.env_remove(name);", "let _ = name;"),
+        GIT_VARIABLES,
+        &[
+            "the tests wrote to a repository that is not theirs",
+            "the_tests_leave_alone_the_repository_that_git_hands_down ... FAILED",
+        ],
+    ),
     // The guard of pull requests: what waits for the owner.
     case(
         "a workflow edited",
@@ -719,7 +750,7 @@ pub fn judge(check_passed: bool, output: &str, says: &[&str]) -> Verdict {
 /// about names and signatures.
 fn git(dir: &Path, author: &str, args: &[&str]) -> Result<(), String> {
     let name = format!("user.name={author}");
-    let output = Command::new("git")
+    let output = process::command("git")
         .args(["-c", name.as_str(), "-c", "user.email=selftest@example.invalid"])
         .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
         .args(args)
@@ -778,7 +809,7 @@ impl Tree {
         let index = work.join("index");
         let prefix = format!("--prefix={}/", copy.dir.display());
         for args in [&["add", "--all"][..], &["checkout-index", "--all", "--force", &prefix][..]] {
-            let output = Command::new("git")
+            let output = process::command("git")
                 .args(args)
                 .current_dir(root)
                 .env("GIT_INDEX_FILE", &index)

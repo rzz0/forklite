@@ -1,0 +1,5 @@
+# Clippy's configuration for the xtask package. The lint warns by default, and
+# `cargo xtask verify` fails on a warning, in the tests too.
+disallowed-methods = [
+    { path = "std::process::Command::new", reason = "a program is started with `process::command`, which takes away the variables that git hands down" },
+]

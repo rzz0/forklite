@@ -1,12 +1,13 @@
 //! Running a step and keeping what it printed.
 
+use crate::process;
 use crate::python;
 use crate::sqlite;
 use crate::steps::{Action, Step};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, ExitStatus, Stdio};
 use std::time::{Duration, Instant, SystemTime};
 
 /// How a step ended. Only `Code(0)` is a pass.
@@ -178,7 +179,7 @@ pub fn command(
         (Ok(out), Ok(err)) => (out, err),
         (Err(e), _) | (_, Err(e)) => return Exit::NotRun(format!("cannot share the log: {e}")),
     };
-    let mut child = Command::new(program);
+    let mut child = process::command(program);
     child.args(args).current_dir(root).stdout(out).stderr(err);
     child.stdin(stdin.map_or_else(Stdio::null, Stdio::from));
     for (key, value) in env {
@@ -306,7 +307,7 @@ fn helper(argv: &[&str], log: &File) -> Result<(), String> {
         (Ok(out), Ok(err)) => (Stdio::from(out), Stdio::from(err)),
         _ => (Stdio::null(), Stdio::null()),
     };
-    Command::new(program)
+    process::command(program)
         .args(args)
         .stdin(Stdio::null())
         .stdout(out)
@@ -319,7 +320,7 @@ fn helper(argv: &[&str], log: &File) -> Result<(), String> {
 /// Every process of the machine as `ps` lists it: its number, the number of
 /// the process that started it, and its name, with no heading.
 fn listed_processes() -> Result<String, String> {
-    let output = Command::new("ps")
+    let output = process::command("ps")
         .args(["-A", "-o", "pid=", "-o", "ppid=", "-o", "comm="])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -903,7 +904,7 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 8 filtered out; fini
             // As `cargo test` is to the program of a test: it starts the one
             // that hangs and waits.
             let words = hanging_program();
-            let mut other = Command::new(&words[0]);
+            let mut other = process::command(&words[0]);
             other.args(&words[1..]).env_remove(STARTS_ANOTHER).stdin(Stdio::null());
             let _ = other.spawn().unwrap().wait();
             return;
@@ -1055,7 +1056,7 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 8 filtered out; fini
         let _released = Released(file.clone());
         let words = hanging_program();
         let mut log = File::create(dir.join("log")).unwrap();
-        let mut first = Command::new(&words[0]);
+        let mut first = process::command(&words[0]);
         first.args(&words[1..]).env(BEATS, &file).env(STARTS_ANOTHER, "1").stdin(Stdio::null());
         first.stdout(log.try_clone().unwrap()).stderr(log.try_clone().unwrap());
         let mut first = first.spawn().unwrap();

@@ -19,8 +19,9 @@
 //! project's own rule is that a difference under 15% on a shared machine
 //! means nothing, and a pull request must not fail on weather.
 
+use crate::process;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 /// Where the thresholds are, from the root of the repository.
 pub const THRESHOLDS: &str = "bench/gate.toml";
@@ -182,7 +183,7 @@ pub fn nodes_per_second(output: &str) -> Option<f64> {
 
 /// Runs `forklite-bench` with `args` in `root` and returns what it printed.
 fn bench(root: &Path, args: &[&str], pool: Option<&str>) -> Result<String, String> {
-    let mut command = Command::new("cargo");
+    let mut command = process::command("cargo");
     command
         .args(["run", "--quiet", "--release", "--locked", "-p", "forklite-bench"])
         .args(["--bin", "forklite-bench", "--"])
