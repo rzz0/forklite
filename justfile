@@ -94,6 +94,12 @@ python:
 python-tag:
     cargo xtask python-tag
 
+# The source distribution of the Python package: built, compiled outside the
+# repository in a new virtual environment, and tested there. Needs what
+# `just python` needs. A step of wheels.yml in CI.
+python-sdist:
+    cargo xtask python-sdist
+
 # The wheel that `just python` built, installed on the oldest Python the
 # package declares and tested there. That one has to be the Python of the
 # machine (`python3`, on Windows `python`); another is refused. A step of

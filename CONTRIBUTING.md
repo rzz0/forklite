@@ -68,9 +68,11 @@ version to be the Python of the machine). On Linux it also reads the tag of
 the wheel (`just python-tag`), and fails when the wheel is not a manylinux one
 or needs a newer glibc than `OLDEST_GLIBC` of `xtask/src/python.rs`. The Linux
 jobs run in PyPA's image `manylinux_2_28`, whose glibc is that one; a wheel
-built by hand on a newer Linux may need a newer glibc. Each wheel that
-passed its tests is kept as an artifact of the run. Nothing is published,
-and no merge waits for any of these jobs. The macOS one runs every week and
+built by hand on a newer Linux may need a newer glibc. One job also builds
+the source distribution, compiles it outside the repository and runs the
+tests on it (`just python-sdist`). What passed its tests is kept as an
+artifact of the run. Nothing is published, and no merge waits for any of
+these jobs. The macOS one runs every week and
 when the workflow is started by hand, and not for a pull request: when no
 hosted runner is assigned it is cancelled without having run, and there that
 is a red mark that says nothing about the change.

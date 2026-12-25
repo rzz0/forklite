@@ -1865,6 +1865,10 @@ which Ubuntu 20.04, Debian 10 and RHEL 8 have. They are built and tested in a
 container with that glibc. A wheel that you build on a newer Linux may need a
 newer one.
 
+The same workflow makes a source distribution (`cargo xtask python-sdist`), for
+a system that none of the four wheels is for. It holds the library too, so it
+builds outside the repository, with Rust 1.95 or newer and a C compiler.
+
 To work on the package in place:
 
 ```sh

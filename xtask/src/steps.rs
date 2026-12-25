@@ -150,11 +150,15 @@ pub enum Mode {
     PythonOldest,
     /// The tag of the Linux wheel `python` built: which systems install it.
     PythonTag,
+    /// The source distribution of the Python package: built, compiled and
+    /// installed from in a new virtual environment, and tested there. It
+    /// needs what `Python` needs.
+    PythonSdist,
 }
 
 impl Mode {
     #[cfg(test)]
-    pub const ALL: [Mode; 15] = [
+    pub const ALL: [Mode; 16] = [
         Mode::Fast,
         Mode::Full,
         Mode::Msrv,
@@ -170,6 +174,7 @@ impl Mode {
         Mode::Python,
         Mode::PythonOldest,
         Mode::PythonTag,
+        Mode::PythonSdist,
     ];
 
     pub fn name(self) -> &'static str {
@@ -189,6 +194,7 @@ impl Mode {
             Mode::Python => "python",
             Mode::PythonOldest => "python-oldest",
             Mode::PythonTag => "python-tag",
+            Mode::PythonSdist => "python-sdist",
         }
     }
 
@@ -350,6 +356,18 @@ const fn command(argv: &'static [&'static str]) -> Action {
 }
 
 const BOTH: &[Mode] = &[Mode::Fast, Mode::Full];
+
+/// What builds the Python package and what tests it, each at one version.
+const INSTALL_THE_TOOLS: &[&str] = &[
+    "-m",
+    "pip",
+    "install",
+    "--disable-pip-version-check",
+    maturin!(),
+    pytest!(),
+    hypothesis!(),
+    pytest_xdist!(),
+];
 
 /// Installs the wheel `python` built. From its directory and from nowhere
 /// else, so what is installed is what that run built.
@@ -987,20 +1005,7 @@ pub fn all() -> Vec<Step> {
         },
         Step {
             name: "python-tools",
-            action: Action::InVenv {
-                venv: Venv::Built,
-                argv: &[
-                    "-m",
-                    "pip",
-                    "install",
-                    "--disable-pip-version-check",
-                    maturin!(),
-                    pytest!(),
-                    hypothesis!(),
-                    pytest_xdist!(),
-                ],
-                env: &[],
-            },
+            action: Action::InVenv { venv: Venv::Built, argv: INSTALL_THE_TOOLS, env: &[] },
             modes: &[Mode::Python],
             limit: None,
         },
@@ -1090,6 +1095,78 @@ pub fn all() -> Vec<Step> {
             },
             modes: &[Mode::PythonOldest],
             // That of `python-test`: the same tests on the same machines.
+            limit: minutes(15),
+        },
+        Step {
+            name: "sdist-venv",
+            action: Action::NewVenv { venv: Venv::Sdist },
+            modes: &[Mode::PythonSdist],
+            limit: None,
+        },
+        Step {
+            name: "sdist-tools",
+            action: Action::InVenv { venv: Venv::Sdist, argv: INSTALL_THE_TOOLS, env: &[] },
+            modes: &[Mode::PythonSdist],
+            limit: None,
+        },
+        Step {
+            // maturin puts the library in the archive too, and the manifest
+            // of the workspace the library takes its versions from.
+            name: "sdist-build",
+            action: Action::InVenv {
+                venv: Venv::Sdist,
+                argv: &[
+                    "-m",
+                    "maturin",
+                    "sdist",
+                    "--manifest-path",
+                    "python/Cargo.toml",
+                    "--out",
+                    crate::python::SDISTS,
+                ],
+                env: &[],
+            },
+            modes: &[Mode::PythonSdist],
+            limit: None,
+        },
+        Step {
+            // pip unpacks the archive in the temporary directory of the
+            // system and compiles it there, where nothing of the repository
+            // is above it: a file left out of the archive is missed. With no
+            // cache, because pip would keep the wheel it makes and install
+            // that one the next time. The maturin is the one of the
+            // environment, held to a version, and not the newest.
+            name: "sdist-install",
+            action: Action::InVenv {
+                venv: Venv::Sdist,
+                argv: &[
+                    "-m",
+                    "pip",
+                    "install",
+                    "--disable-pip-version-check",
+                    "--no-cache-dir",
+                    "--no-build-isolation",
+                    "--no-binary",
+                    "forklite",
+                    "--no-index",
+                    "--find-links",
+                    crate::python::SDISTS,
+                    "forklite",
+                ],
+                env: &[],
+            },
+            modes: &[Mode::PythonSdist],
+            limit: None,
+        },
+        Step {
+            name: "sdist-test",
+            action: Action::InVenv {
+                venv: Venv::Sdist,
+                argv: TEST_WHAT_IS_INSTALLED,
+                env: &[(crate::python::TESTS_THE_WHEEL, "1")],
+            },
+            modes: &[Mode::PythonSdist],
+            // That of `python-test`, for the same reason.
             limit: minutes(15),
         },
     ]
@@ -1218,6 +1295,44 @@ mod tests {
         }
     }
 
+    /// What the tests of the source distribution run on was compiled from the
+    /// archive the run made: not from an index, not from a wheel, and not a
+    /// build pip kept from another day.
+    #[test]
+    fn the_source_distribution_is_compiled_and_then_tested() {
+        let steps = for_mode(Mode::PythonSdist);
+        let names: Vec<&str> = steps.iter().map(|step| step.name).collect();
+        let order = ["sdist-venv", "sdist-tools", "sdist-build", "sdist-install", "sdist-test"];
+        assert_eq!(names, order);
+        assert!(matches!(steps[0].action, Action::NewVenv { venv: Venv::Sdist }));
+        for step in &steps[1..] {
+            assert!(
+                matches!(step.action, Action::InVenv { venv: Venv::Sdist, .. }),
+                "{} does not run in the environment of the run",
+                step.name
+            );
+        }
+        let has = |step: &Step, words: &[&str]| {
+            argv(step).unwrap().windows(words.len()).any(|found| found == words)
+        };
+        let sdists = crate::python::SDISTS;
+        assert!(has(&steps[2], &["maturin", "sdist"]) && has(&steps[2], &["--out", sdists]));
+        for words in [
+            &["--no-index"][..],
+            &["--find-links", sdists],
+            &["--no-binary", "forklite"],
+            &["--no-cache-dir"],
+        ] {
+            assert!(has(&steps[3], words), "{words:?}");
+        }
+        let built = for_mode(Mode::Python);
+        let same = built.iter().find(|step| step.name == "python-test").unwrap();
+        assert_eq!(
+            steps[4].command_line(),
+            same.command_line().replace(Venv::Built.dir(), Venv::Sdist.dir())
+        );
+    }
+
     #[test]
     fn msrv_is_the_rust_version_of_the_manifest() {
         let manifest = concat!(env!("CARGO_MANIFEST_DIR"), "/../Cargo.toml");
@@ -1263,6 +1378,7 @@ mod tests {
             Mode::Seeds,
             Mode::Python,
             Mode::PythonOldest,
+            Mode::PythonSdist,
         ] {
             assert!(mode.unsupported("windows", "x86_64").is_none(), "{}", mode.name());
         }

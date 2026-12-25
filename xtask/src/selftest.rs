@@ -105,6 +105,14 @@ const WHEEL_TAG_READ: &[&str] = &[
     "--locked",
     "the_tag_of_each_linux_wheel_is_read_before_it_is_kept",
 ];
+const SDIST: &[&str] = &[
+    "cargo",
+    "test",
+    "-p",
+    "xtask",
+    "--locked",
+    "the_source_distribution_is_tested_before_it_is_kept",
+];
 const WHEEL_IMAGE: &[&str] = &[
     "cargo",
     "test",
@@ -466,6 +474,13 @@ pub const CASES: &[Case] = &[
         Plant::Replace("run: cargo xtask python-oldest", "run: cargo xtask verify"),
         OLDEST_PYTHON,
         &["each_wheel_is_tested_on_the_oldest_python_before_it_is_kept ... FAILED"],
+    ),
+    case(
+        "a source distribution kept without being tested",
+        ".github/workflows/wheels.yml",
+        Plant::Replace("run: cargo xtask python-sdist", "run: cargo xtask verify"),
+        SDIST,
+        &["the_source_distribution_is_tested_before_it_is_kept ... FAILED"],
     ),
     case(
         "a Linux wheel kept without its tag being read",

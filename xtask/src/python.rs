@@ -9,11 +9,16 @@
 //! the package declares. One wheel serves every Python from there on, so it
 //! is not built again: what is tested is the file a user of that Python gets.
 //!
+//! `cargo xtask python-sdist` does for the source distribution what `python`
+//! does for the wheel: it is built, installed in an environment of its own,
+//! which compiles it, and tested there.
+//!
 //! `cargo xtask python-tag` reads, from the name of a Linux wheel, which
 //! systems will install it.
 
 use crate::evidence;
 use crate::run::{self, Exit, Until};
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -22,6 +27,10 @@ use std::path::{Path, PathBuf};
 /// in the directory of `Venv::Built`, so the run that builds a wheel starts
 /// by removing the one before it.
 pub const WHEELS: &str = "target/python/wheels";
+
+/// Where the source distribution is built, and the only place it is installed
+/// from.
+pub const SDISTS: &str = "target/python-sdist/dist";
 
 /// The oldest glibc a Linux wheel is for, named here and nowhere else. A
 /// test holds the texts that state it to this. A wheel that asks for a newer
@@ -39,6 +48,9 @@ pub enum Venv {
     Built,
     /// The one of `python-oldest`, of the oldest Python the package declares.
     Oldest,
+    /// The one of `python-sdist`, where the package is compiled from its
+    /// source distribution.
+    Sdist,
 }
 
 impl Venv {
@@ -48,6 +60,7 @@ impl Venv {
         match self {
             Venv::Built => "target/python",
             Venv::Oldest => "target/python-oldest",
+            Venv::Sdist => "target/python-sdist",
         }
     }
 
@@ -56,6 +69,7 @@ impl Venv {
         match self {
             Venv::Built => "target/python/venv",
             Venv::Oldest => "target/python-oldest/venv",
+            Venv::Sdist => "target/python-sdist/venv",
         }
     }
 }
@@ -137,7 +151,18 @@ pub fn new_venv(root: &Path, venv: Venv, log: &mut File, until: Until) -> Exit {
     run::command(root, &[python_of_the_machine(), "-m", "venv", venv.dir()], &[], None, log, until)
 }
 
-/// Runs the Python of the environment with `argv`, in the repository.
+/// The PATH `path` with the directory of `program` first.
+fn path_from(program: &Path, path: &OsStr) -> Result<String, String> {
+    let first = program.parent().map(Path::to_path_buf);
+    let joined = std::env::join_paths(first.into_iter().chain(std::env::split_paths(path)))
+        .map_err(|e| format!("cannot put {} on the PATH: {e}", program.display()))?;
+    joined.into_string().map_err(|_| "the PATH is not valid UTF-8".to_string())
+}
+
+/// Runs the Python of the environment with `argv`, in the repository. The
+/// programs of the environment come first on the PATH, as when it is
+/// activated: pip compiles the source distribution through the `maturin`
+/// that it finds there.
 pub fn in_venv(
     root: &Path,
     venv: Venv,
@@ -153,12 +178,18 @@ pub fn in_venv(
             python.display()
         ));
     }
+    let path = match path_from(&python, &std::env::var_os("PATH").unwrap_or_default()) {
+        Ok(path) => path,
+        Err(why) => return Exit::NotRun(why),
+    };
     let Some(python) = python.to_str() else {
         return Exit::NotRun(format!("{} is not valid UTF-8", python.display()));
     };
+    let mut env = env.to_vec();
+    env.push(("PATH", &path));
     let mut words = vec![python];
     words.extend_from_slice(argv);
-    run::command(root, &words, env, None, log, until)
+    run::command(root, &words, &env, None, log, until)
 }
 
 /// The glibc that a platform tag of a wheel asks for, or `None` when the tag
@@ -242,7 +273,7 @@ mod tests {
     fn nothing_runs_in_an_environment_that_was_not_made() {
         let root = scratch::dir("python-no-venv");
         let mut log = File::create(root.join("log")).unwrap();
-        for venv in [Venv::Built, Venv::Oldest] {
+        for venv in [Venv::Built, Venv::Oldest, Venv::Sdist] {
             let exit = in_venv(&root, venv, &["--version"], &[], &mut log, Until::NEVER);
             assert!(matches!(&exit, Exit::NotRun(why) if why.contains("did not pass")), "{exit:?}");
             assert!(!exit.passed());
@@ -250,12 +281,22 @@ mod tests {
     }
 
     #[test]
+    fn the_programs_of_the_environment_come_first_on_the_path() {
+        let of = |parts: &[&str]| std::env::join_paths(parts).unwrap();
+        let program = Path::new("venv").join("bin").join("python");
+        let bin = program.parent().unwrap().to_str().unwrap();
+        let path = path_from(&program, &of(&["one", "two"])).unwrap();
+        assert_eq!(OsStr::new(&path), of(&[bin, "one", "two"]));
+    }
+
+    #[test]
     fn the_environment_and_the_wheel_are_under_the_directory_that_is_cleared() {
         let under = |inside: &str, venv: Venv| inside.starts_with(&format!("{}/", venv.work()));
-        for venv in [Venv::Built, Venv::Oldest] {
+        for venv in [Venv::Built, Venv::Oldest, Venv::Sdist] {
             assert!(under(venv.dir(), venv), "{venv:?}");
         }
         assert!(under(WHEELS, Venv::Built));
+        assert!(under(SDISTS, Venv::Sdist));
         // The run on the oldest Python installs the wheel, and must not
         // begin by removing it.
         assert!(!under(WHEELS, Venv::Oldest));
