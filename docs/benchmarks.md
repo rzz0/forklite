@@ -801,11 +801,34 @@ run alternately:
 
 ## Measured from Python: tests, diffs, states and memory
 
-**No figure is recorded yet.** This section says what is measured and how. A
-cell with `…` waits for the run, and one with words is as it will stay. Each
-record begins with its date, the number of logical processors, the memory, the
-system, what else was running, the wheel and the two versions of SQLite. For the
-processes that each load one base the memory is what was free at the start.
+Recorded on 2026-12-25 in `bench/results/python/`: 12 logical processors, 32 GiB of
+memory, Windows 11, Python 3.14.6 with its SQLite 3.50.4, and a wheel of 0.1.1 built
+from the repository, with SQLite 3.55.0. Each record begins with these, with what
+else was running, and with the commit of the library. That of the processes has the
+memory that was free in the place of what the computer has, and not the commit of
+the scripts, which is that of the others.
+
+In short:
+
+- **Against a copy of the base for each test or state** forklite is faster at every
+  size measured, and by more the larger the base: for a test that reads, a fork
+  takes 173 µs at 1 MB and 210 µs at 1 GB, where the fastest copy takes 277 µs and
+  156 ms.
+- **Against one connection that is rolled back**, which is what stock SQLite does
+  best, it is not faster in general. A pooled transaction is faster for a test that
+  reads and slower for a small base that is written to. For a test that reads or
+  commits a `Fork` for each is slower: 1.5 to 4 times at 20 tables, and 8 to 16
+  times at 200.
+- **What forklite has there is what a rollback cannot do**: many states alive at
+  once, for 0.3 to 0.7 MiB each where a test committed to a base of 100 MB.
+- **A diff costs by the size of the base and not by what changed**, as the same
+  comparison in stock SQLite does. It is slower than that with many tables, with a
+  small base and with long rows.
+- **More threads give fewer states a second**, on forklite and on stock SQLite, but
+  where each state is a copy.
+- **Processes that only read a base** are better served by the file itself, opened
+  by each: forklite shares nothing between processes, takes up to twice as long as
+  `deserialize` to load, and 9% more memory.
 
 The rest of this page was measured in Rust. The scripts of `bench/python/`
 measure from Python, on a release wheel, with Python's own `sqlite3` as the other
@@ -814,6 +837,8 @@ for each way of giving it its state, what `Snapshot.diff` costs, how many states
 second can be made, what the ways hold in memory, and what many processes cost
 that each load one base. Runs that are timed and runs that read memory are
 different runs.
+
+A cell with words has no figure, and the words say why.
 
 ### The ways a test gets its state
 
@@ -891,29 +916,48 @@ transaction and commits it:
 
 | Way | Read, 1 MB | 10 MB | 100 MB | 1 GB | Commit, 1 MB | 10 MB | 100 MB | 1 GB |
 |---|---|---|---|---|---|---|---|---|
-| Stock, `BEGIN` and `ROLLBACK` | … | … | … | … | cannot | cannot | cannot | cannot |
-| Stock, the same, commits as savepoints | … | … | … | … | … | … | … | … |
-| Stock, `deserialize` | … | … | … | … | … | … | … | … |
-| Stock, backup from a template | … | … | … | … | … | … | … | … |
-| Stock, copy of a file | … | … | … | … | … | … | … | … |
-| Stock, schema and rows written again | … | … | … | not run | … | … | … | not run |
-| forklite, a fork | … | … | … | … | … | … | … | … |
-| forklite, a pooled transaction | … | … | … | … | … | … | … | … |
-| forklite, an episode | … | … | … | … | … | … | … | … |
+| Stock, `BEGIN` and `ROLLBACK` | 51.5 µs (66.0) | 61.0 µs (92.3) | 61.6 µs (91.7) | 62.6 µs (80.7) | cannot | cannot | cannot | cannot |
+| Stock, the same, commits as savepoints | 51.4 µs (71.3) | 56.0 µs (80.6) | 61.2 µs (81.0) | 63.1 µs (86.0) | 59.1 µs (97.8) | 86.2 µs (136) | 150 µs (257) | 322 µs (478) |
+| Stock, `deserialize` | 397 µs (561) | 1.73 ms (2.16) | 15.5 ms (18.3) | 156 ms (175) | 455 µs (740) | 1.85 ms (3.49) | 30.3 ms (34.9) | 312 ms (338) |
+| Stock, backup from a template | 277 µs (418) | 1.29 ms (1.96) | 26.8 ms (35.9) | 727 ms (804) | 309 µs (465) | 1.37 ms (1.85) | 26.4 ms (35.4) | 728 ms (797) |
+| Stock, copy of a file | 2.18 ms (2.63) | 4.48 ms (5.64) | 29.1 ms (36.3) | 296 ms (336) | 2.41 ms (2.90) | 4.91 ms (5.99) | 30.3 ms (35.8) | 297 ms (346) |
+| Stock, schema and rows written again | 5.59 ms (6.29) | 49.7 ms (53.0) | 521 ms (549) | not run | 5.62 ms (6.17) | 49.8 ms (54.0) | 521 ms (551) | not run |
+| forklite, a fork | 173 µs (281) | 177 µs (277) | 185 µs (281) | 210 µs (347) | 227 µs (347) | 263 µs (389) | 325 µs (503) | 483 µs (670) |
+| forklite, a pooled transaction | 34.5 µs (56.2) | 37.8 µs (55.1) | 39.3 µs (58.5) | 40.0 µs (64.6) | 84.9 µs (119) | 115 µs (174) | 168 µs (255) | 261 µs (400) |
+| forklite, an episode | 38.1 µs (58.8) | 41.4 µs (66.7) | 43.3 µs (72.0) | 43.3 µs (71.1) | 99.9 µs (146) | 132 µs (212) | 206 µs (300) | 395 µs (560) |
+
+- **A read**: a pooled transaction takes 34.5 to 40.0 µs and one stock connection
+  51.5 to 62.6 µs, so forklite is about 1.5 times faster. A fork takes three times
+  as long as that connection.
+- **A commit**: at 1 and 10 MB savepoints on a stock connection are faster than a
+  pooled transaction, by 1.4 and 1.3 times. At 100 MB there is no difference to
+  speak of. At 1 GB the pooled transaction is 1.2 times faster, and an episode takes
+  1.5 times as long as it. An episode is slower than savepoints at every size, by
+  1.7 times at 1 MB and 1.2 at 1 GB.
+- **The ways that copy** grow with the base, and forklite nearly does not for a
+  read. From 1 MB to 1 GB a commit grows three times on a pooled transaction, four
+  on an episode, and five with savepoints.
+- At 1 MB a fork is 1.6 times faster than the fastest copy for a read and 1.4 times
+  for a commit. At 100 MB it is 80 times faster.
 
 **By schema**, at 100 MB:
 
 | Way | Read, 20 tables | Read, 200 tables | Commit, 20 tables | Commit, 200 tables |
 |---|---|---|---|---|
-| Stock, `BEGIN` and `ROLLBACK` | … | … | cannot | cannot |
-| Stock, the same, commits as savepoints | … | … | … | … |
-| Stock, `deserialize` | … | … | … | … |
-| Stock, backup from a template | … | … | … | … |
-| Stock, copy of a file | … | … | … | … |
-| Stock, schema and rows written again | … | … | … | … |
-| forklite, a fork | … | … | … | … |
-| forklite, a pooled transaction | … | … | … | … |
-| forklite, an episode | … | … | … | … |
+| Stock, `BEGIN` and `ROLLBACK` | 61.6 µs (91.7) | 64.3 µs (99.0) | cannot | cannot |
+| Stock, the same, commits as savepoints | 61.2 µs (81.0) | 63.2 µs (89.5) | 150 µs (257) | 146 µs (227) |
+| Stock, `deserialize` | 15.5 ms (18.3) | 16.3 ms (17.4) | 30.3 ms (34.9) | 16.8 ms (35.3) |
+| Stock, backup from a template | 26.8 ms (35.9) | 28.2 ms (37.2) | 26.4 ms (35.4) | 27.9 ms (36.6) |
+| Stock, copy of a file | 29.1 ms (36.3) | 30.8 ms (37.1) | 30.3 ms (35.8) | 31.5 ms (37.9) |
+| Stock, schema and rows written again | 521 ms (549) | 520 ms (556) | 521 ms (551) | 520 ms (559) |
+| forklite, a fork | 185 µs (281) | 1.06 ms (1.32) | 325 µs (503) | 1.15 ms (1.39) |
+| forklite, a pooled transaction | 39.3 µs (58.5) | 47.3 µs (67.3) | 168 µs (255) | 127 µs (201) |
+| forklite, an episode | 43.3 µs (72.0) | 51.8 µs (88.9) | 206 µs (300) | 156 µs (253) |
+
+- **A fork reads the schema**, so ten times the tables make it 5.7 times slower for
+  a read. It stays 15 times faster than the fastest copy, and is 16 times slower
+  than the stock connection that is rolled back for a read, and 8 times for a
+  commit. The pooled transaction and the episode keep a connection that has read it.
 
 **By what the test does**, at 100 MB with 20 tables. "Write" is the write of 20
 rows with no commit by the test, "schema" is a column added and written in 20 rows,
@@ -922,15 +966,15 @@ and reads on the other:
 
 | Way | Nothing | Write | Commit | Commit twice | Schema | Second connection |
 |---|---|---|---|---|---|---|
-| Stock, `BEGIN` and `ROLLBACK` | … | … | cannot | cannot | … | cannot |
-| Stock, the same, commits as savepoints | … | … | … | … | … | cannot |
-| Stock, `deserialize` | … | … | … | … | … | cannot |
-| Stock, backup from a template | … | … | … | … | … | … |
-| Stock, copy of a file | … | … | … | … | … | … |
-| Stock, schema and rows written again | not run | not run | … | not run | not run | not run |
-| forklite, a fork | … | … | … | … | … | cannot |
-| forklite, a pooled transaction | … | … | … | … | … | cannot |
-| forklite, an episode | … | … | … | … | … | cannot |
+| Stock, `BEGIN` and `ROLLBACK` | 1.4 µs (3.8) | 146 µs (234) | cannot | cannot | 359 µs (543) | cannot |
+| Stock, the same, commits as savepoints | 1.4 µs (3.8) | 145 µs (258) | 150 µs (257) | 214 µs (326) | 358 µs (514) | cannot |
+| Stock, `deserialize` | 15.2 ms (16.2) | 30.3 ms (35.2) | 30.3 ms (34.9) | 30.4 ms (35.3) | 15.6 ms (30.8) | cannot |
+| Stock, backup from a template | 26.4 ms (35.2) | 26.7 ms (36.3) | 26.4 ms (35.4) | 26.4 ms (36.0) | 26.8 ms (35.2) | 58.9 ms (66.9) |
+| Stock, copy of a file | 29.0 ms (35.5) | 30.8 ms (37.2) | 30.3 ms (35.8) | 31.3 ms (37.9) | 30.3 ms (36.8) | 31.1 ms (37.6) |
+| Stock, schema and rows written again | not run | not run | 521 ms (551) | not run | not run | not run |
+| forklite, a fork | 130 µs (190) | 322 µs (480) | 325 µs (503) | 396 µs (583) | 375 µs (565) | cannot |
+| forklite, a pooled transaction | 1.9 µs (3.4) | 150 µs (228) | 168 µs (255) | 258 µs (396) | 345 µs (476) | cannot |
+| forklite, an episode | 500 ns (600) | 207 µs (329) | 206 µs (300) | 308 µs (469) | 469 µs (654) | cannot |
 
 - **"Nothing" is not the same work on each way.** Opening a fork opens a
   connection and reads the schema. `deserialize` copies the image and reads nothing
@@ -941,20 +985,27 @@ and reads on the other:
   and a fork. It stays open, and is rolled back, on the two ways with `ROLLBACK` and
   on the pooled transaction.
 
+- **Two commits** take a pooled transaction 1.2 times as long as savepoints, and an
+  episode 1.4 times.
+- **A change of the schema** takes the pooled transaction, the fork and the stock
+  connection about the same, and an episode 1.3 times as long.
+- **A second connection** that sees the commit is had from the copy of a file and
+  from the backup alone. No way of forklite gives one.
+
 **One connection kept for all tests**, `BEGIN` and `ROLLBACK`, on each side. This is
 no way to use forklite. It is here because a cell above holds more than the cost
 of a fork, and this is what the two sides cost with none:
 
 | Base | Read, `sqlite3` | `sqlite3`, 16 statements | One `Fork` | Write, `sqlite3` | `sqlite3`, 16 statements | One `Fork` |
 |---|---|---|---|---|---|---|
-| 1 MB, 20 tables | … | … | … | … | … | … |
-| 10 MB, 20 tables | … | … | … | … | … | … |
-| 100 MB, 20 tables | … | … | … | … | … | … |
-| 100 MB, 200 tables | … | … | … | … | … | … |
-| 1 GB, 20 tables | … | … | … | … | … | … |
+| 1 MB, 20 tables | 51.5 µs (66.0) | 51.6 µs (71.5) | 32.1 µs (56.4) | 56.9 µs (86.7) | 78.2 µs (130) | 73.8 µs (111) |
+| 10 MB, 20 tables | 61.0 µs (92.3) | 55.6 µs (75.5) | 36.2 µs (73.2) | 84.3 µs (131) | 106 µs (160) | 102 µs (161) |
+| 100 MB, 20 tables | 61.6 µs (91.7) | 63.6 µs (108) | 37.2 µs (57.8) | 146 µs (234) | 166 µs (266) | 143 µs (203) |
+| 100 MB, 200 tables | 64.3 µs (99.0) | 67.9 µs (98.7) | 45.5 µs (66.6) | 142 µs (221) | 136 µs (214) | 109 µs (177) |
+| 1 GB, 20 tables | 62.6 µs (80.7) | 63.0 µs (87.3) | 38.1 µs (59.6) | 324 µs (519) | 314 µs (517) | 200 µs (304) |
 
 Between the first column and the third several things differ, and the table tells
-one of them apart from the rest:
+what one of them does to `sqlite3`:
 
 - **The statements kept compiled**: 128 on a connection of Python's `sqlite3`, 16
   on one of forklite. The column in the middle is stock SQLite with 16. A test takes
@@ -969,6 +1020,17 @@ one of them apart from the rest:
 - **The page cache**: 256 pages in front of that tree. In a database in memory the
   cache of SQLite is the database.
 - **The build of SQLite and the binding.**
+
+What the figures tell of them:
+
+- **For a read** one fork is 1.4 to 1.7 times faster than `sqlite3`, and the number
+  of statements kept makes no difference. Which of the other three it comes from is
+  not told apart.
+- **For a write at 1 and 10 MB** `sqlite3` is 1.3 and 1.2 times faster, and with 16
+  statements it is no faster than a fork. So the statements kept can be what
+  forklite loses there. It was not run with more of them.
+- **For a write from 100 MB up** one fork is as fast at 20 tables, and 1.3 times
+  faster at 200 tables and 1.6 times at 1 GB.
 
 ### A diff
 
@@ -988,22 +1050,41 @@ p50 of one call:
 
 | Pair | `Snapshot.diff` | `dbstat` | Fork opened | Stock, all tables | Of which tables that did not change |
 |---|---|---|---|---|---|
-| The middle pair | … | … | … | … | … |
-| 1 MB | … | … | … | … | … |
-| 100 MB | … | … | … | … | … |
-| 1 table | … | … | … | … | none |
-| 100 tables | … | … | … | … | … |
-| 1,000 tables, which are 12 MiB: each is three pages at least | … | … | … | … | … |
-| Three rows in each of 3 tables | … | as the middle | as the middle | … | … |
-| Three rows in each of all 10 | … | as the middle | as the middle | … | none |
-| One row in a hundred of the table | … | as the middle | as the middle | … | … |
-| As many rows as one in a hundred of the base, in one table | … | as the middle | as the middle | … | … |
-| Rows of 20 characters | … | … | … | … | … |
-| Rows of 1,000 | … | … | … | … | … |
-| Rows of 3,000 | … | … | … | … | … |
-| Rows of 10,000, longer than a page | … | … | … | … | … |
-| Every page shared | … | as the middle | as the middle | … | all |
-| One page written, and written back | … | as the middle | as the middle | … | all |
+| The middle pair | 26.4 ms | 2.64 ms | 76.5 µs | 24.0 ms | 21.6 ms |
+| 1 MB | 3.53 ms | 282 µs | 74.2 µs | 2.31 ms | 2.08 ms |
+| 100 MB | 281 ms | 31.0 ms | 75.0 µs | 280 ms | 252 ms |
+| 1 table | 29.0 ms | 2.62 ms | 32.4 µs | 27.1 ms | none |
+| 100 tables | 33.6 ms | 2.57 ms | 497 µs | 24.3 ms | 24.0 ms |
+| 1,000 tables, which are 12 MiB: each is three pages at least | 112 ms | 3.15 ms | 5.08 ms | 33.3 ms | 33.3 ms |
+| Three rows in each of 3 tables | 26.5 ms | as the middle | as the middle | 24.2 ms | 16.9 ms |
+| Three rows in each of all 10 | 26.5 ms | as the middle | as the middle | 24.1 ms | none |
+| One row in a hundred of the table | 26.5 ms | as the middle | as the middle | 24.1 ms | 21.7 ms |
+| As many rows as one in a hundred of the base, in one table | 26.7 ms | as the middle | as the middle | 24.4 ms | 21.7 ms |
+| Rows of 20 characters | 99.4 ms | 5.19 ms | 76.5 µs | 94.0 ms | 84.6 ms |
+| Rows of 1,000 | 8.82 ms | 2.22 ms | 76.5 µs | 7.47 ms | 6.71 ms |
+| Rows of 3,000 | 4.91 ms | 1.92 ms | 76.0 µs | 4.08 ms | 3.66 ms |
+| Rows of 10,000, longer than a page | 3.46 ms | 1.43 ms | 76.7 µs | 2.52 ms | 2.27 ms |
+| Every page shared | 300 ns | as the middle | as the middle | 24.1 ms | all |
+| One page written, and written back | 26.6 ms | as the middle | as the middle | 24.1 ms | all |
+
+- **The time follows the rows of the base**, not those that changed: 3 rows or 410,
+  in one table or in ten, take the same. Rows that are shorter are more rows, and
+  take longer.
+- **It is no faster than stock SQLite.** At the middle pair and at 100 MB the two
+  are the same within what this page calls a difference. A diff is 1.5 times slower
+  at 1 MB, 1.4 times at 100 tables and 3.4 times at 1,000, and 1.2 to 1.4 times
+  slower with rows of 1,000 characters and more. It opens a connection and reads the
+  schema at each call, which the stock side does not, but the table has what opening
+  one of the two snapshots takes, and it is a tenth of the gap at most. The rest is
+  not told apart.
+- **Nine tenths of the time are tables that did not change**, in the comparison in
+  stock SQLite, where one table of ten did. `Snapshot.diff` was not taken apart.
+  What owns each page is known by `dbstat` in a tenth of the time of a diff at the
+  middle pair, and in 3% to 41% of it over the shapes, the most with the longest
+  rows. forklite does not use it: no diff here is shorter for the pages the two
+  snapshots share.
+- **The one exception is when all are shared.** Then the answer takes 300 ns. A page
+  that was written and written back is no longer shared, and costs a whole diff.
 
 ### States a second
 
@@ -1018,10 +1099,10 @@ together.
 
 | | 10 MB, 1 thread | 12 threads | 100 MB, 1 thread | 12 threads | 1 GB, 1 thread | 12 threads |
 |---|---|---|---|---|---|---|
-| Stock, savepoints on one connection | … | … | … | … | … | not run: 12 copies of the base |
-| Stock, a copy of the image for each state | … | … | … | … | … | not run: 48 copies at one time |
-| forklite, a `Fork` for each state | … | … | … | … | … | … |
-| forklite, a pooled transaction for each | … | … | … | … | … | … |
+| Stock, savepoints on one connection | 66,600 | 8,490 | 63,400 | 8,370 | 47,700 | not run: 12 copies of the base |
+| Stock, a copy of the image for each state | 426 | 706 | 49 | 84 | 5 | not run: 48 copies at one time |
+| forklite, a `Fork` for each state | 5,740 | 2,960 | 5,370 | 2,420 | 3,530 | 1,900 |
+| forklite, a pooled transaction for each | 55,200 | 26,200 | 50,600 | 25,200 | 37,200 | 23,700 |
 
 **Breadth first, with every state kept to the end**, as a search does that goes back
 to the best state it has seen. One arm keeps the decisions that lead to each in its
@@ -1030,11 +1111,24 @@ place:
 | | 10 MB, 1 thread | 12 threads | 100 MB, 1 thread | 12 threads | 1 GB, 1 thread | 12 threads |
 |---|---|---|---|---|---|---|
 | Stock, savepoints on one connection | cannot | cannot | cannot | cannot | cannot | cannot |
-| Stock, the decisions kept and no state alive | … | … | … | … | … | not run: 12 copies of the base |
-| Stock, a copy of the image for each state | … | not run | … | not run | not run | not run |
-| forklite, a `Fork` for each state | … | … | … | … | … | … |
-| forklite, a pooled transaction for each | … | … | … | … | … | … |
+| Stock, the decisions kept and no state alive | 54,000 | 7,280 | 52,100 | 7,280 | 39,400 | not run: 12 copies of the base |
+| Stock, a copy of the image for each state | 268 | not run | 32 | not run | not run | not run |
+| forklite, a `Fork` for each state | 5,760 | 3,260 | 5,400 | 2,480 | 3,660 | 1,940 |
+| forklite, a pooled transaction for each | 55,600 | 25,800 | 50,500 | 23,900 | 38,200 | 23,600 |
 
+- **Depth first, on one thread, savepoints are the fastest**: 1.2 to 1.3 times the
+  states of a pooled transaction, and 12 to 14 times those of a `Fork` for each
+  state. A copy for each state makes 426 a second at 10 MB and 5 at 1 GB.
+- **Breadth first, on one thread, a pooled transaction and the decisions kept do the
+  same**, at every size. forklite has every state alive at the end, and the other
+  one. A `Fork` for each state is 9 to 11 times slower than either.
+- **Twelve threads do less than one** on every arm but the copies. A pooled
+  transaction keeps about half to two thirds of its states and savepoints an eighth,
+  so on twelve threads the pooled transaction makes 3 to 3.5 times the states of the
+  stock arms on one connection. A `Fork` for each state makes 2.2 to 3.5 times fewer
+  than those arms, there too. These are threads of one interpreter with its lock.
+  What the lock has to do with it was not measured. A search from Rust is [another
+  matter](#scaling-across-threads).
 - **Savepoints hold one line of states**: the one the connection is at and those it
   came from. To go to another branch is to roll the first back, and it is gone. That
   is all a depth-first search asks. It rules out a frontier, two states compared side
@@ -1058,16 +1152,16 @@ place:
 
 | | 10 MB, 1 thread | 12 threads | 100 MB, 1 thread | 12 threads | 1 GB, 1 thread | 12 threads |
 |---|---|---|---|---|---|---|
-| Forks opened and closed, a second | … | … | … | … | … | … |
-| `branch()` of an episode and one read on it, a second | … | … | … | … | … | … |
+| Forks opened and closed, a second | 7,760 | 3,390 | 7,330 | 2,640 | 4,900 | 2,040 |
+| `branch()` of an episode and one read on it, a second | 185,800 | 64,600 | 174,400 | 63,200 | 175,200 | 63,300 |
 
 **`branch()` and `rewind()` alone make no state.** They move a reference to a snapshot
 that is there, so these are calls of Python a second and stand in no comparison:
 
 | | 10 MB, 1 thread | 12 threads | 100 MB, 1 thread | 12 threads | 1 GB, 1 thread | 12 threads |
 |---|---|---|---|---|---|---|
-| `branch()` | … | … | … | … | … | … |
-| `rewind()` | … | … | … | … | … | … |
+| `branch()` | 3.31 million | 3.32 million | 3.33 million | 3.32 million | 3.32 million | 3.31 million |
+| `rewind()` | 7.29 million | 7.29 million | 7.27 million | 7.23 million | 7.30 million | 7.26 million |
 
 ### How the memory of a process is read
 
@@ -1114,8 +1208,8 @@ record has the peaks of the load and of the tests as well, and the pages forklit
 counts. "After the load" and "dropped" are of the process that held 50, and for a
 way that cannot, of the one that held one.
 
-After the imports, before there is any base, a process has … MiB. That is in every
-cell below.
+After the imports, before there is any base, a process has 18.9 to 19.7 MiB. That is
+in every cell below.
 
 Two ways stand here that are not timed above, as they are the same work from another
 place: `deserialize` from a mapping of the file, with no image in the memory of the
@@ -1125,34 +1219,44 @@ A test that reads 100 rows:
 
 | Way | 10 MB, after the load | One state held | 50 held | Dropped | 100 MB, after the load | One state held | 50 held | Dropped |
 |---|---|---|---|---|---|---|---|---|
-| Stock, `BEGIN` and `ROLLBACK` | … | … | cannot | … | … | … | cannot | … |
-| Stock, the same, commits as savepoints | … | … | cannot | … | … | … | cannot | … |
-| Stock, `deserialize` from `bytes` | … | … | … | … | … | … | … | … |
-| Stock, `deserialize` from a mapping of the file | … | … | … | … | … | … | … | … |
-| Stock, backup from a template | … | … | … | … | … | … | … | … |
-| Stock, backup from the file | … | … | … | … | … | … | … | … |
-| Stock, copy of a file | … | … | … | … | … | … | … | … |
-| Stock, schema and rows written again | … | … | … | … | not run | not run | not run | not run |
-| forklite, a fork | … | … | … | … | … | … | … | … |
-| forklite, a pooled transaction | … | … | … | … | … | … | … | … |
-| forklite, an episode | … | … | … | … | … | … | … | … |
+| Stock, `BEGIN` and `ROLLBACK` | 32.9 | 32.9 | cannot | 32.9 | 135 | 135 | cannot | 135 |
+| Stock, the same, commits as savepoints | 33.0 | 33.0 | cannot | 33.0 | 135 | 135 | cannot | 135 |
+| Stock, `deserialize` from `bytes` | 29.3 | 39.3 | 534 | 29.4 | 119 | 218 | 5,081 | 119 |
+| Stock, `deserialize` from a mapping of the file | 19.5 | 29.6 | 524 | 19.3 | 19.3 | 118 | 4,981 | 19.7 |
+| Stock, backup from a template | 32.6 | 42.1 | 603 | 34.3 | 135 | 247 | 5,803 | 145 |
+| Stock, backup from the file | 19.4 | 33.0 | 594 | 25.8 | 19.4 | 136 | 5,691 | 31.5 |
+| Stock, copy of a file | 19.2 | 19.6 | 27.4 | 19.4 | 19.3 | 19.6 | 27.4 | 19.3 |
+| Stock, schema and rows written again | 36.3 | 48.2 | 619 | 40.0 | not run | not run | not run | not run |
+| forklite, a fork | 29.6 | 30.3 | 38.4 | 30.8 | 127 | 127 | 136 | 128 |
+| forklite, a pooled transaction | 29.8 | 30.3 | 38.4 | 34.0 | 127 | 127 | 136 | 136 |
+| forklite, an episode | 29.9 | 30.3 | 30.3 | 30.3 | 127 | 127 | 127 | 127 |
 
 A test that writes 20 rows and commits:
 
 | Way | 10 MB, after the load | One state held | 50 held | Dropped | 100 MB, after the load | One state held | 50 held | Dropped |
 |---|---|---|---|---|---|---|---|---|
 | Stock, `BEGIN` and `ROLLBACK` | cannot | cannot | cannot | cannot | cannot | cannot | cannot | cannot |
-| Stock, the same, commits as savepoints | … | … | cannot | … | … | … | cannot | … |
-| Stock, `deserialize` from `bytes` | … | … | … | … | … | … | … | … |
-| Stock, `deserialize` from a mapping of the file | … | … | … | … | … | … | … | … |
-| Stock, backup from a template | … | … | … | … | … | … | … | … |
-| Stock, backup from the file | … | … | … | … | … | … | … | … |
-| Stock, copy of a file | … | … | … | … | … | … | … | … |
-| Stock, schema and rows written again | … | … | … | … | not run | not run | not run | not run |
-| forklite, a fork | … | … | … | … | … | … | … | … |
-| forklite, a pooled transaction | … | … | … | … | … | … | … | … |
-| forklite, an episode | … | … | … | … | … | … | … | … |
+| Stock, the same, commits as savepoints | 32.8 | 33.1 | cannot | 33.1 | 135 | 135 | cannot | 135 |
+| Stock, `deserialize` from `bytes` | 28.9 | 39.7 | 540 | 29.3 | 119 | 218 | 5,094 | 119 |
+| Stock, `deserialize` from a mapping of the file | 19.4 | 29.8 | 530 | 19.5 | 19.1 | 119 | 4,995 | 19.4 |
+| Stock, backup from a template | 32.9 | 42.6 | 604 | 35.1 | 135 | 247 | 5,804 | 144 |
+| Stock, backup from the file | 19.6 | 33.3 | 595 | 25.8 | 19.5 | 136 | 5,692 | 31.3 |
+| Stock, copy of a file | 19.4 | 19.8 | 32.4 | 19.6 | 19.4 | 19.8 | 39.7 | 19.8 |
+| Stock, schema and rows written again | 36.0 | 48.4 | 620 | 39.8 | not run | not run | not run | not run |
+| forklite, a fork | 29.9 | 30.7 | 50.2 | 30.9 | 127 | 128 | 160 | 131 |
+| forklite, a pooled transaction | 29.9 | 30.8 | 37.3 | 30.5 | 127 | 128 | 140 | 130 |
+| forklite, an episode | 29.8 | 31.2 | 37.5 | 31.2 | 127 | 128 | 141 | 130 |
 
+- **50 states held at 100 MB** take 4,981 to 5,804 MiB on the ways that copy in
+  memory, and 127 to 160 MiB on forklite, where the base alone is 127. After a
+  commit each state adds 0.7 MiB as a `Fork`, which has a connection of its own, and
+  0.3 as a pooled transaction or an episode.
+- **The copy of a file takes the least memory of all**, 27 to 40 MiB with 50 held.
+  What it takes is disk.
+- **With one state at a time** forklite and a stock connection that is rolled back
+  hold about the same, one base each. When 50 reads held at once on pooled
+  transactions are dropped, at 100 MB the process stays at 136 MiB, and does not go
+  back to the 127 of the load.
 - What a way holds after the load is not the same thing on each: the image as
   `bytes` for `deserialize`, a database in memory for the backup from a template, the
   rows as Python objects where they are written again, and next to nothing for the two
@@ -1202,41 +1306,97 @@ one sweep.
 - **The total** on Linux is the sum of `Pss`. Windows has no such figure: the
   total is the sum of the private working sets, and the sum of the working sets,
   which counts a shared page once in each process, is the bound above it.
-- `each` is the median of the processes of a round, `the last` the slowest of
-  them.
+- `each` is the median of the processes of a round, `the last` the slowest of them.
+  `all` is the sum. The record has the peak and what was allocated for 4 and 12
+  processes too.
 - **A cell that would not fit** is not started. What one process takes is measured
   first, without the pages of a mapped file, which are of the cache of the system,
   and as many of them have to fit in the memory that is free with 1 GiB left over.
   On Windows "free" is also held to what may still be committed.
 
+- **What the figures say of the arms.** On one process a load by forklite takes 1.2
+  times as long as `deserialize` from a mapping, and 1.5 to 1.8 times as long as
+  from `bytes`. On 4 and 12 processes it falls further behind the mapping, 1.6 to 2
+  times. The reads take 1.3 to 1.4 times as long at 10 MB on one process and about
+  1.1 times at 100 MB, and at 1 GB there is no difference. Each process has the
+  whole base for itself in all four, and forklite takes 8 to 9% more for it than
+  `deserialize`: 1,078 MiB against 992 at 1 GB. `loads` holds the file and the pages
+  at once, and its peak is about twice the base.
+- **The file itself** opens in 2 ms or less and adds next to nothing to the private
+  memory of a process. Its reads are slower than those of forklite at 1 GB, by 1.5
+  times on one process and 1.3 on twelve, and the time to load is never earned back
+  in these reads. For processes that only read, it is the better way.
+- **The rounds of some cells are far apart.** For the reads and the loads of 4 and
+  12 processes up to two thirds of the median lie between the least and the most,
+  and the record has both. No difference between two cells whose rounds overlap is
+  called one here.
+
 Time, milliseconds:
 
 | Base | Processes | | `forklite.load` | `forklite.loads` | `deserialize`, mapping | `deserialize`, bytes | stock on the file |
 |---|---|---|---|---|---|---|---|
-| 10 MB | 1 | load | … | … | … | … | … |
-| | | the reads | … | … | … | … | … |
-| | 4 | load, the last | … | … | … | … | … |
-| | | the reads, the last | … | … | … | … | … |
-| | 12 | load, the last | … | … | … | … | … |
-| | | the reads, the last | … | … | … | … | … |
-| 100 MB | as above | | … | … | … | … | … |
-| 1 GB | as above | | … | … | … | … | … |
+| 10 MB | 1 | load | 6.9 | 6.9 | 5.9 | 4.5 | 0.6 |
+| | | the reads | 5.3 | 5.3 | 3.9 | 4.0 | 4.2 |
+| | 4 | load, the last | 10.7 | 10.5 | 6.4 | 6.9 | 1.0 |
+| | | the reads, the last | 6.9 | 6.0 | 4.7 | 4.6 | 4.6 |
+| | 12 | load, the last | 20.0 | 20.2 | 12.6 | 16.0 | 2.0 |
+| | | the reads, the last | 11.0 | 11.0 | 8.5 | 8.2 | 7.8 |
+| 100 MB | 1 | load | 65.2 | 66.8 | 54.9 | 37.0 | 0.6 |
+| | | the reads | 8.2 | 8.7 | 7.3 | 7.2 | 9.5 |
+| | 4 | load, the last | 93.9 | 97.3 | 56.0 | 64.0 | 1.0 |
+| | | the reads, the last | 9.1 | 9.6 | 7.9 | 8.2 | 10.5 |
+| | 12 | load, the last | 195 | 197 | 99.4 | 166 | 1.9 |
+| | | the reads, the last | 17.7 | 17.7 | 15.6 | 15.2 | 18.2 |
+| 1 GB | 1 | load | 651 | 674 | 542 | 357 | 0.7 |
+| | | the reads | 37.8 | 38.0 | 36.6 | 36.7 | 56.4 |
+| | 4 | load, the last | 970 | 865 | 567 | 641 | 1.0 |
+| | | the reads, the last | 39.6 | 39.7 | 37.8 | 40.6 | 59.3 |
+| | 12 | load, the last | 2,200 | not run | 1,288 | not run | 2.0 |
+| | | the reads, the last | 81.5 | not run | 80.1 | not run | 105 |
 
 Memory, MiB:
 
 | Base | Processes | | `forklite.load` | `forklite.loads` | `deserialize`, mapping | `deserialize`, bytes | stock on the file |
 |---|---|---|---|---|---|---|---|
-| 10 MB | 1 | after the imports, private | … | … | … | … | … |
-| | | peak of the load, committed | … | … | … | … | … |
-| | | added by the load, private | … | … | … | … | … |
-| | | added by the load, allocated | … | … | - | - | - |
-| | | after the reads, private | … | … | … | … | … |
-| | 4 | the same, each | … | … | … | … | … |
-| | | after the reads, private, all | … | … | … | … | … |
-| | | after the reads, resident, all: the bound above | … | … | … | … | … |
-| | 12 | as for 4 | … | … | … | … | … |
-| 100 MB | as above | | … | … | … | … | … |
-| 1 GB | as above | | … | … | … | … | … |
+| 10 MB | 1 | after the imports, private | 15.4 | 15.2 | 15.1 | 15.4 | 15.4 |
+| | | peak of the load, committed | 29.3 | 37.8 | 27.3 | 37.4 | 17.7 |
+| | | added by the load, private | 10.9 | 10.7 | 10.1 | 10.1 | 0.0 |
+| | | added by the load, allocated | 9.9 | 9.9 | - | - | - |
+| | | after the reads, private | 27.4 | 27.0 | 27.4 | 27.4 | 15.5 |
+| | 4 | added by the load, private, each | 10.8 | 10.8 | 10.1 | 10.1 | 0.2 |
+| | | after the reads, private, each | 27.2 | 27.2 | 27.4 | 27.4 | 15.4 |
+| | | after the reads, private, all | 109 | 109 | 110 | 110 | 61.6 |
+| | | after the reads, resident, all: the bound above | 159 | 159 | 158 | 158 | 124 |
+| | 12 | added by the load, private, each | 10.8 | 10.8 | 10.1 | 10.1 | 0.2 |
+| | | after the reads, private, each | 27.3 | 27.3 | 27.3 | 27.3 | 15.5 |
+| | | after the reads, private, all | 327 | 327 | 328 | 328 | 186 |
+| | | after the reads, resident, all: the bound above | 476 | 476 | 474 | 473 | 373 |
+| 100 MB | 1 | after the imports, private | 15.4 | 15.2 | 15.3 | 15.2 | 15.3 |
+| | | peak of the load, committed | 134 | 228 | 117 | 216 | 17.7 |
+| | | added by the load, private | 108 | 108 | 99.3 | 99.3 | 0.2 |
+| | | added by the load, allocated | 99.1 | 99.1 | - | - | - |
+| | | after the reads, private | 124 | 124 | 117 | 116 | 15.5 |
+| | 4 | added by the load, private, each | 108 | 108 | 99.3 | 99.2 | 0.2 |
+| | | after the reads, private, each | 124 | 124 | 116 | 117 | 15.4 |
+| | | after the reads, private, all | 497 | 496 | 466 | 466 | 61.8 |
+| | | after the reads, resident, all: the bound above | 547 | 546 | 514 | 515 | 144 |
+| | 12 | added by the load, private, each | 108 | 108 | 99.3 | 99.3 | 0.2 |
+| | | after the reads, private, each | 124 | 124 | 117 | 117 | 15.4 |
+| | | after the reads, private, all | 1,490 | 1,491 | 1,398 | 1,398 | 186 |
+| | | after the reads, resident, all: the bound above | 1,640 | 1,640 | 1,544 | 1,544 | 432 |
+| 1 GB | 1 | after the imports, private | 15.1 | 15.4 | 15.1 | 15.1 | 15.3 |
+| | | peak of the load, committed | 1,193 | 2,123 | 1,013 | 2,005 | 19.3 |
+| | | added by the load, private | 1,078 | 1,078 | 992 | 992 | 0.2 |
+| | | added by the load, allocated | 992 | 992 | - | - | - |
+| | | after the reads, private | 1,094 | 1,094 | 1,009 | 1,010 | 15.4 |
+| | 4 | added by the load, private, each | 1,078 | 1,078 | 992 | 992 | 0.2 |
+| | | after the reads, private, each | 1,094 | 1,094 | 1,010 | 1,010 | 15.5 |
+| | | after the reads, private, all | 4,378 | 4,377 | 4,038 | 4,038 | 62.0 |
+| | | after the reads, resident, all: the bound above | 4,428 | 4,427 | 4,087 | 4,087 | 312 |
+| | 12 | added by the load, private, each | 1,078 | not run | 992 | not run | 0.2 |
+| | | after the reads, private, each | 1,094 | not run | 1,010 | not run | 15.4 |
+| | | after the reads, private, all | 13,133 | not run | 12,115 | not run | 185 |
+| | | after the reads, resident, all: the bound above | 13,282 | not run | 12,260 | not run | 936 |
 
 ### What this section does not cover
 
@@ -1253,8 +1413,8 @@ Memory, MiB:
   of the base, and no test runs a long query. How many of them a connection still has
   compiled is said above, and is another number in a suite with other SQL.
 - **What of the gap between the two sides is the storage, the page cache, the
-  binding or the build** is not told apart. The statements kept are, for one read
-  and one write.
+  binding or the build** is not told apart. What the number of statements kept does
+  to `sqlite3` is, for one read and one write.
 - **At 1 GB a copy has 100 tests** and not 1,000, so its p99 is the second longest
   of a hundred. So has the way that writes the rows again at 100 MB, and there it
   has only the read and the commit, to keep the run short. At 1 GB it is
@@ -1364,6 +1524,7 @@ The recorded files:
 | `bench/results/tables/` | every generated table, with the interval of each cell |
 | `bench/results/environment.txt`, `build_info.txt` | machine, toolchain, compile options |
 | `bench/results/linux/` | the same raw files for the Linux run |
+| `bench/results/python/` | what was measured from Python: one record for each of the five parts |
 | `docs/figures/` | generated figures |
 
 The Windows files `run1.txt` to `run3.txt` were recorded before the harness
