@@ -821,6 +821,17 @@ In short:
   times at 200.
 - **What forklite has there is what a rollback cannot do**: many states alive at
   once, for 0.3 to 0.7 MiB each where a test committed to a base of 100 MB.
+- **In a suite that pytest runs** much of this is hidden by pytest, which takes 1.1
+  s for 1,000 tests with nothing in them. A suite of 1,000 tests that commit to a
+  base of 10 MB takes 1.6 s with a fork for each test, 1.4 s with savepoints on one
+  stock connection or with pooled transactions, and 3.7 to 6.4 s with a copy for
+  each; one of the copies is much slower there than in the loop, and would take 2.7
+  s. At 1 MB the fork gains nothing on the copies in memory.
+- **With states made one from another** a pooled transaction on a snapshot of each
+  is beside the fastest stock way or ahead of it, and eight states of a base of 100
+  MB add 2 MiB. As a connection each they add 812, and as savepoints on one
+  connection 37. A `Fork` for each test there takes 1.5 to 3.1 times as long as the
+  stock ways that copy nothing, at 1 and 10 MB.
 - **A diff costs by the size of the base and not by what changed**, as the same
   comparison in stock SQLite does. It is slower than that with many tables, with a
   small base and with long rows.
@@ -832,11 +843,13 @@ In short:
 
 The rest of this page was measured in Rust. The scripts of `bench/python/`
 measure from Python, on a release wheel, with Python's own `sqlite3` as the other
-side. They have five parts, each with a record of its own: what one test costs
-for each way of giving it its state, what `Snapshot.diff` costs, how many states a
-second can be made, what the ways hold in memory, and what many processes cost
-that each load one base. Runs that are timed and runs that read memory are
-different runs.
+side. Each part has a record of its own: what one test costs for each way of giving
+it its state, what `Snapshot.diff` costs, how many states a second can be made, what
+the ways hold in memory, and what many processes cost that each load one base. The
+same ways are then seen in whole suites that pytest runs, alone and with workers, in
+a chain of states made one from another, and under a state machine of Hypothesis.
+The last two parts are what an expectation adds to a diff and what keeping a failure
+costs. Runs that are timed and runs that read memory are different runs.
 
 A cell with words has no figure, and the words say why.
 
@@ -1398,11 +1411,463 @@ Memory, MiB:
 | | | after the reads, private, all | 13,133 | not run | 12,115 | not run | 185 |
 | | | after the reads, resident, all: the bound above | 13,282 | not run | 12,260 | not run | 936 |
 
+### A suite that pytest runs
+
+The figures above are of the mechanism in a loop. These are of whole suites, run by
+pytest in a process of its own, and the two are never in one table. A suite has 1,000
+tests in files of fifty, made from the tests and the ways of the loop. It is run on a
+base of 10 MB with 20 tables where nothing else is said.
+
+- **Each way is a pair of fixtures**: the base is one of the session, and the state one
+  of each test. For a fork it is the plugin of the package, where a test asks for
+  `forklite_fork` and the suite defines `forklite_base`. A fork is measured a second
+  time by a pair written by hand, only to tell what the plugin adds to it.
+- **What is timed.** The process, from outside, from its start to its end. Setup, call
+  and teardown are what pytest's own reports say of each test, with what pytest itself
+  does in each phase. The base is loaded in the setup of the first test. What is left
+  of the process is Python and pytest starting, the tests collected, and what pytest
+  does between two phases.
+- **The floor.** A suite with nothing in its tests stands first, on every way, and
+  above it two with no database: pytest alone, and with the modules every other suite
+  here imports. A suite imports all the ways, forklite among them, whichever it uses.
+  To take one suite from another, take the times of the process: tests a second do not
+  subtract. A suite whose tests are not empty also reads, once, the rows they should
+  answer, which is in that difference.
+- **The tests hold what they read.** Each compares its rows with those the same
+  statements read on a copy of the base of its own. After the last test one more state
+  is looked at: its schema, the number of rows and two sums of each table, as around
+  each cell of the loop, and that it refuses a row without its parent. The time of the
+  look is taken off that of the process. A leak that changes none of these, such as one
+  of a text no test reads, is not found by the suite that is timed. Before it, the
+  fixtures of each way run six tests under pytest on the base of 1 MB that compare
+  dumps of all of it. A suite in which something did not pass, or in which another
+  number of tests ran, has no figure and ends the run.
+  `bench/python/test_suites.py` plants a fork shared by all tests, fixtures that leak a
+  row from the first test on or from the seventh, that lose one, that commit nothing or
+  that turn the foreign keys off, and each is found.
+- pytest runs as it comes, with the files it compiled in an earlier run, and with no
+  other plugin than those named here.
+
+**Nothing in the tests**, the floor under every table below:
+
+| Suite | The process | Tests a second | The base loaded | Setup, p50 | Call, p50 | Teardown, p50 | All phases of all tests |
+|---|---|---|---|---|---|---|---|
+| No database, pytest alone | 1.05 s | 948 | none | 76.7 µs | 76.8 µs | 76.9 µs | 237 ms |
+| No database, the imports of the others | 1.13 s | 885 | none | 78.1 µs | 78.5 µs | 78.1 µs | 242 ms |
+| Stock, `BEGIN` and `ROLLBACK` | 1.18 s | 846 | 12.8 ms | 118 µs | 79.2 µs | 90.2 µs | 307 ms |
+| Stock, the same, commits as savepoints | 1.17 s | 858 | 12.8 ms | 116 µs | 79.2 µs | 90.3 µs | 308 ms |
+| Stock, `deserialize` | 2.90 s | 345 | 4.29 ms | 1.29 ms | 87.9 µs | 436 µs | 1.85 s |
+| Stock, backup from a template | 4.91 s | 204 | 17.2 ms | 3.80 ms | 90.8 µs | 813 µs | 3.98 s |
+| Stock, copy of a file | 5.83 s | 172 | 7.53 ms | 3.94 ms | 103 µs | 677 µs | 4.82 s |
+| Stock, schema and rows written again | 50.0 s | 20 | 71.6 ms | 47.5 ms | 112 µs | 421 µs | 49.1 s |
+| forklite, a fork, by its plugin | 1.44 s | 695 | 7.18 ms | 313 µs | 86.6 µs | 113 µs | 531 ms |
+| forklite, a fork, by a fixture written by hand | 1.38 s | 727 | 7.27 ms | 263 µs | 85.1 µs | 112 µs | 477 ms |
+| forklite, a pooled transaction | 1.20 s | 836 | 7.24 ms | 119 µs | 79.6 µs | 95.2 µs | 310 ms |
+| forklite, an episode | 1.17 s | 858 | 6.80 ms | 116 µs | 79.2 µs | 86.4 µs | 296 ms |
+
+"The base loaded" is the whole setup of the first test, with its state in it.
+
+**By what the test does.** Tests a second, with the time of the process in parentheses:
+
+| Suite | Nothing | Read | Write | Commit |
+|---|---|---|---|---|
+| Stock, `BEGIN` and `ROLLBACK` | 846 (1.18 s) | 792 (1.26 s) | 741 (1.35 s) | cannot |
+| Stock, the same, commits as savepoints | 858 (1.17 s) | 792 (1.26 s) | 753 (1.33 s) | 723 (1.38 s) |
+| Stock, `deserialize` | 345 (2.90 s) | 325 (3.07 s) | 282 (3.55 s) | 269 (3.72 s) |
+| Stock, backup from a template | 204 (4.91 s) | 200 (5.00 s) | 213 (4.69 s) | 207 (4.84 s) |
+| Stock, copy of a file | 172 (5.83 s) | not run | not run | 157 (6.38 s) |
+| Stock, schema and rows written again | 20 (50.0 s) | not run | not run | not run |
+| forklite, a fork, by its plugin | 695 (1.44 s) | 656 (1.52 s) | 596 (1.68 s) | 613 (1.63 s) |
+| forklite, a fork, by a fixture written by hand | 727 (1.38 s) | 684 (1.46 s) | 634 (1.58 s) | 634 (1.58 s) |
+| forklite, a pooled transaction | 836 (1.20 s) | 787 (1.27 s) | 723 (1.38 s) | 725 (1.38 s) |
+| forklite, an episode | 858 (1.17 s) | 777 (1.29 s) | 710 (1.41 s) | 711 (1.41 s) |
+
+**The test with a second connection**, which forklite cannot run, on the base of 1 MB.
+Three ways can:
+
+| Suite | The process | Tests a second | Setup, p50 | Call, p50 | Teardown, p50 |
+|---|---|---|---|---|---|
+| Stock, backup from a template | 2.42 s | 413 | 704 µs | 522 µs | 182 µs |
+| Stock, copy of a file | 4.48 s | 223 | 2.03 ms | 965 µs | 414 µs |
+| Stock, schema and rows written again | 7.88 s | 127 | 6.22 ms | 414 µs | 276 µs |
+| All the others, forklite among them | cannot | | | | |
+
+**By size**, for the test that commits. Tests a second, with setup, call and teardown
+of one test in parentheses, each a p50:
+
+| Suite | 1 MB | 10 MB | 100 MB |
+|---|---|---|---|
+| Stock, `BEGIN` and `ROLLBACK` | cannot | cannot | cannot |
+| Stock, the same, commits as savepoints | 783 (121 µs, 163 µs, 101 µs) | 723 (124 µs, 208 µs, 114 µs) | 663 (124 µs, 220 µs, 124 µs) |
+| Stock, `deserialize` | 557 (335 µs, 314 µs, 162 µs) | 269 (1.31 ms, 361 µs, 468 µs) | 35 (13.0 ms, 14.2 ms, 3.16 ms) |
+| Stock, backup from a template | 618 (232 µs, 313 µs, 141 µs) | 207 (2.61 ms, 431 µs, 599 µs) | 31 (22.0 ms, 496 µs, 4.11 ms) |
+| Stock, copy of a file | 257 (1.96 ms, 495 µs, 405 µs) | 157 (3.92 ms, 673 µs, 764 µs) | not run |
+| Stock, schema and rows written again | 141 (5.66 ms, 236 µs, 184 µs) | not run | not run |
+| forklite, a fork, by its plugin | 632 (316 µs, 209 µs, 122 µs) | 613 (321 µs, 246 µs, 126 µs) | 566 (322 µs, 292 µs, 135 µs) |
+| forklite, a pooled transaction | 755 (126 µs, 212 µs, 93.3 µs) | 725 (129 µs, 247 µs, 95.0 µs) | 656 (132 µs, 298 µs, 96.4 µs) |
+| forklite, an episode | 750 (122 µs, 230 µs, 94.2 µs) | 711 (123 µs, 264 µs, 94.3 µs) | 650 (125 µs, 317 µs, 95.4 µs) |
+
+- **pytest is most of a suite of short tests.** With nothing in them 1,000 tests
+  take 1.05 s with no database, and 1.13 s with the imports the others make.
+- **One stock connection that is rolled back, a pooled transaction and an episode
+  are not told apart by the time of the process**, which for each test is within 7%.
+  By the phases the call of a test that commits is 19 to 44% longer on forklite than
+  with savepoints. Its teardown is 17 to 23% shorter at 10 and 100 MB, and at 1 MB
+  not told apart.
+- **A fork for each test takes 17 to 26% longer than savepoints on one connection**,
+  from 0.25 to 0.35 s for the 1,000 tests. What the plugin has over a fixture
+  written by hand is 0.05 to 0.1 ms of a test, in that time.
+- **Against a copy for each test it depends on the size.** With the commit at 10 MB
+  the copies take 2.3 to 3.9 times as long as a fork, and at 100 MB 16 and 18 times.
+  At 1 MB the two copies in memory are not told apart from it: 1.62 and 1.80 s, and
+  1.58 s for the fork.
+- **The backup at 10 MB costs more here than in the loop**, and why was not looked
+  for. Its suite that commits takes 3.7 ms a test beyond that with no database, and
+  the loop 1.4, by its mean. On the same basis the other ways take 0.1 to 0.4 ms
+  more than in the loop, which is the part of pytest in the two fixtures, and at 100
+  MB both copies are within 12% of it. At its cost in the loop the backup would take
+  about 2.7 s for this suite, 1.7 times what the fork does, and that is the figure
+  to judge it by. Its rounds are far apart as well: 4.3 to 5.1 s at 10 MB, and 31 to
+  43 s at 100 MB.
+
+### Workers
+
+The same suites under pytest-xdist, with 1, 2, 4 and 8 workers and with none, where
+xdist is not loaded. Every worker is a process that loads a base of its own, 10 MB
+here. Two suites of 1,000 tests that wait on nothing: in one a test writes twenty rows,
+commits and ends, and in the other it also computes for about 8 ms in Python,
+as a test does that calls its application. With no database that work is all a test
+does, which says what the workers themselves can give on this computer. The ways are
+the cheapest of the stock ones that hold a commit, one that copies the base for each
+test, and the fork.
+
+Tests a second:
+
+| Tests | Suite | No workers | 1 | 2 | 4 | 8 |
+|---|---|---|---|---|---|---|
+| A commit | No database, and nothing in the tests | 932 | 514 | 577 | 507 | 386 |
+| | Stock, commits as savepoints | 750 | 453 | 521 | 488 | 371 |
+| | Stock, `deserialize` | 271 | 216 | 301 | 318 | 277 |
+| | forklite, a fork, by its plugin | 606 | 395 | 487 | 472 | 349 |
+| A commit and some work | No database, the work alone | 110 | 101 | 173 | 231 | 244 |
+| | Stock, commits as savepoints | 108 | 99 | 166 | 238 | 235 |
+| | Stock, `deserialize` | 85 | 78 | 138 | 192 | 208 |
+| | forklite, a fork, by its plugin | 103 | 95 | 164 | 233 | 233 |
+
+What it takes before the first test, on the suite of the fork that commits:
+
+| | No workers | 1 | 2 | 4 | 8 |
+|---|---|---|---|---|---|
+| The process | 1.65 s | 2.53 s | 2.06 s | 2.12 s | 2.87 s |
+| From the first worker started to the last ready | none | 549 ms | 664 ms | 971 ms | 1.63 s |
+| and to the last that has collected the tests | none | 697 ms | 811 ms | 1.12 s | 1.78 s |
+| The base loaded, the slowest worker | 7.19 ms | 7.27 ms | 8.57 ms | 11.2 ms | 16.7 ms |
+
+- The two times of the start are read in the process that starts the workers, at the
+  hooks xdist calls there. They are inside the time of the process. A worker is ready
+  when it has imported `conftest.py` and with it all the ways, so forklite is in that
+  time in the stock suites too.
+- A run in which a worker died has no figure, though xdist starts another in its place
+  and every test then passes. Each worker looks at one more state after its last test,
+  all at one time, and the longest look is taken off the time of the process.
+- One worker against none is what xdist costs and gains nothing by.
+- The tests are handed out as xdist does when it is told nothing else.
+- What each worker holds in memory is [below](#processes-that-each-load-one-base), of
+  processes that import less than a worker does.
+- **With tests this short workers cost more than they give.** No workers is the
+  fastest for the fork and for savepoints: with two, the best of the others, the
+  suite takes 25% and 44% longer. Only `deserialize`, whose tests take longest,
+  gains: 17%, with four.
+- **With 8 ms of work in each test** four workers do 2.1 to 2.3 times as many tests
+  a second as none, and eight no more than four. There the fork, the savepoints and
+  the suite with no database are not told apart. `deserialize` is 11 to 18% behind
+  the fork.
+- One round of the savepoints that commit, with one worker, took 3.4 s, and the two
+  others 2.2 s. No other cell of these tables is so far apart.
+
+### A chain of states
+
+Eight states, each made from the one before it, as fixtures make them that start
+from other fixtures. A state adds rows to a table of its own and writes its number
+in one row. On each come the tests: a test reads which state it is at, writes 20
+rows in one transaction, commits, and reads them back. The time is of the whole of
+it: the base loaded from its file, the states made, and every test with the state
+it was given made and let go. What each test read is held to what the same
+statements read on a copy of the file, and a test that reads other rows ends the run.
+Before that a checker holds every way, on 1 MB and by dumps, to what a test finds and to
+what it leaves committed, and to refusing a row with no parent. When the tests are over,
+with the clock stopped, the number of rows and the sums of the columns of each state are
+held to those it had. For savepoints on one connection that rolls the states back before
+the end, which is then not in its total: about 5% of it at 10 MB, by a trial that is not
+in the record.
+
+| Way | What it keeps for a state | What it rules out |
+|---|---|---|
+| Stock, the state made again for each test | nothing: a copy of the base, and all steps up to the state, for each test | a second connection to the state |
+| Stock, a template file for each state | a file, copied for each test | |
+| Stock, an image of each state, `deserialize` | the bytes of `serialize()` | a second connection to the state |
+| Stock, a connection for each state, backup | a database in memory | |
+| Stock, a connection for each state, each test rolled back on it, its commit a savepoint | a database in memory | a second connection, `BEGIN` or `COMMIT` in the SQL of the test, two tests at once on one state |
+| Stock, one connection, savepoints for states and commits | the way back to it | the same, and two states at once |
+| forklite, a snapshot for each state, a `Fork` for each test | the pages it does not share with the one before | a second connection |
+| forklite, the same, a pooled transaction for each test, under `"trusted"` | the same | a second connection, and `BEGIN` or `COMMIT` in the SQL of the test |
+
+- **Savepoints hold one line of states**, which is all that tests in the order of the
+  states ask. A state is made when a test first asks for it. To go back to an earlier
+  one the later are rolled back, and made again when they are next asked for: so the
+  order of the tests is a cost there and nowhere else, and it is measured on its own.
+- **A connection kept for each state copies nothing for a test**, and the order is nothing
+  to it. It pays in memory, with a whole database for each state. Where no test says
+  `BEGIN` or `COMMIT` and that memory is there, it is the stock way to beat.
+- **The template files have fewer tests**, 3 on each state and 1 at 100 MB, to spare the
+  disk: a run of `scenarios.py` writes about 24 GB as it is. So the time of each test is
+  given for them and no total.
+
+Milliseconds for all of it, and in parentheses microseconds for each test. That of
+each test is without what came before the first and without letting go of the base
+and the states at the end. The end is in the total, and is most for a connection for
+each state: 15% of it at 100 MB, where the tests are rolled back. The template files
+have no total, and by a trial that is not in the record their end would be up to a
+fifth more on each of their few tests. 20 tables, 100 tests on each state and, at
+100 MB, 20:
+
+| Way | 10 MB, 100 rows more in each state | 1 MB | 100 MB, 160 tests in all | 10 MB, 1,000 rows more |
+|---|---|---|---|---|
+| Stock, the state made again | 3,495 (4,366) | 1,057 (1,321) | 5,362 (33,360) | 8,822 (11,020) |
+| Stock, a template file for each state | - (4,929) | - (2,597) | - (28,100) | - (5,209) |
+| Stock, an image of each state | 1,869 (2,285) | 413 (508) | 4,720 (27,190) | 2,026 (2,466) |
+| Stock, a connection for each state, backup | 1,098 (1,326) | 271 (329) | 4,063 (21,460) | 1,290 (1,547) |
+| Stock, a connection for each state, tests rolled back | 123 (115) | 62.2 (71.7) | 625 (205) | 140 (116) |
+| Stock, savepoints on one connection | 115 (128) | 125 (154) | 133 (212) | 141 (147) |
+| forklite, a fork | 226 (275) | 191 (236) | 95.8 (333) | 237 (274) |
+| forklite, a pooled transaction | 99.5 (117) | 66.5 (80.6) | 70.5 (172) | 112 (116) |
+
+The same at 10 MB with the 800 tests in a mixed order. Of the stock ways these are the two
+that copy nothing for a test:
+
+| Way | In the order of the states | Mixed |
+|---|---|---|
+| Stock, a connection for each state, tests rolled back | 123 | 129 |
+| Stock, savepoints on one connection | 115 | 390 |
+| forklite, a fork | 226 | 228 |
+| forklite, a pooled transaction | 99.5 | 101 |
+
+- **A pooled transaction on a snapshot is the fastest or beside it.** At 1 MB it is
+  not told apart from a connection for each state. At 10 MB it takes a fifth less
+  than that, and is not told apart from savepoints on one connection. With 1,000
+  rows more it takes a fifth less than both.
+- **At 100 MB what counts is making the states.** Before the first test forklite
+  takes 40 ms, savepoints 85 and a connection for each state 499. With 160 tests in
+  all the pooled transaction then takes half the time of the savepoints, and a ninth
+  of that of the connections. One of its three rounds took 95 ms, and the two others
+  70.
+- **A fork for each test is slower than the stock ways that copy nothing**: against
+  a connection for each state it takes 1.8 times as long at 10 MB and 3.1 at 1 MB,
+  and against savepoints on one connection 2 and 1.5 times. At 100 MB it is ahead of
+  both, but only by the states: each of its tests takes 1.6 times as long, and by
+  these figures a few hundred tests more would turn that round against the
+  savepoints.
+- **Against a copy for each test** it is faster at every size: the fastest copy
+  takes 1.4 times as long as the fork at 1 MB, 4.9 times at 10 MB and 42 times at
+  100 MB.
+- **The order is nothing to a snapshot or to a connection for each state.** To
+  savepoints on one connection the mixed order costs 3.4 times what the other does.
+
+**What the eight states hold together**, in a process of its own that makes them and
+runs 20 tests on each, one for the template files. Private memory, MiB, and beside it what
+is not in it:
+
+| Way | 10 MB: with the base | With the states | 100 MB: with the base | With the states | 10 MB, 1,000 rows more: with the states | Elsewhere |
+|---|---|---|---|---|---|---|
+| Stock, the state made again | 38.1 | 38.2 | 127 | 128 | 39.3 | no state is kept |
+| Stock, a template file for each state | 28.0 | 28.6 | not run | not run | 28.8 | on the disk 80.6 and, with 1,000 rows more, 88.3 |
+| Stock, an image of each state | 41.7 | 109 | 144 | 823 | 118 | |
+| Stock, a connection for each state, backup | 41.8 | 134 | 144 | 1,052 | 144 | |
+| Stock, the same, tests rolled back | 41.9 | 132 | 144 | 956 | 138 | |
+| Stock, savepoints on one connection | 41.3 | 61.1 | 144 | 181 | 62.2 | one can be used at a time |
+| forklite, a fork | 38.9 | 40.5 | 136 | 138 | 43.6 | allocated 10.6, 99.7 and 12.4 |
+| forklite, a pooled transaction | 38.9 | 40.3 | 136 | 138 | 43.4 | allocated 10.6, 99.7 and 12.4 |
+
+What savepoints on one connection hold grows with the tests that run on it, so more
+tests than these hold more there. The record has the peak from the base to the last
+test as well. Before there is any base a process has 28 MiB, which is in every cell.
+
+The eight states add 2.3 MiB to the process at 100 MB on forklite, and 812 MiB as a
+connection each. That is what a connection for each state pays for the times above.
+Savepoints add 37 MiB there.
+
+### A state machine under Hypothesis
+
+A machine with three rules, which change, remove and add a row, each in a transaction,
+and an invariant that reads the rows and holds them to a model after every step. Each
+example starts at the base. The rows it touches are a few of one table, so that a rule
+often meets what another did.
+
+- **The examples are the same on every way.** The seed is one, the only phase of
+  Hypothesis is the one that generates, and it remembers no example. What each example
+  draws is kept, and a digest of it is held to that of the machine with no database: a
+  way that drew others ends the run. The record has the digest, the examples and the
+  steps.
+- **The floor is the machine with a `dict` in the place of the database**: Hypothesis,
+  the rules and the model. No way can be faster but by noise.
+- Before anything is timed each example is held by dumps, on 1 MB: it finds the base, and it
+  leaves committed what the same transactions leave on a stock copy. After each timed run the
+  number of rows and the sums of the columns are those of the file.
+- The health checks of Hypothesis are off, as they go by time and would end the run of a
+  slow way alone. So is its deadline.
+
+Each figure is of a run of about a hundred examples. Examples a second, and steps a
+second in parentheses:
+
+| Way | 10 MB, 20 steps at the most | 100 MB | 10 MB, 100 steps |
+|---|---|---|---|
+| No database, the machine alone | 393 (7,332) | 395 (7,377) | 93 (9,327) |
+| Stock, `ROLLBACK`, commits as savepoints | 356 (6,647) | 354 (6,602) | 85 (8,504) |
+| Stock, `deserialize` | 178 (3,321) | 34 (632) | 67 (6,749) |
+| Stock, backup from a template | 236 (4,406) | 42 (784) | 74 (7,435) |
+| Stock, copy of a file | 95 (1,781) | not run | not run |
+| forklite, a fork | 326 (6,079) | 321 (5,988) | 83 (8,300) |
+| forklite, a pooled transaction | 335 (6,245) | 333 (6,223) | 79 (7,928) |
+| forklite, an episode | 315 (5,884) | 314 (5,855) | 74 (7,378) |
+
+`BEGIN` and `ROLLBACK` alone cannot run it, as the machine commits. The recipe with
+savepoints can, as long as neither the rules nor the code under test say `BEGIN` or
+`COMMIT`. To write the schema and the rows again for each example is not run, to keep the
+run short: it is [above](#one-test) for one test. The copy of a file is run in one cell
+alone, to spare the disk.
+
+- **No way of forklite is faster than savepoints on one connection.** At 20 steps
+  the pooled transaction is 6% behind, the fork 8 to 9% and the episode 11 to 12%:
+  less than what this page calls a difference, but the same at both sizes. With 100
+  steps they are 7, 2 and 13% behind.
+- **Against a copy for each example** the fork does 1.4 to 3.4 times as many at 10
+  MB, and 7.6 and 9.5 times as many at 100 MB. With examples of 100 steps at 10 MB
+  only 1.1 and 1.2 times: each example then spreads the cost of its state over more
+  steps.
+
+### What an expectation adds to a diff
+
+A test says which rows changed and that no other did. What `forklite.testing` takes for
+that is the diff, the coverage of the diff, and its own work for each row that is named.
+10 MB in ten tables, the middle pair of the [diffs](#a-diff), with the rows that changed
+in one table. The two states are there before the clock starts, on every side. p50:
+
+| | 1 row | 10 rows | 100 rows | 1,000 rows |
+|---|---|---|---|---|
+| `Snapshot.diff` alone | 26.9 ms | 26.7 ms | 26.7 ms | 27.4 ms |
+| `Snapshot.diff_preview`, with its default limits | 39.0 ms | 40.7 ms | 36.2 ms | 35.3 ms |
+| `Snapshot.diff_coverage` alone | 991 µs | 991 µs | 996 µs | 997 µs |
+| **The check holds** | | | | |
+| `Changes`, each row named, and `no_other` | 27.0 ms | 27.4 ms | 37.6 ms | 951 ms |
+| `Snapshot.diff`, its rows compared by hand | 26.6 ms | 26.7 ms | 26.9 ms | 27.5 ms |
+| Stock, a `FULL JOIN` of each table | 17.8 ms | 17.9 ms | 17.9 ms | 18.8 ms |
+| Stock, `EXCEPT` both ways | 55.9 ms | 55.8 ms | 56.0 ms | 56.9 ms |
+| Stock, the rows read, and `total_changes` | 3.20 µs | 19.5 µs | 184 µs | 1.85 ms |
+| **One row is not named, and it fails** | | | | |
+| `Changes` | 27.0 ms | 27.3 ms | 38.4 ms | 951 ms |
+| `Snapshot.diff`, by hand | 26.6 ms | 26.8 ms | 26.9 ms | 28.8 ms |
+| Stock, a `FULL JOIN` | 17.8 ms | 17.9 ms | 18.3 ms | 20.1 ms |
+| Stock, `EXCEPT` | 55.9 ms | 55.6 ms | 56.0 ms | 58.0 ms |
+| Stock, `total_changes` | 1.70 µs | 18.0 µs | 183 µs | 1.85 ms |
+
+- **`total_changes` reads no table, and is not the same check.** It is SQLite's count of
+  the rows a connection wrote. It needs the connection the code ran on, and says neither
+  which other row was written nor whether it differs now: a row written with the value it
+  had counts, and so does what a trigger or a foreign key wrote. Where that is enough it
+  is by far the cheapest.
+- **The two that compare in stock SQL need the state before**, as a copy of the database
+  attached to the connection. That copy is not in the time. They take `1` and `1.0` for
+  one value, and need the names of the columns or a table with the same columns in both.
+- **Each check is held to three cases before it is timed**: the rows that changed, for
+  which it has to hold, and one row left out and one row with another value, for which it
+  has to fail; with 1,000 rows, on 100 of them. That each timed call holds or fails as it
+  should is checked at every number of rows. The time of one that fails has the making of
+  its message in it.
+- `Changes` looks for each row it is told of among all that changed: for n rows, each named
+  by its key and with one new value, that is n² + 3n comparisons. Up to 10 rows that is
+  little beside the diff, at 100 it adds 40%, and with 1,000 rows the check takes 35 times
+  as long as the diff alone. With many rows, compare the rows of `diff`.
+- **The `FULL JOIN` is the faster comparison**: at each number of rows it takes
+  about two thirds of the time of `Snapshot.diff`. `EXCEPT` takes twice as long as
+  the diff.
+- **`diff_preview` takes longer than the diff**, 1.3 to 1.5 times. It bounds what
+  comes back, and not the time.
+
+A cell has 10 to 1,000 samples in a round, by what one takes, and the record says how many.
+
+### What keeping a failure costs
+
+Each figure is of a process of pytest on a suite written for it, with
+`forklite.pytest_plugin` and no other plugin. The time of a test is taken around all that
+pytest and the plugin do for it, the report of its failure and the writing of the files
+included. Three tests that take the base and open no fork come first, so the load of the
+base is in no test that is timed. A round has two processes, each with 5 tests that fail. A
+run keeps 256 MiB at the most, so at 100 MB a process has one, and that figure is of two
+tests a round. After each run the files are held to the base and to the rows the test wrote.
+The median test, in milliseconds:
+
+| Base, and the rows a test changed | Without `--forklite-keep` | With it |
+|---|---|---|
+| 10 MB, 20 rows | 1.96 | 18.6 |
+| 1 MB, 20 rows | 2.08 | 8.79 |
+| 100 MB, 20 rows | 2.29 | 117 |
+| 10 MB, none | 2.02 | 19.5 |
+| 10 MB, 1,000 rows | 3.10 | 19.6 |
+
+A suite of 500 tests in which nothing fails, at 10 MB:
+
+| | The median test | The tests together | The process |
+|---|---|---|---|
+| A fixture of the suite that opens a fork, no plugin | 766 µs | 391 ms | 882 ms |
+| The plugin, without the option | 809 µs | 415 ms | 910 ms |
+| With `--forklite-keep` | 820 µs | 423 ms | 930 ms |
+
+With the option the plugin takes a snapshot of every fork as its test ends, because
+nobody knows yet whether pytest will report a failure.
+
+- **What a kept failure costs goes by the size of the base** and not by what the
+  test changed, as the files hold all of it: 7 ms more at 1 MB, 17 at 10 MB and 115
+  at 100 MB.
+- **A test that passes pays little**: the plugin adds 43 µs to the median test of
+  766, and the option 11 more. Both are under what this page calls a difference.
+
 ### What this section does not cover
 
-- **A suite.** pytest, its fixtures and what it costs with nothing in the tests
-  are not in these figures, and a worker of pytest imports more than the processes
-  here.
+- **Suites of one shape.** 1,000 short tests of one kind, in files of fifty, with no
+  class, no parameter, no mark and no fixture but the two. What starts once weighs less
+  in a longer suite, and more in a shorter one.
+- **A suite at 1 GB, or with 200 tables**, was not run, nor one that commits twice or
+  changes the schema: those two are in the loop alone. The rows are written again for
+  1,000 tests on 1 MB, and at 10 MB only with nothing in the tests.
+- **The copy of a file at 100 MB**: a thousand of them are 104 GB written to the disk.
+  The loop has it. At 10 MB it is run with nothing in the tests and with the commit.
+- **The first run of a suite**, where pytest compiles its files, and the plugins of
+  other packages, which are turned off here.
+- **Tests that wait**, on a clock or a network, which gain the most from workers. Other
+  bases under workers than 10 MB, and other ways of handing out the tests.
+- **What writes the figures down** is a plugin of the scripts, which adds a few calls
+  to each test, the same in every suite.
+- **A chain that branches**, a state that needs a query to be made, and states made by
+  slow code. A step here is one transaction of rows: where a step takes a second, making
+  the states again costs that second for each test, and the other ways once.
+- **The chain at 100 MB has 20 tests on each state** and not 100, to keep the run
+  short, so its total is not to be read beside the others. The time of each test is. The
+  template files have one sample a round there and at every size.
+- **The chain on several threads or processes.** Each state is used by one test at a time.
+- **pytest**: the chain and the state machine are called in a loop. Its fixtures are not in
+  them.
+- **An example that fails.** Hypothesis then shrinks it, which runs many more examples, and
+  this is not measured. Nor are its other phases, or a machine whose rules draw more.
+- **The rate of a state machine is mostly that of Hypothesis** where the rules are as short
+  as these. With longer SQL the share of the database grows.
+- **An expectation by the size of the base**: what grows with it is the diff, which is
+  [above](#a-diff). So are rows of other lengths. Only updated rows are named, and in one
+  table; inserted and deleted rows are not timed.
+- **A stock way to keep a failure.** None is measured, and the tables compare the plugin with
+  itself alone. A suite in which each test has a copy of a file keeps its failure by not
+  deleting it, at almost no cost: what it pays is the copy, for every test.
+- **The disk.** The files are written to the disk the run is on and not waited for beyond
+  what `save` does; a virus scanner that looks at each new file is in the time.
 - **One computer, under Windows.** The copy of a file has in it what the file
   system and a virus scanner do to a new file. Nothing is read on macOS.
 - **A cloning copy, forkdb and Offshoot** were not run.
@@ -1497,9 +1962,12 @@ bash bench/study/run_peer_work.sh     # needs Go
 python bench/study/analyze.py         # tables and figures in bench/out/
 
 # What is measured from Python (the environment is made by the first line, which
-# names its Python). `--only PART` runs one of the five parts
+# names its Python). `--only PART` runs one part of a script, and `--estimate` says what
+# a run would take. The last two write about 95 GB to the disk
 python bench/python/make_wheel.py
 target/bench-python/venv/Scripts/python bench/python/run.py --out bench/out/python --note "nothing else running"
+target/bench-python/venv/Scripts/python bench/python/run_suites.py --out bench/out/python --note "nothing else running"
+target/bench-python/venv/Scripts/python bench/python/scenarios.py --out bench/out/python --note "nothing else running"
 
 # The correctness matrix of docs/correctness.md (under a minute)
 bash bench/study/run_correctness.sh
@@ -1524,7 +1992,7 @@ The recorded files:
 | `bench/results/tables/` | every generated table, with the interval of each cell |
 | `bench/results/environment.txt`, `build_info.txt` | machine, toolchain, compile options |
 | `bench/results/linux/` | the same raw files for the Linux run |
-| `bench/results/python/` | what was measured from Python: one record for each of the five parts |
+| `bench/results/python/` | what was measured from Python: one record for each part |
 | `docs/figures/` | generated figures |
 
 The Windows files `run1.txt` to `run3.txt` were recorded before the harness

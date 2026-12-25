@@ -1,0 +1,255 @@
+# stateful, seed 1, bases from seed 1
+recorded: 2026-12-25T09:43:57Z
+machine: 12 logical processors, 32 GiB of memory
+system: Windows 11
+python: 3.14.6
+sqlite of python: 3.50.4
+sqlite of forklite: 3.55.0
+wheel: forklite-0.1.1-cp311-abi3-win_amd64.whl, library at 22e4c84ea06ac4051d00b27fc50a33d419d3ee53
+scripts: e6f5bedbb5ce4c52aa1595784891abf44bb43cd2, with no change
+also running: the applications that are always open, idle, and no build or test
+# the checks, on 1 MB, 20 tables, rows of 200: 186 rows a table, 1.0 MiB, sha256 59dfee8141f8c8adbe9dc39407c1d925a56cd02527d235c2daf5a28c45a46ff2
+  a chain, stock, the state made again for each test: held
+  a chain, stock, a template file for each state: held
+  a chain, stock, an image of each state, deserialize: held
+  a chain, stock, a connection for each state, backup: held
+  a chain, stock, a connection for each state, commits as savepoints: held
+  a chain, stock, one connection, savepoints for states and commits: held
+  a chain, forklite, a snapshot for each state, a fork: held
+  a chain, forklite, a snapshot for each state, a transaction, "trusted": held
+  a state machine, no database, the machine alone: held
+  a state machine, stock, ROLLBACK, commits as savepoints: held
+  a state machine, stock, deserialize: held
+  a state machine, stock, backup from a template: held
+  a state machine, stock, copy of a file: held
+  a state machine, forklite, a fork: held
+  a state machine, forklite, a pooled transaction, "trusted": held
+  a state machine, forklite, an episode: held
+  an expectation, Changes, each row named, no_other: held
+  an expectation, the diff, compared by hand: held
+  an expectation, stock, a FULL JOIN of each table: held
+  an expectation, stock, EXCEPT both ways: held
+  an expectation, stock, the rows read, total_changes: held
+  keeping a failure: held
+# the bases
+  10 MB, 20 tables, rows of 200: 2040 rows a table, 9.9 MiB, sha256 bc68baa7de65739ebb1b40b1ca7edefad7d01f3e574aab4ddb66c2caa6d4988e
+  100 MB, 20 tables, rows of 200: 20796 rows a table, 99.1 MiB, sha256 c4a70c3ab9c584942c88bdd4e30d920b59d881be0c7cb0ed7ac9d1f316b42e87
+  10 MB, 20 tables, rows of 200, 20 steps at the most: 105 examples, 1960 steps, digest 23e5372512a2e0e7; a way that draws others ends the run
+  100 MB, 20 tables, rows of 200, 20 steps at the most: 105 examples, 1960 steps, digest 23e5372512a2e0e7; a way that draws others ends the run
+  10 MB, 20 tables, rows of 200, 100 steps at the most: 100 examples, 10000 steps, digest 93fb85b6a95f32fa; a way that draws others ends the run
+# each cell tried a few times, which gives the counts and nothing else
+  no database, the machine alone             n=1, 0.3 s a round  (10 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  stock, ROLLBACK, commits as savepoints     n=1, 0.3 s a round  (10 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  stock, deserialize                         n=1, 0.7 s a round  (10 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  stock, backup from a template              n=1, 0.5 s a round  (10 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  stock, copy of a file                      n=1, 1.1 s a round  (10 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  forklite, a fork                           n=1, 0.4 s a round  (10 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  forklite, a pooled transaction, "trusted"  n=1, 0.3 s a round  (10 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  forklite, an episode                       n=1, 0.4 s a round  (10 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  no database, the machine alone             n=1, 0.3 s a round  (100 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  stock, ROLLBACK, commits as savepoints     n=1, 0.6 s a round  (100 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  stock, deserialize                         n=1, 3.5 s a round  (100 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  stock, backup from a template              n=1, 4.5 s a round  (100 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  stock, copy of a file                      not run, to spare the disk: see 10 MB and 20 steps  (100 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  forklite, a fork                           n=1, 0.5 s a round  (100 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  forklite, a pooled transaction, "trusted"  n=1, 0.5 s a round  (100 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  forklite, an episode                       n=1, 0.5 s a round  (100 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  no database, the machine alone             n=1, 1.1 s a round  (10 MB, 20 tables, rows of 200, 100 examples of 100 steps at the most)
+  stock, ROLLBACK, commits as savepoints     n=1, 1.3 s a round  (10 MB, 20 tables, rows of 200, 100 examples of 100 steps at the most)
+  stock, deserialize                         n=1, 1.5 s a round  (10 MB, 20 tables, rows of 200, 100 examples of 100 steps at the most)
+  stock, backup from a template              n=1, 1.5 s a round  (10 MB, 20 tables, rows of 200, 100 examples of 100 steps at the most)
+  stock, copy of a file                      not run, to spare the disk: see 10 MB and 20 steps  (10 MB, 20 tables, rows of 200, 100 examples of 100 steps at the most)
+  forklite, a fork                           n=1, 1.2 s a round  (10 MB, 20 tables, rows of 200, 100 examples of 100 steps at the most)
+  forklite, a pooled transaction, "trusted"  n=1, 1.4 s a round  (10 MB, 20 tables, rows of 200, 100 examples of 100 steps at the most)
+  forklite, an episode                       n=1, 1.4 s a round  (10 MB, 20 tables, rows of 200, 100 examples of 100 steps at the most)
+# estimate: 1.2 minutes for 3 rounds of 22 cells
+# the copies of a file write about 3.2 GB to the disk in the rounds, and 1.1 in the tries
+# round 1, processors in use before it: 1%
+  stock, deserialize                         examples: 34 /s  (n=1)  (100 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  stock, deserialize                         steps: 632 /s  (n=1)  (100 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  stock, ROLLBACK, commits as savepoints     examples: 357 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  stock, ROLLBACK, commits as savepoints     steps: 6665 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  stock, ROLLBACK, commits as savepoints     examples: 356 /s  (n=1)  (100 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  stock, ROLLBACK, commits as savepoints     steps: 6644 /s  (n=1)  (100 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  forklite, a fork                           examples: 328 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  forklite, a fork                           steps: 6118 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  no database, the machine alone             examples: 94 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 100 steps at the most)
+  no database, the machine alone             steps: 9363 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 100 steps at the most)
+  forklite, an episode                       examples: 314 /s  (n=1)  (100 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  forklite, an episode                       steps: 5870 /s  (n=1)  (100 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  forklite, a pooled transaction, "trusted"  examples: 333 /s  (n=1)  (100 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  forklite, a pooled transaction, "trusted"  steps: 6217 /s  (n=1)  (100 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  forklite, an episode                       examples: 316 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  forklite, an episode                       steps: 5890 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  forklite, a fork                           examples: 81 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 100 steps at the most)
+  forklite, a fork                           steps: 8097 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 100 steps at the most)
+  forklite, a fork                           examples: 310 /s  (n=1)  (100 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  forklite, a fork                           steps: 5785 /s  (n=1)  (100 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  forklite, an episode                       examples: 72 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 100 steps at the most)
+  forklite, an episode                       steps: 7156 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 100 steps at the most)
+  stock, backup from a template              examples: 208 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  stock, backup from a template              steps: 3885 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  stock, copy of a file                      examples: 94 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  stock, copy of a file                      steps: 1761 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  forklite, a pooled transaction, "trusted"  examples: 79 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 100 steps at the most)
+  forklite, a pooled transaction, "trusted"  steps: 7909 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 100 steps at the most)
+  no database, the machine alone             examples: 394 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  no database, the machine alone             steps: 7355 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  stock, deserialize                         examples: 70 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 100 steps at the most)
+  stock, deserialize                         steps: 7040 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 100 steps at the most)
+  stock, backup from a template              examples: 42 /s  (n=1)  (100 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  stock, backup from a template              steps: 781 /s  (n=1)  (100 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  forklite, a pooled transaction, "trusted"  examples: 335 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  forklite, a pooled transaction, "trusted"  steps: 6245 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  stock, deserialize                         examples: 177 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  stock, deserialize                         steps: 3309 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  stock, ROLLBACK, commits as savepoints     examples: 85 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 100 steps at the most)
+  stock, ROLLBACK, commits as savepoints     steps: 8495 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 100 steps at the most)
+  no database, the machine alone             examples: 395 /s  (n=1)  (100 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  no database, the machine alone             steps: 7377 /s  (n=1)  (100 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  stock, backup from a template              examples: 75 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 100 steps at the most)
+  stock, backup from a template              steps: 7540 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 100 steps at the most)
+# round 1 took 22 s; used by other processes in it: 4%
+# round 2, processors in use before it: 2%
+  stock, ROLLBACK, commits as savepoints     examples: 86 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 100 steps at the most)
+  stock, ROLLBACK, commits as savepoints     steps: 8570 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 100 steps at the most)
+  forklite, a fork                           examples: 84 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 100 steps at the most)
+  forklite, a fork                           steps: 8414 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 100 steps at the most)
+  stock, backup from a template              examples: 236 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  stock, backup from a template              steps: 4406 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  stock, backup from a template              examples: 42 /s  (n=1)  (100 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  stock, backup from a template              steps: 784 /s  (n=1)  (100 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  no database, the machine alone             examples: 93 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 100 steps at the most)
+  no database, the machine alone             steps: 9324 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 100 steps at the most)
+  forklite, a fork                           examples: 321 /s  (n=1)  (100 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  forklite, a fork                           steps: 5988 /s  (n=1)  (100 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  stock, copy of a file                      examples: 95 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  stock, copy of a file                      steps: 1781 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  stock, deserialize                         examples: 178 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  stock, deserialize                         steps: 3321 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  stock, ROLLBACK, commits as savepoints     examples: 352 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  stock, ROLLBACK, commits as savepoints     steps: 6573 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  stock, backup from a template              examples: 72 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 100 steps at the most)
+  stock, backup from a template              steps: 7200 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 100 steps at the most)
+  forklite, an episode                       examples: 309 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  forklite, an episode                       steps: 5775 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  forklite, a pooled transaction, "trusted"  examples: 327 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  forklite, a pooled transaction, "trusted"  steps: 6100 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  no database, the machine alone             examples: 386 /s  (n=1)  (100 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  no database, the machine alone             steps: 7204 /s  (n=1)  (100 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  stock, ROLLBACK, commits as savepoints     examples: 340 /s  (n=1)  (100 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  stock, ROLLBACK, commits as savepoints     steps: 6355 /s  (n=1)  (100 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  no database, the machine alone             examples: 383 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  no database, the machine alone             steps: 7144 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  stock, deserialize                         examples: 66 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 100 steps at the most)
+  stock, deserialize                         steps: 6640 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 100 steps at the most)
+  forklite, an episode                       examples: 314 /s  (n=1)  (100 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  forklite, an episode                       steps: 5855 /s  (n=1)  (100 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  forklite, a pooled transaction, "trusted"  examples: 333 /s  (n=1)  (100 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  forklite, a pooled transaction, "trusted"  steps: 6225 /s  (n=1)  (100 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  stock, deserialize                         examples: 36 /s  (n=1)  (100 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  stock, deserialize                         steps: 665 /s  (n=1)  (100 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  forklite, an episode                       examples: 74 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 100 steps at the most)
+  forklite, an episode                       steps: 7378 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 100 steps at the most)
+  forklite, a pooled transaction, "trusted"  examples: 80 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 100 steps at the most)
+  forklite, a pooled transaction, "trusted"  steps: 7973 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 100 steps at the most)
+  forklite, a fork                           examples: 326 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  forklite, a fork                           steps: 6079 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+# round 2 took 22 s; used by other processes in it: 4%
+# round 3, processors in use before it: 2%
+  forklite, a pooled transaction, "trusted"  examples: 340 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  forklite, a pooled transaction, "trusted"  steps: 6346 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  stock, copy of a file                      examples: 97 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  stock, copy of a file                      steps: 1820 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  stock, deserialize                         examples: 179 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  stock, deserialize                         steps: 3346 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  forklite, an episode                       examples: 74 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 100 steps at the most)
+  forklite, an episode                       steps: 7401 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 100 steps at the most)
+  no database, the machine alone             examples: 93 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 100 steps at the most)
+  no database, the machine alone             steps: 9327 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 100 steps at the most)
+  no database, the machine alone             examples: 398 /s  (n=1)  (100 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  no database, the machine alone             steps: 7437 /s  (n=1)  (100 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  forklite, a fork                           examples: 323 /s  (n=1)  (100 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  forklite, a fork                           steps: 6036 /s  (n=1)  (100 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  forklite, a fork                           examples: 83 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 100 steps at the most)
+  forklite, a fork                           steps: 8300 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 100 steps at the most)
+  stock, backup from a template              examples: 42 /s  (n=1)  (100 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  stock, backup from a template              steps: 789 /s  (n=1)  (100 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  stock, ROLLBACK, commits as savepoints     examples: 85 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 100 steps at the most)
+  stock, ROLLBACK, commits as savepoints     steps: 8504 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 100 steps at the most)
+  forklite, an episode                       examples: 315 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  forklite, an episode                       steps: 5884 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  no database, the machine alone             examples: 393 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  no database, the machine alone             steps: 7332 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  forklite, a pooled transaction, "trusted"  examples: 79 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 100 steps at the most)
+  forklite, a pooled transaction, "trusted"  steps: 7928 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 100 steps at the most)
+  stock, deserialize                         examples: 33 /s  (n=1)  (100 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  stock, deserialize                         steps: 617 /s  (n=1)  (100 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  stock, deserialize                         examples: 67 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 100 steps at the most)
+  stock, deserialize                         steps: 6749 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 100 steps at the most)
+  forklite, a pooled transaction, "trusted"  examples: 333 /s  (n=1)  (100 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  forklite, a pooled transaction, "trusted"  steps: 6223 /s  (n=1)  (100 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  stock, ROLLBACK, commits as savepoints     examples: 356 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  stock, ROLLBACK, commits as savepoints     steps: 6647 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  stock, ROLLBACK, commits as savepoints     examples: 354 /s  (n=1)  (100 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  stock, ROLLBACK, commits as savepoints     steps: 6602 /s  (n=1)  (100 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  forklite, a fork                           examples: 325 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  forklite, a fork                           steps: 6071 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  stock, backup from a template              examples: 238 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  stock, backup from a template              steps: 4448 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  forklite, an episode                       examples: 312 /s  (n=1)  (100 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  forklite, an episode                       steps: 5824 /s  (n=1)  (100 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most)
+  stock, backup from a template              examples: 74 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 100 steps at the most)
+  stock, backup from a template              steps: 7435 /s  (n=1)  (10 MB, 20 tables, rows of 200, 100 examples of 100 steps at the most)
+# round 3 took 22 s; used by other processes in it: 4%
+# summary: the median of 3 rounds [the least .. the most]
+## 10 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most
+  no database, the machine alone             examples: 393 /s [383 /s .. 394 /s]  (n=1)
+  no database, the machine alone             steps: 7332 /s [7144 /s .. 7355 /s]  (n=1)
+  stock, ROLLBACK, commits as savepoints     examples: 356 /s [352 /s .. 357 /s]  (n=1)
+  stock, ROLLBACK, commits as savepoints     steps: 6647 /s [6573 /s .. 6665 /s]  (n=1)
+  stock, deserialize                         examples: 178 /s [177 /s .. 179 /s]  (n=1)
+  stock, deserialize                         steps: 3321 /s [3309 /s .. 3346 /s]  (n=1)
+  stock, backup from a template              examples: 236 /s [208 /s .. 238 /s]  (n=1)
+  stock, backup from a template              steps: 4406 /s [3885 /s .. 4448 /s]  (n=1)
+  stock, copy of a file                      examples: 95 /s [94 /s .. 97 /s]  (n=1)
+  stock, copy of a file                      steps: 1781 /s [1761 /s .. 1820 /s]  (n=1)
+  forklite, a fork                           examples: 326 /s [325 /s .. 328 /s]  (n=1)
+  forklite, a fork                           steps: 6079 /s [6071 /s .. 6118 /s]  (n=1)
+  forklite, a pooled transaction, "trusted"  examples: 335 /s [327 /s .. 340 /s]  (n=1)
+  forklite, a pooled transaction, "trusted"  steps: 6245 /s [6100 /s .. 6346 /s]  (n=1)
+  forklite, an episode                       examples: 315 /s [309 /s .. 316 /s]  (n=1)
+  forklite, an episode                       steps: 5884 /s [5775 /s .. 5890 /s]  (n=1)
+## 100 MB, 20 tables, rows of 200, 100 examples of 20 steps at the most
+  no database, the machine alone             examples: 395 /s [386 /s .. 398 /s]  (n=1)
+  no database, the machine alone             steps: 7377 /s [7204 /s .. 7437 /s]  (n=1)
+  stock, ROLLBACK, commits as savepoints     examples: 354 /s [340 /s .. 356 /s]  (n=1)
+  stock, ROLLBACK, commits as savepoints     steps: 6602 /s [6355 /s .. 6644 /s]  (n=1)
+  stock, deserialize                         examples: 34 /s [33 /s .. 36 /s]  (n=1)
+  stock, deserialize                         steps: 632 /s [617 /s .. 665 /s]  (n=1)
+  stock, backup from a template              examples: 42 /s [42 /s .. 42 /s]  (n=1)
+  stock, backup from a template              steps: 784 /s [781 /s .. 789 /s]  (n=1)
+  stock, copy of a file                      not run, to spare the disk: see 10 MB and 20 steps
+  forklite, a fork                           examples: 321 /s [310 /s .. 323 /s]  (n=1)
+  forklite, a fork                           steps: 5988 /s [5785 /s .. 6036 /s]  (n=1)
+  forklite, a pooled transaction, "trusted"  examples: 333 /s [333 /s .. 333 /s]  (n=1)
+  forklite, a pooled transaction, "trusted"  steps: 6223 /s [6217 /s .. 6225 /s]  (n=1)
+  forklite, an episode                       examples: 314 /s [312 /s .. 314 /s]  (n=1)
+  forklite, an episode                       steps: 5855 /s [5824 /s .. 5870 /s]  (n=1)
+## 10 MB, 20 tables, rows of 200, 100 examples of 100 steps at the most
+  no database, the machine alone             examples: 93 /s [93 /s .. 94 /s]  (n=1)
+  no database, the machine alone             steps: 9327 /s [9324 /s .. 9363 /s]  (n=1)
+  stock, ROLLBACK, commits as savepoints     examples: 85 /s [85 /s .. 86 /s]  (n=1)
+  stock, ROLLBACK, commits as savepoints     steps: 8504 /s [8495 /s .. 8570 /s]  (n=1)
+  stock, deserialize                         examples: 67 /s [66 /s .. 70 /s]  (n=1)
+  stock, deserialize                         steps: 6749 /s [6640 /s .. 7040 /s]  (n=1)
+  stock, backup from a template              examples: 74 /s [72 /s .. 75 /s]  (n=1)
+  stock, backup from a template              steps: 7435 /s [7200 /s .. 7540 /s]  (n=1)
+  stock, copy of a file                      not run, to spare the disk: see 10 MB and 20 steps
+  forklite, a fork                           examples: 83 /s [81 /s .. 84 /s]  (n=1)
+  forklite, a fork                           steps: 8300 /s [8097 /s .. 8414 /s]  (n=1)
+  forklite, a pooled transaction, "trusted"  examples: 79 /s [79 /s .. 80 /s]  (n=1)
+  forklite, a pooled transaction, "trusted"  steps: 7928 /s [7909 /s .. 7973 /s]  (n=1)
+  forklite, an episode                       examples: 74 /s [72 /s .. 74 /s]  (n=1)
+  forklite, an episode                       steps: 7378 /s [7156 /s .. 7401 /s]  (n=1)
+# complete
