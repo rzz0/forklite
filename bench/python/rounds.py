@@ -141,7 +141,7 @@ def try_out(cell):
 
 def run(cells, rounds, seed, wait, say, estimate_only=False):
     """Tries the cells, runs them in `rounds` rounds and says it all, a line
-    at a time, to `say`."""
+    at a time, to `say`. An estimate returns the minutes of the rounds."""
     width = max(len(cell.name) for cell in cells)
 
     def line(cell, tail):
@@ -171,7 +171,7 @@ def run(cells, rounds, seed, wait, say, estimate_only=False):
     minutes = rounds * sum(cell.cost for cell in ready) / 60
     say(f"# estimate: {minutes:.1f} minutes for {rounds} rounds of {len(ready)} cells")
     if estimate_only:
-        return
+        return minutes
 
     for number in range(1, rounds + 1):
         say(f"# round {number}, processors in use before it: {machine.in_use(wait)}")
@@ -189,7 +189,11 @@ def run(cells, rounds, seed, wait, say, estimate_only=False):
                 name = f"{figure}: {tail}" if figure else tail
                 say(line(cell, f"{name}  (n={cell.count})  ({cell.group})"))
         took = time.perf_counter() - began
-        say(f"# round {number} took {took:.0f} s; used by other processes in it: {others.share()}")
+        # The memory of a cell is that of a process of its own, which is another
+        # one to this.
+        apart = cells[0].unit == "MiB"
+        who = "other processes, the measured among them," if apart else "other processes"
+        say(f"# round {number} took {took:.0f} s; used by {who} in it: {others.share()}")
 
     say(f"# summary: the median of {rounds} rounds [the least .. the most]")
     for group in dict.fromkeys(cell.group for cell in cells):
