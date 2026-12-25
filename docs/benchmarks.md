@@ -28,8 +28,8 @@ Contents:
 This is the method of the sections measured in Rust. The section measured from
 Python has its own.
 
-- AMD Ryzen 5 5600X (6 cores, 12 threads), 32 GB RAM, Windows 11 build
-  26300. rustc 1.100.1, MSVC target, release profile with thin LTO.
+- AMD Ryzen 5 5600X (6 cores, 12 threads), 32 GB RAM, Windows 11.
+  rustc 1.100.1, MSVC target, release profile with thin LTO.
   `rusqlite` 0.44.0 with bundled SQLite 3.55.0.
 - Every number of those sections was recorded with the library as of 0.1.1, whose
   default purged the page cache with a forged change-counter read. The

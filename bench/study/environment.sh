@@ -10,14 +10,15 @@ if command -v powershell.exe >/dev/null 2>&1; then
     \$os = Get-CimInstance Win32_OperatingSystem
     \$cpu = Get-CimInstance Win32_Processor
     \$cs = Get-CimInstance Win32_ComputerSystem
-    'os: ' + \$os.Caption + ' ' + \$os.Version + ' build ' + \$os.BuildNumber
+    'os: ' + \$os.Caption
     'cpu: ' + \$cpu.Name.Trim() + ', ' + \$cpu.NumberOfCores + ' cores, ' + \$cpu.NumberOfLogicalProcessors + ' threads, max ' + \$cpu.MaxClockSpeed + ' MHz'
     'memory: ' + [math]::Round(\$cs.TotalPhysicalMemory / 1GB, 1) + ' GiB'
     'power plan: ' + ((powercfg /getactivescheme) -replace '.*\((.*)\).*', '\$1')
     'virtualisation: ' + \$cs.HypervisorPresent
   " | tr -d '\r'
 else
-  uname -a
+  # Under Git Bash the name of the system has the exact build of Windows in it.
+  if [ "$(uname -s)" = Linux ]; then uname -srm; fi
   grep -m1 'model name' /proc/cpuinfo 2>/dev/null
   nproc 2>/dev/null
   grep MemTotal /proc/meminfo 2>/dev/null

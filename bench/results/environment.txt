@@ -1,6 +1,6 @@
 recorded: 2026-12-20T15:54:56Z
 --- operating system
-os: Microsoft Windows 11 Pro 10.0.26300 build 26300
+os: Microsoft Windows 11 Pro
 cpu: AMD Ryzen 5 5600X 6-Core Processor, 6 cores, 12 threads, max 3701 MHz
 memory: 31.9 GiB
 power plan: Balanced
