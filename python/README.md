@@ -11,7 +11,11 @@ what the library is and where it is not the right tool.
 ```python
 import forklite
 
-db = forklite.load("app.db")          # or forklite.Database() for an empty one
+db = forklite.Database()              # empty; forklite.load("app.db") opens a file
+db.promote(db.head.executescript("""
+    CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT);
+    INSERT INTO users VALUES (1, 'Augusta'), (2, 'Grace'), (3, 'Edsger');
+"""))
 base = db.head                        # a snapshot: it never changes
 
 rows = base.query("SELECT name FROM users WHERE id = ?", (1,))
@@ -20,8 +24,8 @@ child = base.execute("UPDATE users SET name = ? WHERE id = ?", ("Ada", 1))
 with base.begin() as tx:              # several statements, one transaction
     tx.execute("DELETE FROM users WHERE id = ?", (2,))
     left = tx.query("SELECT count(*) FROM users")
-other = tx.snapshot                   # what the block committed
 
+other = tx.snapshot                   # what the block committed
 db.promote(child)                     # make a snapshot the head
 changes = base.diff(child)            # what differs between two versions
 ```
@@ -31,6 +35,9 @@ every page that the statements did not write, and each can be queried, branched
 again or dropped independently. Dropping a snapshot frees what only it held.
 `changes` says that one row of `users` was updated, and gives it as `child`
 has it.
+
+Many of the examples below open a file, `app.db`, with these three rows.
+`base.save("app.db")` writes it.
 
 ## The objects
 
