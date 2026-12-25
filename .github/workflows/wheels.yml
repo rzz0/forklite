@@ -2,29 +2,46 @@ name: wheels
 
 # `just python` on the four platforms a wheel is meant for: Linux x86-64 and
 # arm64, Windows x86-64 and macOS arm64, each on a hosted runner of that
-# platform and with the Python the runner comes with. Every job builds the
-# wheel from the lock file, installs it in a virtual environment the run
-# makes and tests what was installed. It then does the same with that wheel,
-# not built again, on the oldest Python the package declares
-# (`just python-oldest`). A wheel that passed both is kept as an artifact of
-# the run, for a person to download.
+# platform, with the Python the runner comes with or, for Linux, the 3.14 of
+# the image named below. Every job builds the wheel from the lock file,
+# installs it in a virtual environment the run makes and tests what was
+# installed. It then does the same with that wheel, not built again, on the
+# oldest Python the package declares (`just python-oldest`). A wheel that
+# passed both is kept as an artifact of the run, for a person to download.
 #
 # Nothing here publishes. No step uploads to a package index, makes a release
 # or a tag, or writes to the repository: the artifacts of the run are the
 # only place a wheel goes.
 #
 # The two Linux wheels are manylinux wheels, which a package index takes, and
-# they need glibc 2.34 or newer: that is what the extension asks for when it
-# is built on the Ubuntu runner. It is newer than the 2.17 of manylinux2014,
-# so a Linux with an older glibc does not install them. `just python-tag`
-# reads the tag of each and fails when it asks for a newer glibc than that,
-# or names none.
+# they need glibc 2.28 or newer. Their jobs run in a container of the image
+# that PyPA, the group that maintains pip, makes for this: an AlmaLinux 8,
+# whose glibc is 2.28, with a recent gcc and several CPythons, 3.11 and 3.14
+# among them. The wheel is built there and both runs of the tests are there
+# too, so it is seen to load on the oldest glibc it is for. Built on the
+# runner itself, the extension asks for 2.34. `just python-tag` reads the tag
+# of each wheel and fails when it asks for a newer glibc than 2.28, or names
+# none.
 #
-# It is not one of the jobs the `gate` of ci.yml waits for. Linux x86-64 and
+# What the jobs trust, besides GitHub, its actions and its runners:
+#
+# - The image. It is named by the digest of its content, so it changes only
+#   with a commit here. Its compiler makes the C half of the wheel (SQLite)
+#   and links it. The job gives it a token that reads this repository, which
+#   is public.
+# - The Rust project: rustup, which the Linux jobs hold to a checksum, and the
+#   toolchain, at the version of rust-toolchain.toml.
+# - crates.io: each crate is held to its checksum in python/Cargo.lock.
+# - PyPI: maturin, pytest, hypothesis and pytest-xdist are held to a version
+#   (xtask/src/steps.rs) and not to a hash. What they need in turn is held to
+#   nothing: pip takes the newest that fits. All of these are installed in the
+#   environment that builds the wheel, and before it is built.
+#
+# None of these jobs is one the `gate` of ci.yml waits for. Linux x86-64 and
 # Windows are in the gate already, as its `python` job. Linux arm64 and macOS
-# run only here. It runs every week, on demand, and on a pull request that
-# changes what a wheel is built from, where a red run is read by a person and
-# blocks nothing.
+# run only here. The workflow runs every week, on demand, and on a pull
+# request that changes what a wheel is built from, where a red run is read by
+# a person and blocks nothing.
 #
 # A pull request builds three of the four: it leaves macOS out. A hosted
 # macOS runner is not always assigned, and a job that waits for one is
@@ -73,16 +90,49 @@ jobs:
     # `include` of the matrix: `include` is applied after `exclude` and would
     # put the macOS entry back.
     runs-on: ${{ fromJSON('{"linux-x86_64":"ubuntu-latest","linux-aarch64":"ubuntu-24.04-arm","windows-x86_64":"windows-latest","macos-arm64":"macos-latest"}')[matrix.platform] }}
+    # The image of 2026.12.24-1 for each processor, and for a platform that is
+    # not Linux an empty text, which is no container.
+    container: ${{ fromJSON('{"linux-x86_64":"quay.io/pypa/manylinux_2_28_x86_64@sha256:bebc4d849e2a03ded5255f6ab2bc20accf34e892eb2f2e5d9d8341acf8836058","linux-aarch64":"quay.io/pypa/manylinux_2_28_aarch64@sha256:d2196af56918e44fe6bac0940fd5b8eeb5ca320fa0e451b1eb314780f7516ace"}')[matrix.platform] || '' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      # The image has no Rust. rustup is taken from the Rust project, at one
+      # version and held to its checksum, and then installs the toolchain of
+      # rust-toolchain.toml as on any runner. The checkout belongs to the
+      # user of the runner and the container runs as root, which git refuses
+      # until it is told; the evidence file names the commit through git.
+      - name: Put rustup and a Python on the PATH of the container
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          RUSTUP: "1.29.4"
+          SHA256_X64: dd881cd289f588cae10e098b675fe77e2dc66cba7246a2ef2381f33a0f363c13
+          SHA256_ARM64: 62688ed6e38d7331725d3d7d6029811188350be85d74f07f6edf22929a8a9125
+        run: |
+          case "$RUNNER_ARCH" in
+            X64) host=x86_64-unknown-linux-gnu; sha256=$SHA256_X64 ;;
+            ARM64) host=aarch64-unknown-linux-gnu; sha256=$SHA256_ARM64 ;;
+          esac
+          init="$(mktemp -d)/rustup-init"
+          curl --proto '=https' --tlsv1.2 --retry 3 -sSfo "$init" \
+            "https://static.rust-lang.org/rustup/archive/$RUSTUP/$host/rustup-init"
+          echo "$sha256  $init" | sha256sum --check
+          chmod +x "$init"
+          "$init" -y --no-modify-path --profile minimal --default-toolchain none
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          echo "/opt/python/cp314-cp314/bin" >> "$GITHUB_PATH"
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
       - run: rustup toolchain install
       - run: cargo xtask python
       - if: runner.os == 'Linux'
         run: cargo xtask python-tag
       # The oldest Python of python/pyproject.toml, put first on the PATH
-      # after the wheel was built with the one that was there. The command
-      # refuses any other, and a test in xtask/ holds the two equal.
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      # after the wheel was built with the newer one. On Linux the image has it,
+      # and elsewhere GitHub's action gives it. The command refuses any other,
+      # and a test in xtask/ holds the versions equal.
+      - if: runner.os == 'Linux'
+        run: echo "/opt/python/cp311-cp311/bin" >> "$GITHUB_PATH"
+      - if: runner.os != 'Linux'
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
       - run: cargo xtask python-oldest

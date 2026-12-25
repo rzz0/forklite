@@ -26,7 +26,7 @@ pub const WHEELS: &str = "target/python/wheels";
 /// The oldest glibc a Linux wheel is for, named here and nowhere else. A
 /// test holds the texts that state it to this. A wheel that asks for a newer
 /// one fails `python-tag`.
-pub const OLDEST_GLIBC: (u32, u32) = (2, 34);
+pub const OLDEST_GLIBC: (u32, u32) = (2, 28);
 
 /// The manifest that declares which Pythons the package is for.
 const MANIFEST: &str = "python/pyproject.toml";

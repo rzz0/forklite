@@ -708,6 +708,43 @@ mod tests {
         found.unwrap_or_else(|| panic!("no step `{what}` in {steps:?}"))
     }
 
+    /// The Linux wheels are built where the oldest glibc they are for is the
+    /// only one there is, and tested there. The image that has it comes from
+    /// outside the repository, so it is held to its content and not to a tag,
+    /// which PyPA moves with every new image.
+    #[test]
+    fn the_linux_wheels_are_built_in_an_image_with_the_glibc_they_are_for() {
+        let wheels = github_file("workflows/wheels.yml");
+        let (job, _) = jobs_of(&wheels);
+        let line = job
+            .lines()
+            .find_map(|line| line.strip_prefix("    container: "))
+            .expect("`container:` on one line in the job");
+        // An empty text is no container. Without it the other platforms would
+        // be given a null, which the runner does not take.
+        let images = line
+            .strip_prefix("${{ fromJSON('")
+            .and_then(|rest| rest.strip_suffix("')[matrix.platform] || '' }}"))
+            .expect("the image of each platform, or an empty text");
+        let Ok(json::Json::Object(images)) = json::Json::parse(images) else {
+            panic!("not a JSON object: {images}");
+        };
+        let platforms: Vec<&str> = images.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(platforms, ["linux-x86_64", "linux-aarch64"], "the Linux platforms, no other");
+        let (major, minor) = python::OLDEST_GLIBC;
+        for (platform, image) in &images {
+            let arch = platform.strip_prefix("linux-").unwrap();
+            let named = format!("quay.io/pypa/manylinux_{major}_{minor}_{arch}@sha256:");
+            let digest = image.as_str().and_then(|image| image.strip_prefix(&named));
+            assert!(
+                digest.is_some_and(|d| d.len() == 64 && d.chars().all(|c| c.is_ascii_hexdigit())),
+                "{platform}: the image must be `{named}` and a digest"
+            );
+        }
+        // And what is run to install Rust there is held to its content too.
+        assert!(job.contains("| sha256sum --check"), "rustup-init is run without being checked");
+    }
+
     /// The wheel is built once and says that it serves every Python from the
     /// oldest one declared on. While the tests ran on the Python of the
     /// runner alone, nothing had tried it on the oldest.
@@ -716,8 +753,8 @@ mod tests {
         let wheels = github_file("workflows/wheels.yml");
         let (job, _) = jobs_of(&wheels);
         let steps = steps_of(job);
-        // Built with the Python of the runner, and only then the other one is
-        // put on the PATH.
+        // Built with the Python the job starts with, and only then the oldest
+        // one is put on the PATH.
         let built = steps.iter().position(|step| *step == "cargo xtask python").unwrap();
         let other = first(&steps, "actions/setup-python@");
         let oldest = first(&steps, "cargo xtask python-oldest");
@@ -730,6 +767,14 @@ mod tests {
         assert!(
             job.contains(&format!("\n          python-version: \"{declared}\"\n")),
             "the workflow must ask for {declared}, the oldest Python the package declares"
+        );
+        // The image of the Linux jobs has it, under the name of its ABI.
+        let abi = format!("cp{}", declared.replace('.', ""));
+        assert!(
+            job.contains(&format!(
+                "run: echo \"/opt/python/{abi}-{abi}/bin\" >> \"$GITHUB_PATH\"\n"
+            )),
+            "the Linux jobs must put {declared} on the PATH"
         );
     }
 

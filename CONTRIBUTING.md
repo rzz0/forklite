@@ -66,7 +66,9 @@ every Python from 3.11 on, so each job then installs the wheel it built on
 Python 3.11 and runs the tests again (`just python-oldest`, which needs that
 version to be the Python of the machine). On Linux it also reads the tag of
 the wheel (`just python-tag`), and fails when the wheel is not a manylinux one
-or needs a newer glibc than `OLDEST_GLIBC` of `xtask/src/python.rs`. Each wheel that
+or needs a newer glibc than `OLDEST_GLIBC` of `xtask/src/python.rs`. The Linux
+jobs run in PyPA's image `manylinux_2_28`, whose glibc is that one; a wheel
+built by hand on a newer Linux may need a newer glibc. Each wheel that
 passed its tests is kept as an artifact of the run. Nothing is published,
 and no merge waits for any of these jobs. The macOS one runs every week and
 when the workflow is started by hand, and not for a pull request: when no

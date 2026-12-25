@@ -105,6 +105,14 @@ const WHEEL_TAG_READ: &[&str] = &[
     "--locked",
     "the_tag_of_each_linux_wheel_is_read_before_it_is_kept",
 ];
+const WHEEL_IMAGE: &[&str] = &[
+    "cargo",
+    "test",
+    "-p",
+    "xtask",
+    "--locked",
+    "the_linux_wheels_are_built_in_an_image_with_the_glibc_they_are_for",
+];
 const WHEEL_TAG: &[&str] = &[
     "cargo",
     "test",
@@ -465,6 +473,16 @@ pub const CASES: &[Case] = &[
         Plant::Replace("run: cargo xtask python-tag", "run: cargo xtask verify"),
         WHEEL_TAG_READ,
         &["the_tag_of_each_linux_wheel_is_read_before_it_is_kept ... FAILED"],
+    ),
+    case(
+        "a Linux wheel built in an image held to a tag that can move",
+        ".github/workflows/wheels.yml",
+        Plant::Replace(
+            "manylinux_2_28_x86_64@sha256:bebc4d849e2a03ded5255f6ab2bc20accf34e892eb2f2e5d9d8341acf8836058",
+            "manylinux_2_28_x86_64:latest",
+        ),
+        WHEEL_IMAGE,
+        &["the_linux_wheels_are_built_in_an_image_with_the_glibc_they_are_for ... FAILED"],
     ),
     case(
         "a Linux wheel for a newer glibc than it may ask for",
