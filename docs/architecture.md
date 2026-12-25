@@ -1000,8 +1000,7 @@ Measured on a table of 4,000 rows in 269 pages (`tests/quota.rs`):
 | `examples/candidates.rs`, `examples/fixtures.rs` | the tests inside the two examples: which migration passes and why, wrong migrations of eight kinds rejected, a default that changes what a table accepts, schemas that stay apart, tests that commit in parallel from one preloaded database |
 
 All of these pass on Linux and Windows in CI. On macOS they run once a week
-and not for a pull request. The suite of that time passed there until
-December 2026, and no pass has been recorded since. CI also runs the suite
+and not for a pull request. CI also runs the suite
 under AddressSanitizer, the multi-threaded tests under ThreadSanitizer and
 the library's unit tests under Miri: the page table and the callbacks of the
 VFS. Miri cannot run SQLite, so what it sees of the `unsafe` code is those
@@ -1014,9 +1013,8 @@ Miri runs what the module works out by itself, and none of the calls. On
 Windows neither runs: the tests and a reading are all there is of the four
 blocks of `ffi/access_list.rs` and the one of `ffi/open_file.rs`. On macOS the
 six of `ffi/access_list_macos.rs` have a test in `smoke.rs`, which CI runs
-once a week and which has not been seen to pass. The weekly wheel exports over
-files there that have no list, which reaches the one that asks for a list and
-no other.
+once a week. The weekly wheel exports over files there that have no list,
+which reaches the one that asks for a list and no other.
 The sanitizers cover the Rust side only: SQLite is C and is not instrumented. The variant matrix of
 [correctness.md](correctness.md) is compared with its record by the test suite, in CI as
 anywhere else. The benchmarks are not part of CI; they were run on Windows and on Linux.

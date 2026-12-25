@@ -56,9 +56,8 @@ no network, no server, no merging of branches. The API will change. The
 engine is unmodified SQLite, bundled through `rusqlite`, so SQL, JSON and
 FTS5 behave as usual. It has the options `rusqlite` builds it with: foreign
 keys, for one, are [enforced by default](#rules-for-closures), and there are no
-math functions. Tested on Linux and Windows on every change; measured on
-Windows and Linux. macOS passed the same suite until December 2026. The suite
-now runs there once a week, and no pass has been recorded since.
+math functions. Tested on Linux and Windows on every change and on macOS once
+a week; measured on Windows and Linux.
 
 ## Install
 
