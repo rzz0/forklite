@@ -53,6 +53,8 @@ usage: cargo xtask <command>
   python-oldest   the wheel `python` built, installed on the oldest Python the
                   package declares and tested there (that one has to be the
                   Python of the machine; needs the network)
+  python-tag      the tag of the wheel `python` built: manylinux, and for no
+                  newer glibc than the wheels are meant for (Linux only)
   guard-bash      the hook that reads a shell command before an agent runs it
   stop-hook       the hook that verifies a changed tree when an agent ends its turn
   guard-pr        the protected paths a branch touches, and whose its commits are
@@ -87,6 +89,7 @@ fn parse(args: &[&str]) -> Option<(Mode, bool)> {
         ["seeds"] => Some((Mode::Seeds, false)),
         ["python"] => Some((Mode::Python, false)),
         ["python-oldest"] => Some((Mode::PythonOldest, false)),
+        ["python-tag"] => Some((Mode::PythonTag, false)),
         _ => None,
     }
 }
@@ -451,7 +454,7 @@ mod tests {
 
     #[test]
     fn every_mode_has_a_command_and_nothing_else_parses() {
-        let commands: [&[&str]; 15] = [
+        let commands: [&[&str]; 16] = [
             &["verify"],
             &["verify", "--full"],
             &["evidence"],
@@ -467,6 +470,7 @@ mod tests {
             &["seeds"],
             &["python"],
             &["python-oldest"],
+            &["python-tag"],
         ];
         let reached: Vec<Mode> = commands.iter().map(|args| parse(args).unwrap().0).collect();
         for mode in Mode::ALL {
@@ -726,6 +730,26 @@ mod tests {
         assert!(
             job.contains(&format!("\n          python-version: \"{declared}\"\n")),
             "the workflow must ask for {declared}, the oldest Python the package declares"
+        );
+    }
+
+    /// maturin gives a wheel that fits no glibc a tag that no package index
+    /// takes, and passes. So the tag of each Linux wheel is read before the
+    /// wheel is kept, on every platform of the matrix that is Linux.
+    #[test]
+    fn the_tag_of_each_linux_wheel_is_read_before_it_is_kept() {
+        let wheels = github_file("workflows/wheels.yml");
+        let (job, _) = jobs_of(&wheels);
+        let steps = steps_of(job);
+        let built = steps.iter().position(|step| *step == "cargo xtask python").unwrap();
+        let read = first(&steps, "cargo xtask python-tag");
+        let kept = first(&steps, "actions/upload-artifact@");
+        assert!(built < read && read < kept, "{steps:?}");
+        assert!(
+            job.contains(
+                "\n      - if: runner.os == 'Linux'\n        run: cargo xtask python-tag\n"
+            ),
+            "the step must run on every Linux runner"
         );
     }
 

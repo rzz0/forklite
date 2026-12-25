@@ -97,6 +97,22 @@ const OLDEST_PYTHON: &[&str] = &[
     "--locked",
     "each_wheel_is_tested_on_the_oldest_python_before_it_is_kept",
 ];
+const WHEEL_TAG_READ: &[&str] = &[
+    "cargo",
+    "test",
+    "-p",
+    "xtask",
+    "--locked",
+    "the_tag_of_each_linux_wheel_is_read_before_it_is_kept",
+];
+const WHEEL_TAG: &[&str] = &[
+    "cargo",
+    "test",
+    "-p",
+    "xtask",
+    "--locked",
+    "a_linux_wheel_that_asks_for_a_newer_glibc_or_names_none_is_refused",
+];
 const ACTIONS: &[&str] =
     &["cargo", "test", "-p", "xtask", "--locked", "every_action_is_of_github_and_held_to_a_commit"];
 const MACOS_LIBRARY: &[&str] = &[
@@ -442,6 +458,20 @@ pub const CASES: &[Case] = &[
         Plant::Replace("run: cargo xtask python-oldest", "run: cargo xtask verify"),
         OLDEST_PYTHON,
         &["each_wheel_is_tested_on_the_oldest_python_before_it_is_kept ... FAILED"],
+    ),
+    case(
+        "a Linux wheel kept without its tag being read",
+        ".github/workflows/wheels.yml",
+        Plant::Replace("run: cargo xtask python-tag", "run: cargo xtask verify"),
+        WHEEL_TAG_READ,
+        &["the_tag_of_each_linux_wheel_is_read_before_it_is_kept ... FAILED"],
+    ),
+    case(
+        "a Linux wheel for a newer glibc than it may ask for",
+        "xtask/src/python.rs",
+        Plant::Replace("if (major, minor) > oldest", "if (major, minor) > (9, 9)"),
+        WHEEL_TAG,
+        &["a_linux_wheel_that_asks_for_a_newer_glibc_or_names_none_is_refused ... FAILED"],
     ),
     case(
         "an action held to a tag that can move",
