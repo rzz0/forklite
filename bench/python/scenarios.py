@@ -10,6 +10,8 @@ was not cut short. The parts:
     chain         eight states made one from the other, tests on each   chain.txt
     chain-memory  what those states hold, in processes of their own     chain-memory.txt
     stateful      a state machine of Hypothesis, examples a second      stateful.txt
+    expectations  what forklite.testing adds to a diff                  expectations.txt
+    kept          what keeping the database of a failure costs          kept.txt
 
     --only PART    one of them, or `checker` for the checks alone, which come
                    before every run
@@ -29,6 +31,8 @@ from typing import Callable, NamedTuple
 
 import bases
 import chain
+import expectations
+import kept
 import machine
 import rounds
 import stateful
@@ -47,6 +51,8 @@ PARTS = {
     "chain": Part(chain.time_cells, chain.notes),
     "chain-memory": Part(chain.memory_cells, chain.memory_notes),
     "stateful": stateful,
+    "expectations": expectations,
+    "kept": kept,
 }
 
 
@@ -56,6 +62,8 @@ def checks(base, work):
         yield f"a chain, {way.name}", chain.check(way, base, work)
     for way in stateful.WAYS:
         yield f"a state machine, {way.name}", stateful.check(way, base, work)
+    yield from expectations.checks(base)
+    yield "keeping a failure", kept.check(base, work)
 
 
 def check(work, say):
