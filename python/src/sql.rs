@@ -43,6 +43,18 @@ impl<'a> FromPyObject<'a, '_> for Sql<'a> {
     }
 }
 
+impl Sql<'_> {
+    /// Whether `SAVEPOINT`, `RELEASE` or `ROLLBACK` is anywhere in the text,
+    /// in any case. No statement about a savepoint is without one of them.
+    ///
+    /// It is so of a text that has one in a literal, in a comment or in a
+    /// name too. To tell those apart is to read SQL as SQLite reads it.
+    pub(crate) fn may_name_a_savepoint(self) -> bool {
+        let text = self.0.to_ascii_lowercase();
+        ["savepoint", "release", "rollback"].iter().any(|word| text.contains(word))
+    }
+}
+
 /// The most one statement, or one diff, may return to Python: what
 /// `max_rows` and `max_bytes` of a database say. `None` is no bound.
 ///

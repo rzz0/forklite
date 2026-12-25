@@ -668,7 +668,8 @@ def test_what_is_past_the_limit_is_neither_done_nor_refused(sql):
         with db.head.begin() as tx:
             for where in (db.head, tx):
                 refused = outcome(where.query, sql)
-                assert refused[:2] == (forklite.SqliteError, "not authorized")
+                assert refused[0] is forklite.SqliteError and refused[2] == sqlite3.SQLITE_AUTH
+                assert refused[1].startswith("not authorized: the policy of the database")
                 for limits in ({}, {"max_rows": 1}):
                     assert outcome(where.query_preview, sql, **limits) == refused
                 for limits in ({"max_rows": 0}, {"max_bytes": 0}):
@@ -803,7 +804,8 @@ def test_an_episode_does_not_come_to_a_refusal_past_the_limit(sql):
     record = episode.record()
     here = episode.checkpoint()
     refused = outcome(episode.sql, sql)
-    assert refused[:2] == (forklite.SqliteError, "not authorized")
+    assert refused[0] is forklite.SqliteError and refused[2] == sqlite3.SQLITE_AUTH
+    assert refused[1].startswith("not authorized: the policy of the database")
     assert outcome(episode.sql_preview, sql, max_rows=1) == refused
     assert episode.sql_preview(sql, max_rows=0).rows == ()
     assert episode.checkpoint().same_as(here)

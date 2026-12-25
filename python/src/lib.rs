@@ -50,6 +50,7 @@ mod diff;
 mod fail;
 mod fork;
 mod mark;
+mod policy;
 mod preview;
 mod sql;
 mod transaction;
@@ -72,6 +73,7 @@ use crate::diff::{
 use crate::fail::{Fail, back, through};
 use crate::fork::Fork;
 use crate::mark::Mark;
+use crate::policy::Policy;
 use crate::preview::QueryPreview;
 use crate::sql::{Limits, Sql};
 use crate::transaction::Transaction;
@@ -95,10 +97,10 @@ const MAX_ROWS: u64 = 1_000_000;
 const MAX_BYTES: u64 = 64 * 1024 * 1024;
 
 /// What every snapshot has from the database it is of: the limits on what
-/// a statement returns to Python, and a mark that tells that database from
-/// every other.
+/// a statement returns to Python, the policy its SQL is held to, for the
+/// errors to name, and a mark that tells that database from every other.
 ///
-/// The two are one value, and no snapshot, transaction or fork is made
+/// They are one value, and no snapshot, transaction or fork is made
 /// without it, so no way to come by a snapshot can keep the limits of its
 /// database and lose the mark. The library ties a snapshot to its database
 /// in the same places: a snapshot runs on the connections and under the
@@ -107,14 +109,15 @@ const MAX_BYTES: u64 = 64 * 1024 * 1024;
 #[derive(Clone)]
 pub(crate) struct Home {
     pub(crate) limits: Limits,
+    pub(crate) policy: Policy,
     /// Told apart by where it is. It holds nothing.
     mark: Arc<()>,
 }
 
 impl Home {
     /// The home of a database that is being opened: no other has its mark.
-    fn new(limits: Limits) -> Home {
-        Home { limits, mark: Arc::new(()) }
+    fn new(limits: Limits, policy: Policy) -> Home {
+        Home { limits, policy, mark: Arc::new(()) }
     }
 
     fn is(&self, other: &Home) -> bool {
@@ -139,7 +142,8 @@ impl Opened {
         let Opened { opts, limits, policy } = self;
         let (pool_size, deadline, quota_pages) = (opts.pool_size, opts.deadline, opts.quota_pages);
         let db = make(opts)?;
-        Ok(Database { db, home: Home::new(limits), pool_size, policy, deadline, quota_pages })
+        let home = Home::new(limits, Policy { name: policy, quota: quota_pages.is_some() });
+        Ok(Database { db, home, pool_size, deadline, quota_pages })
     }
 }
 
@@ -215,7 +219,9 @@ fn opened(
 ///
 /// Under the first three a statement cannot reach a file, load an
 /// extension, attach a database, or change a setting of its connection.
-/// One that tries fails with `SqliteError`. A `Fork` is under no policy.
+/// One that tries fails with `SqliteError`, whose message names the policy,
+/// save where a page quota may be what refused it. A `Fork` is under no
+/// policy.
 ///
 /// `max_rows` and `max_bytes` are the most one statement may return to
 /// Python from those methods; one that returns more fails with
@@ -249,7 +255,6 @@ struct Database {
     home: Home,
     /// What the database was opened with, to be read back.
     pool_size: usize,
-    policy: &'static str,
     deadline: Option<Duration>,
     quota_pages: Option<u64>,
 }
@@ -310,7 +315,7 @@ impl Database {
     /// The policy the SQL of its calls is held to, by its name.
     #[getter]
     fn policy(&self) -> &'static str {
-        self.policy
+        self.home.policy.name
     }
 
     /// The seconds the SQL of one call has, or `None` for no deadline.
@@ -469,13 +474,15 @@ struct Snapshot {
 
 impl Snapshot {
     /// Runs `work` on a branch of the snapshot, with the interpreter lock
-    /// released, and discards whatever it wrote.
+    /// released, and discards whatever it wrote. `sql` is what it runs.
     fn read<T: Send>(
         &self,
         py: Python<'_>,
+        sql: Sql<'_>,
         work: impl FnOnce(&Connection) -> Result<T, Fail> + Send,
     ) -> PyResult<T> {
-        let snapshot = &self.snapshot;
+        let (snapshot, policy) = (&self.snapshot, self.home.policy);
+        let work = |conn: &Connection| work(conn).map_err(|fail| policy.explain(fail, sql));
         let done = py.detach(|| {
             let mut slot = None;
             let result = snapshot.read(|conn| through(|| work(conn), &mut slot));
@@ -486,13 +493,15 @@ impl Snapshot {
 
     /// Runs `work` in one transaction on a branch of the snapshot, with the
     /// interpreter lock released, and returns the result as a snapshot. When
-    /// `work` fails nothing is kept.
+    /// `work` fails nothing is kept. `sql` is what it runs.
     fn apply(
         &self,
         py: Python<'_>,
+        sql: Sql<'_>,
         work: impl FnOnce(&Connection) -> Result<(), Fail> + Send,
     ) -> PyResult<Snapshot> {
-        let snapshot = &self.snapshot;
+        let (snapshot, policy) = (&self.snapshot, self.home.policy);
+        let work = |tx: &Connection| work(tx).map_err(|fail| policy.explain(fail, sql));
         let child = py.detach(|| {
             let mut slot = None;
             let result = snapshot.apply(|tx| through(|| work(tx), &mut slot));
@@ -508,7 +517,7 @@ impl Snapshot {
         params: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Table> {
         let params = to_params(params)?;
-        self.read(py, |conn| sql::query(conn, sql, &params, self.home.limits))
+        self.read(py, sql, |conn| sql::query(conn, sql, &params, self.home.limits))
     }
 }
 
@@ -567,7 +576,7 @@ impl Snapshot {
     ) -> PyResult<QueryPreview> {
         let params = to_params(params)?;
         let limits = self.home.limits.within(max_rows, max_bytes);
-        QueryPreview::new(py, self.read(py, |conn| sql::preview(conn, sql, &params, limits))?)
+        QueryPreview::new(py, self.read(py, sql, |conn| sql::preview(conn, sql, &params, limits))?)
     }
 
     /// Runs one statement in a transaction of its own and returns the result
@@ -580,7 +589,7 @@ impl Snapshot {
         params: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Snapshot> {
         let params = to_params(params)?;
-        self.apply(py, |tx| sql::execute(tx, sql, &params).map(drop))
+        self.apply(py, sql, |tx| sql::execute(tx, sql, &params).map(drop))
     }
 
     /// Runs one statement once per set of parameters, all in one
@@ -592,13 +601,13 @@ impl Snapshot {
         seq_of_params: &Bound<'_, PyAny>,
     ) -> PyResult<Snapshot> {
         let many = to_many(seq_of_params)?;
-        self.apply(py, |tx| sql::execute_many(tx, sql, &many).map(drop))
+        self.apply(py, sql, |tx| sql::execute_many(tx, sql, &many).map(drop))
     }
 
     /// Runs several statements separated by semicolons, all in one
     /// transaction, and returns the result as a new snapshot.
     fn executescript(&self, py: Python<'_>, sql: Sql<'_>) -> PyResult<Snapshot> {
-        self.apply(py, |tx| sql::script(tx, sql))
+        self.apply(py, sql, |tx| sql::script(tx, sql))
     }
 
     /// Opens a transaction on a branch of this snapshot, for several
