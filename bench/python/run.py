@@ -15,8 +15,9 @@ run that was cut short, and says why if it could. The parts:
 
     --only PART    one of them, or `checker` for the checks alone, which come
                    before every run
-    --estimate     tries every cell, says how long a run would take with all
-                   that is in it, and writes nothing
+    --estimate     tries every cell and says how long a run would take with all
+                   that is in it. It writes no record, and with the present cells
+                   about 45 GB of copies of files, which it says only at its end
     --trial        small bases, a few samples, one round, nothing written: it
                    shows that the scripts work and says nothing of speed
 """

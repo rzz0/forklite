@@ -70,7 +70,8 @@ def notes(bases, small):
         "in the suites with no database the tests do the work alone, or nothing",
         "a worker is ready when it has imported conftest.py, and with it all the ways: "
         "forklite is in that time in the stock suites too",
-        "each worker looks at one more state after its last test; they do so at one time, and "
-        "the longest look is taken off the time of the process",
+        "each worker looks at one more state after its last test; they do so at about one "
+        "time, so the time can be short by up to one look: the longest is taken off that of "
+        "the process",
         "take one suite from another in the time of the process: tests a second do not subtract",
     ]
