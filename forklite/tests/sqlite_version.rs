@@ -6,9 +6,9 @@
 //! `Error::UnsupportedSqlite`.
 //!
 //! The version the check is told about is a hidden option that exists only
-//! with the cargo feature `experimental`, which this crate's tests turn on
-//! and the published crate cannot. Without the feature only the last test
-//! is compiled.
+//! with the cargo feature `internal-test-variants`, which this crate's tests
+//! turn on and the published crate cannot. Without the feature only the last
+//! test is compiled.
 
 use forklite::rusqlite::{self, ffi};
 use forklite::{Db, Error, Options};
@@ -19,12 +19,12 @@ fn any_sqlite_is_taken() -> bool {
     std::env::var("FORKLITE_ANY_SQLITE").is_ok_and(|value| !value.is_empty() && value != "0")
 }
 
-#[cfg(feature = "experimental")]
+#[cfg(feature = "internal-test-variants")]
 fn told(version: i32) -> Options {
     Options { linked_sqlite: Some(version), ..Options::default() }
 }
 
-#[cfg(feature = "experimental")]
+#[cfg(feature = "internal-test-variants")]
 #[test]
 fn a_version_outside_the_tested_range_is_refused() {
     for version in [3_054_999, 3_056_000, 3_045_001, 4_000_000, 0, i32::MAX] {
@@ -36,7 +36,7 @@ fn a_version_outside_the_tested_range_is_refused() {
     }
 }
 
-#[cfg(feature = "experimental")]
+#[cfg(feature = "internal-test-variants")]
 #[test]
 fn every_patch_release_of_the_tested_minor_is_accepted() {
     for version in [3_055_000, 3_055_001, 3_055_999] {
@@ -47,7 +47,7 @@ fn every_patch_release_of_the_tested_minor_is_accepted() {
 }
 
 /// Loading a database is creating one.
-#[cfg(feature = "experimental")]
+#[cfg(feature = "internal-test-variants")]
 #[test]
 fn an_import_is_refused_like_a_new_database() -> Result<(), Error> {
     let image = {
@@ -69,7 +69,7 @@ fn an_import_is_refused_like_a_new_database() -> Result<(), Error> {
 
 /// The error says what was found and what would have been accepted, as
 /// SQLite writes versions.
-#[cfg(feature = "experimental")]
+#[cfg(feature = "internal-test-variants")]
 #[test]
 fn the_error_names_both_versions() {
     let Err(refused) = Db::new(told(3_056_001)) else {

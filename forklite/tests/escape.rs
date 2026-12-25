@@ -354,7 +354,7 @@ fn sql_under_a_policy_reaches_no_file_and_no_code() {
     //    statements above are compiled, and the settings of the connection
     //    are what is left: nothing can be attached, and no extension is
     //    loaded, whatever `on_connect` turned on.
-    #[cfg(feature = "experimental")]
+    #[cfg(feature = "internal-test-variants")]
     for policy in [Policy::ReadOnly, Policy::Dml, Policy::DmlDdl] {
         let db = Db::new(Options {
             policy,

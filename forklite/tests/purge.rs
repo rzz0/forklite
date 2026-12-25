@@ -5,8 +5,8 @@
 //! cache then still holds pages of the snapshot the connection served
 //! before. The bundled SQLite knows the opcode, so the refusal is made with
 //! `Fault::PurgeRefused`, which exists only with the cargo feature
-//! `experimental`; without the feature this file is empty.
-#![cfg(feature = "experimental")]
+//! `internal-test-variants`; without the feature this file is empty.
+#![cfg(feature = "internal-test-variants")]
 
 use forklite::{CacheReset, Db, Error, Experiment, Fault, Options, SchemaIdentity, Snapshot};
 

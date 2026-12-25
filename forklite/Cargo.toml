@@ -20,10 +20,12 @@ rust-version.workspace = true
 [features]
 # Phase timers for the experiments in bench/study/. Off by default.
 probe = []
-# Lets tests and benchmarks select other cache-reset and schema-identity
-# mechanisms, some of them incorrect on purpose, through `Options` or
-# environment variables. Off by default; applications should not turn it on.
-experimental = []
+# No application should turn this on. It is for the tests and benchmarks of
+# this repository. With it, `Options` and environment variables select other
+# cache-reset and schema-identity mechanisms, some of them incorrect on
+# purpose, which give wrong answers, and switch off the check of the SQLite
+# version. Off by default, and any release may change it.
+internal-test-variants = []
 
 [dependencies]
 rusqlite = { workspace = true }
@@ -36,31 +38,32 @@ parking_lot = { workspace = true }
 disallowed_methods = "allow"
 
 [dev-dependencies]
-# The tests compare the default with the experimental variants. Cargo leaves
-# this entry out of the published crate, where schema_reuse is then skipped.
-forklite = { path = ".", features = ["experimental"] }
+# The tests compare the default with the variants the feature adds. Cargo
+# leaves this entry out of the published crate, where the test files that
+# require the feature are then skipped.
+forklite = { path = ".", features = ["internal-test-variants"] }
 proptest = { workspace = true }
 rusqlite = { workspace = true, features = ["serialize", "backup", "collation"] }
 
 [[test]]
 name = "schema_reuse"
-required-features = ["experimental"]
+required-features = ["internal-test-variants"]
 
 # Selects `Fault`, which exists only with the feature.
 [[test]]
 name = "faults"
-required-features = ["experimental"]
+required-features = ["internal-test-variants"]
 
 [[test]]
 name = "model_concurrent"
-required-features = ["experimental"]
+required-features = ["internal-test-variants"]
 
 # Counts connections opened and pages read, which `probe` does only with
 # its feature. The verification runs it with the feature in a step of its
 # own; a plain `cargo test` leaves it out.
 [[test]]
 name = "cost"
-required-features = ["experimental", "probe"]
+required-features = ["internal-test-variants", "probe"]
 
 # These two examples carry their own tests, which `cargo test` runs.
 [[example]]

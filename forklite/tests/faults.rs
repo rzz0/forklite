@@ -9,8 +9,8 @@
 //!
 //! What is taken away is a variant of `forklite::Fault`, or one of the two
 //! incorrect modes the library keeps for its comparison of mechanisms. Both
-//! exist only with the cargo feature `experimental`, which this crate's tests
-//! turn on and the published crate cannot.
+//! exist only with the cargo feature `internal-test-variants`, which this
+//! crate's tests turn on and the published crate cannot.
 //!
 //! Three things the plan for this file named are not caught here. Two cannot
 //! be seen through the public API with lineage ids, the default; the third

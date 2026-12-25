@@ -909,7 +909,8 @@ impl Variant {
 /// nobody chooses.
 #[test]
 fn the_row_labelled_default_is_the_default() {
-    // The feature `experimental` lets the environment change the default.
+    // The feature `internal-test-variants` lets the environment change the
+    // default.
     if std::env::var_os("FORKLITE_CACHE_RESET").is_some()
         || std::env::var_os("FORKLITE_SCHEMA_IDENTITY").is_some()
     {

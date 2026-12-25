@@ -470,7 +470,7 @@ fn each_statement_is_refused_where_its_line_says() {
     assert_eq!(the_library_answers_as_the_lines_say(&Options::default()), Ok(()));
 }
 
-#[cfg(feature = "experimental")]
+#[cfg(feature = "internal-test-variants")]
 #[test]
 fn without_the_authorizer_what_a_policy_refuses_runs() {
     let broken = Options { fault: forklite::Fault::NoAuthorizer, ..Options::default() };
@@ -1968,7 +1968,7 @@ fn no_place_of_a_schema_calls_a_function_the_policy_refuses() {
             assert_eq!(say(&base, again), Said::Ran, "{name}, {place}");
             // The refusal does not lean on the authorizer in the places
             // about which SQLite does ask it.
-            #[cfg(feature = "experimental")]
+            #[cfg(feature = "internal-test-variants")]
             for policy in [Policy::Dml, Policy::DmlDdl] {
                 let fault = forklite::Fault::NoAuthorizer;
                 let base = under(Options { policy, fault, ..Options::default() });
@@ -2008,7 +2008,7 @@ fn a_connection_refuses_the_same_on_every_schema_it_serves() {
     // By default a connection serves the schema it has read and no other.
     refused(Options::default(), 2);
     // One that reads the schema again when it changes serves them all.
-    #[cfg(feature = "experimental")]
+    #[cfg(feature = "internal-test-variants")]
     {
         let schema_identity = forklite::SchemaIdentity::LineageReload;
         let experiment = forklite::Experiment { schema_identity, ..Default::default() };

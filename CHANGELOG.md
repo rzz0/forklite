@@ -118,6 +118,13 @@ moving to a new major version of `rusqlite` counts as a breaking change.
   hidden from it. It can still be called, because the tests of the repository
   and the Python package do so, but semantic versioning no longer covers it:
   any release may change or remove what is in it, without an entry here.
+- **Breaking:** the cargo feature `experimental` is now called
+  `internal-test-variants`, and there is no alias: a manifest that names the
+  old one no longer resolves. No application should turn it on under either
+  name. It is for the tests and benchmarks of the repository, and lets options
+  and environment variables select mechanisms that are incorrect on purpose
+  and switch off the check of the SQLite version. What the README calls
+  experimental needs no feature.
 - `Stats` has three new fields that say what the connection pool of a
   database did: `pool_opened`, `pool_reused` and `pool_discarded`.
 - `Snapshot::page_count` reads the count from the size of the database.
