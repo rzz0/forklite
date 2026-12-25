@@ -87,6 +87,13 @@ selftest:
 python:
     cargo xtask python
 
+# The tag of the Linux wheel that `just python` built: a manylinux one, which
+# a package index takes, and for no newer glibc than the wheels are meant
+# for (`OLDEST_GLIBC` in xtask/src/python.rs). Linux only. A step of
+# wheels.yml in CI.
+python-tag:
+    cargo xtask python-tag
+
 # The wheel that `just python` built, installed on the oldest Python the
 # package declares and tested there. That one has to be the Python of the
 # machine (`python3`, on Windows `python`); another is refused. A step of

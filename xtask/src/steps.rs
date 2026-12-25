@@ -148,11 +148,13 @@ pub enum Mode {
     /// declares and tested there. That Python has to be the one of the
     /// machine: another is refused.
     PythonOldest,
+    /// The tag of the Linux wheel `python` built: which systems install it.
+    PythonTag,
 }
 
 impl Mode {
     #[cfg(test)]
-    pub const ALL: [Mode; 14] = [
+    pub const ALL: [Mode; 15] = [
         Mode::Fast,
         Mode::Full,
         Mode::Msrv,
@@ -167,6 +169,7 @@ impl Mode {
         Mode::Seeds,
         Mode::Python,
         Mode::PythonOldest,
+        Mode::PythonTag,
     ];
 
     pub fn name(self) -> &'static str {
@@ -185,6 +188,7 @@ impl Mode {
             Mode::Seeds => "seeds",
             Mode::Python => "python",
             Mode::PythonOldest => "python-oldest",
+            Mode::PythonTag => "python-tag",
         }
     }
 
@@ -208,6 +212,11 @@ impl Mode {
                  it through pkg-config, which this repository sets up on Linux only. This \
                  machine is {os} {arch}. Run it in CI, or in WSL with a Linux distribution \
                  installed."
+            )),
+            Mode::PythonTag if os != "linux" => Some(format!(
+                "`python-tag` reads which glibc a Linux wheel asks for, and the wheel `python` \
+                 builds is for the system it runs on. This machine is {os} {arch}. Run it in CI, \
+                 or in WSL with a Linux distribution installed."
             )),
             _ => None,
         }
@@ -261,6 +270,9 @@ pub enum Action {
     WithTrunk { argv: &'static [&'static str] },
     /// One program with `FORKLITE_FIRST_SEED` taken from the clock.
     NewSeeds { argv: &'static [&'static str] },
+    /// The name of the wheel `python` built, held to the oldest glibc the
+    /// Linux wheels are for (`python::OLDEST_GLIBC`).
+    WheelTag,
     /// A new virtual environment, in place of what the run before left in its
     /// directory: for `Venv::Built`, the environment and the wheel it built.
     NewVenv { venv: Venv },
@@ -308,6 +320,13 @@ impl Step {
             }
             Action::NewSeeds { argv } => {
                 format!("FORKLITE_FIRST_SEED=<from the clock> {}", typed(argv, &[]))
+            }
+            Action::WheelTag => {
+                let (major, minor) = crate::python::OLDEST_GLIBC;
+                format!(
+                    "the tag of the wheel in {}: manylinux, and no newer glibc than {major}.{minor}",
+                    crate::python::WHEELS
+                )
             }
             Action::NewVenv { venv } => {
                 let of = if *venv == Venv::Oldest {
@@ -1025,6 +1044,12 @@ pub fn all() -> Vec<Step> {
             limit: minutes(15),
         },
         Step {
+            name: "wheel-tag",
+            action: Action::WheelTag,
+            modes: &[Mode::PythonTag],
+            limit: None,
+        },
+        Step {
             name: "oldest-venv",
             action: Action::NewVenv { venv: Venv::Oldest },
             modes: &[Mode::PythonOldest],
@@ -1247,6 +1272,10 @@ mod tests {
             let why = Mode::TrunkSqlite.unsupported(os, "x86_64").unwrap();
             assert!(why.contains("sqlite-trunk") && why.contains(os), "{why}");
         }
+        assert!(Mode::PythonTag.unsupported("linux", "x86_64").is_none());
+        assert!(Mode::PythonTag.unsupported("linux", "aarch64").is_none());
+        let why = Mode::PythonTag.unsupported("windows", "x86_64").unwrap();
+        assert!(why.contains("python-tag") && why.contains("windows"), "{why}");
         assert!(Mode::Fuzz.unsupported("linux", "x86_64").is_none());
         assert!(Mode::Fuzz.unsupported("linux", "aarch64").is_none());
         let why = Mode::Fuzz.unsupported("windows", "x86_64").unwrap();
@@ -1328,6 +1357,7 @@ mod tests {
             Action::PackagedCrate
             | Action::CopyTree
             | Action::TrunkBuild
+            | Action::WheelTag
             | Action::NewVenv { .. } => None,
         }
     }

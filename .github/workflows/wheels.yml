@@ -13,11 +13,12 @@ name: wheels
 # or a tag, or writes to the repository: the artifacts of the run are the
 # only place a wheel goes.
 #
-# The two Linux wheels are built against the glibc of the Ubuntu runner,
-# which is newer than the one manylinux2014 names, so a Linux with an older
-# glibc does not install them. Building in a manylinux container takes an
-# action that is not GitHub's own, and that is the owner's decision to make
-# before a wheel is published.
+# The two Linux wheels are manylinux wheels, which a package index takes, and
+# they need glibc 2.34 or newer: that is what the extension asks for when it
+# is built on the Ubuntu runner. It is newer than the 2.17 of manylinux2014,
+# so a Linux with an older glibc does not install them. `just python-tag`
+# reads the tag of each and fails when it asks for a newer glibc than that,
+# or names none.
 #
 # It is not one of the jobs the `gate` of ci.yml waits for. Linux x86-64 and
 # Windows are in the gate already, as its `python` job. Linux arm64 and macOS
@@ -76,6 +77,8 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - run: rustup toolchain install
       - run: cargo xtask python
+      - if: runner.os == 'Linux'
+        run: cargo xtask python-tag
       # The oldest Python of python/pyproject.toml, put first on the PATH
       # after the wheel was built with the one that was there. The command
       # refuses any other, and a test in xtask/ holds the two equal.
@@ -87,7 +90,7 @@ jobs:
         if: always()
         shell: bash
         run: |
-          for run in python python-oldest; do
+          for run in python python-tag python-oldest; do
             if [ -s "target/verify/$run/evidence.md" ]; then
               cat "target/verify/$run/evidence.md" >> "$GITHUB_STEP_SUMMARY"
             fi
