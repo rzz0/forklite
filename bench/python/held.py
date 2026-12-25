@@ -94,6 +94,7 @@ def cell(base, way_class, name, held, directory):
         not_run = "cannot: it holds one state at a time"
     elif way_class is ways.WrittenAgain and base.shape.mb >= 100:
         not_run = "not run, to keep the run short: see 10 MB"
+    copied = base.bytes if way_class is ways.CopyOfFile else 0
     states = "one state at a time" if held == 1 else f"{held} states at once"
     return Cell(
         f"{base.shape}: {ways.TESTS[name].what}, {states}",
@@ -103,6 +104,7 @@ def cell(base, way_class, name, held, directory):
         FIGURES + ((PAGES,) if counts_pages else ()),
         unit="MiB",
         not_run=not_run,
+        copies=lambda samples: samples * TESTS * copied,
     )
 
 

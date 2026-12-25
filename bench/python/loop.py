@@ -75,7 +75,15 @@ def cell(base, way_class, name, directory, counts):
         not_run = TOO_MANY_ROWS
     elif way_class is ways.WrittenAgain and base.shape.mb == 100 and name not in READ_AND_COMMIT:
         not_run = TOO_LONG
-    return Cell(group, way_class.name, open_, counts, not_run=not_run)
+    copied = base.bytes if way_class is ways.CopyOfFile else 0
+    return Cell(
+        group,
+        way_class.name,
+        open_,
+        counts,
+        not_run=not_run,
+        copies=lambda samples: (samples + 3) * copied,  # two looks, and the last test
+    )
 
 
 def cells(bases, directory, small):

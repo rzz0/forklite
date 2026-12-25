@@ -4,6 +4,7 @@ python -m pytest bench/python/test_checker.py
 """
 
 import platform
+import shutil
 import sqlite3
 from pathlib import Path
 
@@ -15,6 +16,7 @@ import loop
 import machine
 import processes
 import rounds
+import run
 import ways
 
 
@@ -195,10 +197,8 @@ def test_the_model_and_the_build_are_taken_out_however_they_are_written(another_
 
 
 def test_a_record_names_no_place_and_no_one(another_machine, base, tmp_path):
-    note = f"disk I/O by {Path.home().name} on {platform.node()}, F1 1234X, build 98765.4321, "
-    note += str(tmp_path / "x.db")
-    said = machine.head(note)
-    assert said[-1].startswith("also running: disk I/O by ") and said[-1].endswith("x.db")
+    said = machine.head("disk I/O by a backup")
+    assert said[-1] == "also running: disk I/O by a backup"
     cell = loop.cell(base, FailsAtHome, "read", tmp_path, loop.A_FEW)
     with pytest.raises(FileNotFoundError):
         rounds.run([cell], 1, 1, 0, said.append)
@@ -207,6 +207,66 @@ def test_a_record_names_no_place_and_no_one(another_machine, base, tmp_path):
     for private in [Path.home().name, platform.node(), "1234", "98765", "4321"]:
         assert private.lower() not in text
     assert not any(mark in text for mark in ["\\", ":/", "/users", "/home"])
+
+
+def test_a_note_that_would_be_changed_is_refused_and_not_told_why(another_machine, tmp_path):
+    private = [Path.home().name, platform.node(), "F1 1234X", "98765.4321", str(tmp_path / "x.db")]
+    texts = set()
+    for word in private:
+        with pytest.raises(SystemExit) as refused:
+            machine.head(f"a backup, {word}, and no more")
+        texts.add(str(refused.value))
+        assert word.lower() not in str(refused.value).lower()
+    assert len(texts) == 1  # the same for each, so it says nothing of which
+
+
+def test_a_note_that_is_refused_leaves_no_directory(monkeypatch, tmp_path):
+    monkeypatch.setattr(run, "WORK", tmp_path)
+    monkeypatch.setattr("sys.argv", ["run.py", "--trial", "--note", "a backup to C:/x"])
+    with pytest.raises(SystemExit, match="something in it"):
+        run.main()
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_the_bytes_of_the_copies_are_those_that_were_written(monkeypatch, base, tmp_path):
+    written, copy = [], shutil.copy2
+
+    def copy2(source, target):
+        written.append(Path(source).stat().st_size)
+        return copy(source, target)
+
+    monkeypatch.setattr(shutil, "copy2", copy2)
+    cells = [
+        loop.cell(base, way, "read", tmp_path, loop.A_FEW)
+        for way in [ways.CopyOfFile, ways.Deserialize]
+    ]
+    said = []
+    rounds.run(cells, 2, 1, 0, said.append)
+    assert rounds.COPIES[-1] == sum(written) > 0
+    [told] = [line for line in said if "the copies of a file write" in line]
+    assert "GB to the disk in the rounds" in told
+
+
+def test_an_estimate_says_how_much_the_copies_write(monkeypatch, capsys, tmp_path):
+    class Part:
+        def cells(store, work, small):
+            sample = (lambda i: (1,)), lambda: None
+            of_a_gb = rounds.Cell("g", "n", lambda: sample, copies=lambda samples: samples * 10**9)
+            of_a_gb.counts = ((10, 60),)
+            return [of_a_gb]
+
+        def notes(store, small):
+            return []
+
+    monkeypatch.setattr(run, "WORK", tmp_path)
+    monkeypatch.setattr(run, "PARTS", {"part": Part})
+    monkeypatch.setattr(run, "check", lambda work, seed, say: None)
+    monkeypatch.setattr(rounds, "COPIES", [])
+    monkeypatch.setattr("sys.argv", ["run.py", "--estimate"])
+    run.main()
+    said = capsys.readouterr().out
+    assert "write about 30.0 GB to the disk in the rounds, and 4.0 in the tries" in said
+    assert "and about 34 GB of copies written to the disk" in said
 
 
 def test_the_first_failure_is_the_one_that_is_told():

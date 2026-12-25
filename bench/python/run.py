@@ -85,8 +85,8 @@ def main():
         sys.exit("the forklite installed here was not built by make_wheel.py")
 
     WORK.mkdir(parents=True, exist_ok=True)
-    work = Path(tempfile.mkdtemp(prefix="run-", dir=WORK))
     head = machine.head(asked.note)  # before a record is a change of the tree
+    work = Path(tempfile.mkdtemp(prefix="run-", dir=WORK))
     began, rounds_of = time.perf_counter(), {}  # the minutes of each part
     try:
         store = bases.Bases(work)
@@ -114,7 +114,8 @@ def main():
             rounds_of["the bases, the checker and the tries"] = (time.perf_counter() - began) / 60
             for part, minutes in rounds_of.items():
                 print(f"# {part}: {minutes:.1f} minutes")
-            print(f"# all of it: {sum(rounds_of.values()):.0f} minutes")
+            copies = f"{sum(rounds.COPIES) / 1e9:.0f} GB of copies written to the disk"
+            print(f"# all of it: {sum(rounds_of.values()):.0f} minutes, and about {copies}")
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
