@@ -631,16 +631,20 @@ def test_orphan(forklite_fork):
         fork.execute(orphan)
 
 
-# In every process: who made a database, and who loaded the file.
+# In every process, in a file of its own: who made a database, and who loaded
+# the file. Of two processes that append to one file at the same moment, Windows
+# can lose the line of one.
 WATCHES = """
 import os
 import forklite
 
+worker = os.environ.get("PYTEST_XDIST_WORKER")
+
 def watched(name):
     call = getattr(forklite, name)
     def watch(*args, **options):
-        with open("calls.txt", "a") as out:
-            out.write(f"{name} {os.environ.get('PYTEST_XDIST_WORKER')}\\n")
+        with open(f"calls-{worker}.txt", "a") as out:
+            out.write(f"{name}\\n")
         return call(*args, **options)
     setattr(forklite, name, watch)
 
@@ -671,9 +675,12 @@ def test_a_base_for_workers_is_made_once_and_before_them(workers, pytester, monk
         sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "-p", "watches", *named, timeout=90
     )
     result.assert_outcomes(passed=4)
-    made, *loaded = (pytester.path / "calls.txt").read_text().splitlines()
-    assert made == "Database None"
-    assert sorted(loaded) == (["load gw0", "load gw1"] if workers else ["load None"])
+    calls = {path.stem: path.read_text().split() for path in pytester.path.glob("calls-*.txt")}
+    if workers:
+        # That it was made before them is in what they read: not the old file.
+        assert calls == {"calls-None": ["Database"], "calls-gw0": ["load"], "calls-gw1": ["load"]}
+    else:
+        assert calls == {"calls-None": ["Database", "load"]}
 
 
 def dump_of(snapshot, path):
