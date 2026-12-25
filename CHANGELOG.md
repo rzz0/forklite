@@ -113,12 +113,17 @@ moving to a new major version of `rusqlite` counts as a breaking change.
 - **Breaking:** `Stats` and `ForkStats` are now `#[non_exhaustive]`: they can
   be read field by field, and cannot be built or matched in full outside the
   crate.
+- The module `page_table`, with `PageTable`, is internal. It was in the
+  documentation of 0.1.0 and 0.1.1 as if it were part of the API, and is now
+  hidden from it. It can still be called, because the tests of the repository
+  and the Python package do so, but semantic versioning no longer covers it:
+  any release may change or remove what is in it, without an entry here.
 - `Stats` has three new fields that say what the connection pool of a
   database did: `pool_opened`, `pool_reused` and `pool_discarded`.
 - `Snapshot::page_count` reads the count from the size of the database.
   It went through the walk that counts what a table holds alone, which on
   a snapshot that shares nothing visits every page. The number returned is
-  the same. `PageTable::page_count` is the same count on a table.
+  the same.
 - `Snapshot::size_bytes` is the exact length of the database in bytes, and
   `Snapshot::sqlite_page_size` the size SQLite gave its pages, read from
   the header: `None` for a database nothing was written to, and
@@ -180,8 +185,6 @@ moving to a new major version of `rusqlite` counts as a breaking change.
   and the one the other way round need not mirror each other. The new
   `DiffCoverage::same_on_connect` says whether the two go by one hook, and is
   hidden as `DiffCoverage` is. No call refuses more or answers otherwise.
-- `PageTable::changed_pages` lists the pages two tables do not share, at a
-  cost that follows what was written and not the size of the file.
 - `Error` has a new variant, `MainReplaced`. `Fork::snapshot`,
   `Fork::into_snapshot` and `Fork::fork` return it when the `main` database
   of the fork's connection was replaced, which `Connection::deserialize`

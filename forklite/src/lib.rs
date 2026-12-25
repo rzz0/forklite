@@ -66,6 +66,9 @@ mod db;
 mod deadline;
 mod diff;
 mod ffi;
+// The page tree under the VFS. Public for the tests of this repository and
+// the Python binding, and for nobody else. Not part of the stable API.
+#[doc(hidden)]
 pub mod page_table;
 mod policy;
 #[doc(hidden)]
