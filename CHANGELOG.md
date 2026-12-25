@@ -4,17 +4,24 @@ Versions follow [semantic versioning](https://semver.org). Before 1.0, a
 minor version may break the API. `rusqlite` types appear in the API, so
 moving to a new major version of `rusqlite` counts as a breaking change.
 
-## Unreleased
+## 0.2.0 (2026-12-25)
+
+**Who has to act:** whoever used 0.1.0 or 0.1.1 on a database with an FTS5
+table that has `secure-delete` set, also if another program set it before the
+import. An upgrade does not repair what those two did to it. The first item
+says how to tell and what to do. What can stop code written for 0.1 from
+compiling or from working is marked **Breaking**.
 
 - **In 0.1.0 and 0.1.1 an FTS5 table could be damaged, give wrong rows, or
   keep words that were deleted.** `apply` and `read` reuse connections, and a
   reused one could work on one branch with the settings that FTS5 had read on
   another.
 
-  *Are you affected?* Yes, if you set `secure-delete` on an FTS5 table, before
-  you branched or after, unless `pool_size` was 0. It took two branches that
-  had changed the settings of the table as often, but not in the same way, and
-  the first delete under `secure-delete` counts as a change. Then:
+  *Are you affected?* Yes, if `secure-delete` was set on an FTS5 table, by you
+  or in the file you imported, before you branched or after, unless `pool_size`
+  was 0. It took two branches that had changed the settings of the table as
+  often, but not in the same way, and the first delete under `secure-delete`
+  counts as a change. Then:
   - An `apply` that deleted or updated rows could damage the index, also with
     the `'delete'` command of external content and contentless tables.
   - A search from the last row to the first (`ORDER BY rowid DESC`,
@@ -112,7 +119,7 @@ moving to a new major version of `rusqlite` counts as a breaking change.
   quota nothing changes.
 - **Breaking:** `Stats` and `ForkStats` are now `#[non_exhaustive]`: they can
   be read field by field, and cannot be built or matched in full outside the
-  crate.
+  crate. A pattern that names their fields needs a `..` at its end.
 - The module `page_table`, with `PageTable`, is internal. It was in the
   documentation of 0.1.0 and 0.1.1 as if it were part of the API, and is now
   hidden from it. It can still be called, because the tests of the repository
@@ -120,11 +127,11 @@ moving to a new major version of `rusqlite` counts as a breaking change.
   any release may change or remove what is in it, without an entry here.
 - **Breaking:** the cargo feature `experimental` is now called
   `internal-test-variants`, and there is no alias: a manifest that names the
-  old one no longer resolves. No application should turn it on under either
-  name. It is for the tests and benchmarks of the repository, and lets options
-  and environment variables select mechanisms that are incorrect on purpose
-  and switch off the check of the SQLite version. What the README calls
-  experimental needs no feature.
+  old one no longer resolves. Take it out of yours: no application should turn
+  it on under either name. It is for the tests and benchmarks of the
+  repository, and lets options and environment variables select mechanisms
+  that are incorrect on purpose and switch off the check of the SQLite
+  version. What the README calls experimental needs no feature.
 - `Stats` has three new fields that say what the connection pool of a
   database did: `pool_opened`, `pool_reused` and `pool_discarded`.
 - `Snapshot::page_count` reads the count from the size of the database.
@@ -150,49 +157,39 @@ moving to a new major version of `rusqlite` counts as a breaking change.
   that bounds the size of the answer: it is told of each row before the row
   is copied, and can end the call. The Python package holds `diff` to
   `max_rows` and `max_bytes` with it.
-- The time of `Snapshot::diff` follows the number of tables and no longer its
-  square: SQLite is asked for the list of them once in a call and not once for
-  each. With 2,000 tables a diff took some thirty times as long. The rows of two
-  schemas are matched in one pass as well, also where a schema written to by hand
-  has thousands of rows under one name. The answers are the same.
 - An interrupt ends a `Snapshot::diff` whenever it comes, through a handle that
-  `on_connect` kept. One that came between two statements of the diff, or while
-  it compared the two schemas, was lost, and the diff went on to its answer. A
-  lack of memory and a full quota are no longer taken for a refusal there
-  either, for which a diff asks in another way. A diff that is stopped while it
-  attaches the second snapshot says `interrupted`, with the code it had, and no
-  longer that SQLite was unable to open a database. The same holds for the
-  summary, the coverage and the preview.
+  `on_connect` kept. The same holds for the summary, the coverage and the
+  preview, which are named below.
 - `Snapshot::diff` leaves no table out in silence for what its schema says. In
   an image whose schema was written to by hand a row can have the type `TABLE`,
-  which SQLite takes: that table is compared, where its differences were not in
-  the answer. A table can have two rows there, of which SQLite takes the one it
-  reads first: a diff that would have to read such a table fails with
-  `SQLITE_ERROR` and says so, where it compared by the wrong one or gave the
-  table twice. The summary, the coverage and the preview say of the first that
-  it is compared and of the second, as before, that it is `Unknown`. The same
-  error comes, in any schema, where an authorizer that `on_connect` left hides
-  the tables from their list by the answer `Ignore`; it was `Query returned no
-  rows`.
+  which SQLite takes: that table is compared. A table can have two rows there,
+  of which SQLite takes the one it reads first: a diff that would have to read
+  such a table fails with `SQLITE_ERROR` and says so. The summary, the coverage
+  and the preview say of the first that it is compared and of the second that
+  it is `Unknown`. The same error comes, in any schema, where an authorizer
+  that `on_connect` left hides the tables from their list by the answer
+  `Ignore`.
 - `Snapshot::diff_summary` counts the rows `diff` would list, table by
   table, and keeps none. It lists each table it did not compare with the
   reason, a virtual table and its shadow tables among them, and is then not
   empty. `Snapshot::diff_coverage` says which tables `diff` compares, what
   each of them is, and what no diff looks at, and reads no row of a table.
   Both are hidden from the documentation, with their types, and not part of
-  the stable API yet. `diff` answers as it did.
+  the stable API yet.
 - `Snapshot::diff_preview` gives the first rows that differ, up to a limit of
   rows for the whole and for each table and one of bytes, and says of each
   table whether it was compared to its end. It reads a table no further than it
   has to for them. A text or a blob that finds no room is cut and told as cut.
   It is hidden from the documentation, with its types, and not part of the
   stable API yet.
-- The documentation of `Snapshot::diff` says what a diff between snapshots of
-  two databases goes by: the `Options::on_connect` of the first, so that a diff
-  and the one the other way round need not mirror each other. The new
-  `DiffCoverage::same_on_connect` says whether the two go by one hook, and is
-  hidden as `DiffCoverage` is. No call refuses more or answers otherwise.
-- `Error` has a new variant, `MainReplaced`. `Fork::snapshot`,
+- A diff between snapshots of two databases goes by the `Options::on_connect`
+  of the first, so that a diff and the one the other way round need not mirror
+  each other. `DiffCoverage::same_on_connect` says whether the two go by one
+  hook, and is hidden as `DiffCoverage` is.
+- `Snapshot::mark` and `Snapshot::pages_not_shared_with` are there for the
+  Python package. Both are hidden from the documentation and not part of the
+  stable API.
+- **Breaking:** `Error` has a new variant, `MainReplaced`. `Fork::snapshot`,
   `Fork::into_snapshot` and `Fork::fork` return it when the `main` database
   of the fork's connection was replaced, which `Connection::deserialize`
   does. They used to succeed with the state the fork had before, which the
@@ -204,25 +201,24 @@ moving to a new major version of `rusqlite` counts as a breaking change.
   more when that is larger. An import takes a few percent longer. With a
   global allocator that cannot shrink a block where it is, it takes twice
   the memory, as before, and up to half as long again, measured with a
-  simulated one. It reads the file as it did, and answers the same for every
-  file.
-- `Db::import_bytes` and `Db::import_file` refuse an image shorter than its
-  header says, with `Error::InvalidImage`. Such an image used to load.
-  SQLite reads the bytes a short file does not have as zeros: with a page
-  missing the first query failed, and with a few bytes missing queries
-  returned rows that were not the ones stored.
-- A state is not made a snapshot any more when its header is missing, says WAL
-  mode, or counts more pages than there are, for nothing could open that
-  snapshot. `Fork::snapshot`, `Fork::into_snapshot` and `Fork::fork` fail with
-  `Error::InvalidImage`, whose text says what to do, and so does an `apply`
-  whose closure ended its transaction and left such a database. They used to
-  succeed, and the first read of the snapshot failed. Five things are known to
-  leave a database so: a rollback with `PRAGMA journal_mode=OFF` where nothing
-  was written before; a commit that a page quota refused part way, in the same
-  mode; in an image whose header had a wrong count that SQLite did not go by, a
-  `ROLLBACK TO` the savepoint that began the transaction, after which SQLite
-  goes by it; `PRAGMA journal_mode=WAL` in the exclusive locking mode; and the
-  backup API with a source in WAL mode. A program that only exported the
+  simulated one.
+- **Breaking:** `Db::import_bytes` and `Db::import_file` refuse an image
+  shorter than its header says, with `Error::InvalidImage`. Such an image used
+  to load. SQLite reads the bytes a short file does not have as zeros: with a
+  page missing the first query failed, and with a few bytes missing queries
+  returned rows that were not the ones stored. Copy the database again, whole.
+- **Breaking:** a state is not made a snapshot any more when its header is
+  missing, says WAL mode, or counts more pages than there are, for nothing could
+  open that snapshot. `Fork::snapshot`, `Fork::into_snapshot` and `Fork::fork`
+  fail with `Error::InvalidImage`, whose text says what to do, and so does an
+  `apply` whose closure ended its transaction and left such a database. They
+  used to succeed, and the first read of the snapshot failed. Five things are
+  known to leave a database so: a rollback with `PRAGMA journal_mode=OFF` where
+  nothing was written before; a commit that a page quota refused part way, in
+  the same mode; in an image whose header had a wrong count that SQLite did not
+  go by, a `ROLLBACK TO` the savepoint that began the transaction, after which
+  SQLite goes by it; `PRAGMA journal_mode=WAL` in the exclusive locking mode;
+  and the backup API with a source in WAL mode. A program that only exported the
   snapshot of such a copy, for stock SQLite to read, has to take the source out
   of WAL mode first. Other damage that a missing journal does is still not
   noticed: see `Fork::snapshot`.
@@ -236,9 +232,6 @@ moving to a new major version of `rusqlite` counts as a breaking change.
   the export is the image as it was, byte for byte.
 - If the end of such an image was cut off and was not zeros, nothing says so:
   see `Db::import_bytes`.
-- With pages larger than 4 KiB and a page quota, a commit that was refused on
-  such an image could not be rolled back, and a closure that went on after it
-  got a damaged snapshot. It is rolled back now.
 - `Snapshot::export_file` copies the database to the file 256 KiB at a time.
   It built the whole image in memory and then wrote it, so an export took as
   much memory again as the database has. The file is the same.
