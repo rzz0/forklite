@@ -802,8 +802,9 @@ run alternately:
 ## Measured from Python: tests, diffs, states and memory
 
 Recorded on 2026-12-25 in `bench/results/python/`: 12 logical processors, 32 GiB of
-memory, Windows 11, Python 3.14.6 with its SQLite 3.50.4, and a wheel of 0.1.1 built
-from the repository, with SQLite 3.55.0. Each record begins with these, with what
+memory, Windows 11, Python 3.14.6 with its SQLite 3.50.4, and a wheel built from the
+repository on the way from 0.1.1 to 0.2.0, with SQLite 3.55.0. Its name says 0.1.1,
+which was never a release of the package. Each record begins with these, with what
 else was running, and with the commit of the library. That of the processes has the
 memory that was free in the place of what the computer has, and not the commit of
 the scripts, which is that of the others.
