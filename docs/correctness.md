@@ -456,5 +456,6 @@ set a limit that the reload itself meets.
 - `ATTACH`, shared-cache mode, WAL mode and `sqlite3_deserialize`
   were not part of the matrix. The library refuses to pool a connection with an
   attached database and does not use WAL.
-- On macOS only the default suite ran (in CI), not the variant matrix.
+- On macOS the matrix is compared with its record by the workflow `weekly`
+  alone; the raw output in `bench/results/` is from Windows and Linux.
 - `changes()` and `total_changes()` are not reset on reuse and were not tested.
