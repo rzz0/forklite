@@ -93,8 +93,10 @@ pub fn step(root: &Path, step: &Step, log: &Path) -> Exit {
             Action::TrunkBuild => sqlite::trunk_build(root, &mut log, until),
             Action::WithTrunk { argv } => sqlite::with_trunk(root, argv, &mut log, until),
             Action::NewSeeds { argv } => sqlite::new_seeds(root, argv, &mut log, until),
-            Action::NewVenv => python::new_venv(root, &mut log, until),
-            Action::InVenv { argv, env } => python::in_venv(root, argv, env, &mut log, until),
+            Action::NewVenv { venv } => python::new_venv(root, *venv, &mut log, until),
+            Action::InVenv { venv, argv, env } => {
+                python::in_venv(root, *venv, argv, env, &mut log, until)
+            }
         },
         Err(e) => return Exit::NotRun(format!("cannot create the log: {e}")),
     };

@@ -61,7 +61,10 @@ version `xtask/src/steps.rs` names. To work on the bindings by hand,
 
 The same command runs on Linux x86-64 and arm64, Windows x86-64 and macOS
 arm64 every week, and on the first three for a pull request that changes
-what a wheel is built from (`.github/workflows/wheels.yml`). Each wheel that
+what a wheel is built from (`.github/workflows/wheels.yml`). One wheel serves
+every Python from 3.11 on, so each job then installs the wheel it built on
+Python 3.11 and runs the tests again (`just python-oldest`, which needs that
+version to be the Python of the machine). Each wheel that
 passed its tests is kept as an artifact of the run. Nothing is published,
 and no merge waits for any of these jobs. The macOS one runs every week and
 when the workflow is started by hand, and not for a pull request: when no

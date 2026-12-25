@@ -87,6 +87,13 @@ selftest:
 python:
     cargo xtask python
 
+# The wheel that `just python` built, installed on the oldest Python the
+# package declares and tested there. That one has to be the Python of the
+# machine (`python3`, on Windows `python`); another is refused. A step of
+# wheels.yml in CI.
+python-oldest:
+    cargo xtask python-oldest
+
 # The timing claims as ratios measured in one run, each against its threshold
 # in bench/gate.toml. Builds the benchmarks in release mode and generates two
 # datasets under data/ the first time. Not part of verify: a shared machine

@@ -50,6 +50,9 @@ usage: cargo xtask <command>
   python          the Python package: lints, the wheel built, installed in a
                   new virtual environment and tested there (needs a Python
                   from 3.11 on, and the network)
+  python-oldest   the wheel `python` built, installed on the oldest Python the
+                  package declares and tested there (that one has to be the
+                  Python of the machine; needs the network)
   guard-bash      the hook that reads a shell command before an agent runs it
   stop-hook       the hook that verifies a changed tree when an agent ends its turn
   guard-pr        the protected paths a branch touches, and whose its commits are
@@ -83,6 +86,7 @@ fn parse(args: &[&str]) -> Option<(Mode, bool)> {
         ["sqlite-trunk"] => Some((Mode::TrunkSqlite, false)),
         ["seeds"] => Some((Mode::Seeds, false)),
         ["python"] => Some((Mode::Python, false)),
+        ["python-oldest"] => Some((Mode::PythonOldest, false)),
         _ => None,
     }
 }
@@ -447,7 +451,7 @@ mod tests {
 
     #[test]
     fn every_mode_has_a_command_and_nothing_else_parses() {
-        let commands: [&[&str]; 14] = [
+        let commands: [&[&str]; 15] = [
             &["verify"],
             &["verify", "--full"],
             &["evidence"],
@@ -462,6 +466,7 @@ mod tests {
             &["sqlite-trunk"],
             &["seeds"],
             &["python"],
+            &["python-oldest"],
         ];
         let reached: Vec<Mode> = commands.iter().map(|args| parse(args).unwrap().0).collect();
         for mode in Mode::ALL {
@@ -682,6 +687,72 @@ mod tests {
         let events = wheels.split_once("\njobs:\n").unwrap().0;
         assert!(events.contains("\n  schedule:\n"), "the weekly run builds the four wheels");
         assert!(events.contains("\n  workflow_dispatch:\n"), "and so does a run by hand");
+    }
+
+    /// The steps of a job in their order: what each uses, or the one line it
+    /// runs. A step that runs several lines is `|`.
+    fn steps_of(job: &str) -> Vec<&str> {
+        job.lines()
+            .map(|line| line.trim().trim_start_matches("- "))
+            .filter_map(|line| line.strip_prefix("uses: ").or_else(|| line.strip_prefix("run: ")))
+            .collect()
+    }
+
+    /// Where the first step of `steps` that starts with `what` is.
+    fn first(steps: &[&str], what: &str) -> usize {
+        let found = steps.iter().position(|step| step.starts_with(what));
+        found.unwrap_or_else(|| panic!("no step `{what}` in {steps:?}"))
+    }
+
+    /// The wheel is built once and says that it serves every Python from the
+    /// oldest one declared on. While the tests ran on the Python of the
+    /// runner alone, nothing had tried it on the oldest.
+    #[test]
+    fn each_wheel_is_tested_on_the_oldest_python_before_it_is_kept() {
+        let wheels = github_file("workflows/wheels.yml");
+        let (job, _) = jobs_of(&wheels);
+        let steps = steps_of(job);
+        // Built with the Python of the runner, and only then the other one is
+        // put on the PATH.
+        let built = steps.iter().position(|step| *step == "cargo xtask python").unwrap();
+        let other = first(&steps, "actions/setup-python@");
+        let oldest = first(&steps, "cargo xtask python-oldest");
+        let kept = first(&steps, "actions/upload-artifact@");
+        assert!(built < other && other < oldest && oldest < kept, "{steps:?}");
+
+        let manifest = concat!(env!("CARGO_MANIFEST_DIR"), "/../python/pyproject.toml");
+        let manifest = fs::read_to_string(manifest).unwrap();
+        let declared = python::oldest_declared(&manifest).expect("a `requires-python` line");
+        assert!(
+            job.contains(&format!("\n          python-version: \"{declared}\"\n")),
+            "the workflow must ask for {declared}, the oldest Python the package declares"
+        );
+    }
+
+    /// What a workflow runs from outside the repository: actions of GitHub
+    /// itself, each at a commit. A tag can be moved to another commit, so the
+    /// version is a comment for a person and not what is run.
+    #[test]
+    fn every_action_is_of_github_and_held_to_a_commit() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../.github/workflows");
+        let mut used = 0;
+        for entry in fs::read_dir(dir).unwrap() {
+            let name = entry.unwrap().file_name().into_string().unwrap();
+            let workflow = github_file(&format!("workflows/{name}"));
+            let lines = workflow.lines().map(|line| line.trim().trim_start_matches("- "));
+            for action in lines.filter_map(|line| line.strip_prefix("uses: ")) {
+                let (what, version) = action.split_once(" # ").unwrap_or((action, ""));
+                let (of, commit) = what.split_once('@').unwrap_or((what, ""));
+                assert!(of.starts_with("actions/"), "{name}: `{of}` is not GitHub's own");
+                assert!(
+                    commit.len() == 40 && commit.chars().all(|c| c.is_ascii_hexdigit()),
+                    "{name}: `{action}` is not held to a commit"
+                );
+                assert!(version.starts_with('v'), "{name}: `{action}` does not say its version");
+                used += 1;
+            }
+        }
+        assert!(used >= 10, "found only {used} actions");
     }
 
     /// The library's tests run on macOS every week and by hand. For a pull
