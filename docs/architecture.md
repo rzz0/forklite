@@ -20,7 +20,9 @@ flowchart TD
 
 `forklite/src/page_table.rs`. A radix tree with 32 slots per node, keyed by
 page number, with 4 KiB pages at the leaves. Every node and page is behind a
-reference-counted pointer.
+reference-counted pointer. The module is internal: it is public only for the
+tests of this repository and the Python binding, hidden from the documentation
+and not part of the stable API.
 
 - Cloning a table clones one pointer. That is the fork and the snapshot.
 - Reading a page follows one pointer per level.
@@ -28,14 +30,13 @@ reference-counted pointer.
   those still shared with another table (`Arc::make_mut`). Everything else
   stays shared.
 - Dropping a table frees what only it owned.
-- A version can be marked (`PageTable::mark`, not part of the stable API). Two
-  marks are equal exactly where `PageTable::ptr_eq` is true of the tables they
-  were made of, and that stays so when those are gone. A mark is a weak
-  reference to the root and the size. It keeps no page and no node, only the
-  memory the root was in, 272 bytes on a 64-bit system, so that no later root
-  has that address. The one holder of a root that was marked cannot write to it
-  where it is: `Arc::make_mut` moves that node first, once for each version
-  that was marked.
+- A version can be marked (`PageTable::mark`). Two marks are equal exactly
+  where `PageTable::ptr_eq` is true of the tables they were made of, and that
+  stays so when those are gone. A mark is a weak reference to the root and the
+  size. It keeps no page and no node, only the memory the root was in, 272
+  bytes on a 64-bit system, so that no later root has that address. The one
+  holder of a root that was marked cannot write to it where it is:
+  `Arc::make_mut` moves that node first, once for each version that was marked.
 - Two tables can be asked which pages they do not share
   (`PageTable::changed_pages`). The walk compares pointers and does not look
   into a subtree both tables hold, so it costs what was written since the

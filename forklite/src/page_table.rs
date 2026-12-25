@@ -4,6 +4,13 @@
 //! and the granule that are still shared with another table. The tree is
 //! always complete for its own table, so read cost does not depend on how
 //! many times a table was cloned.
+//!
+//! This module is internal. It is public only so that the tests of this
+//! repository and the Python binding can reach it, it is hidden from the
+//! documentation, and the version number of the crate promises nothing about
+//! it: any release may change or remove what is here.
+//!
+//! Not part of the stable API.
 
 use crate::probe;
 use std::convert::Infallible;
