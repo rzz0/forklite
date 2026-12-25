@@ -1750,25 +1750,26 @@ alone, to spare the disk.
 A test says which rows changed and that no other did. What `forklite.testing` takes for
 that is the diff, the coverage of the diff, and its own work for each row that is named.
 10 MB in ten tables, the middle pair of the [diffs](#a-diff), with the rows that changed
-in one table. The two states are there before the clock starts, on every side. p50:
+in one table. The two states are there before the clock starts, on every side. p50.
+The record is that of `bench/results/python/changes/`:
 
 | | 1 row | 10 rows | 100 rows | 1,000 rows |
 |---|---|---|---|---|
-| `Snapshot.diff` alone | 26.9 ms | 26.7 ms | 26.7 ms | 27.4 ms |
-| `Snapshot.diff_preview`, with its default limits | 39.0 ms | 40.7 ms | 36.2 ms | 35.3 ms |
-| `Snapshot.diff_coverage` alone | 991 µs | 991 µs | 996 µs | 997 µs |
+| `Snapshot.diff` alone | 26.6 ms | 26.1 ms | 26.1 ms | 26.6 ms |
+| `Snapshot.diff_preview`, with its default limits | 38.6 ms | 40.3 ms | 36.0 ms | 34.9 ms |
+| `Snapshot.diff_coverage` alone | 1.00 ms | 1.00 ms | 1.01 ms | 1.01 ms |
 | **The check holds** | | | | |
-| `Changes`, each row named, and `no_other` | 27.0 ms | 27.4 ms | 37.6 ms | 951 ms |
-| `Snapshot.diff`, its rows compared by hand | 26.6 ms | 26.7 ms | 26.9 ms | 27.5 ms |
-| Stock, a `FULL JOIN` of each table | 17.8 ms | 17.9 ms | 17.9 ms | 18.8 ms |
-| Stock, `EXCEPT` both ways | 55.9 ms | 55.8 ms | 56.0 ms | 56.9 ms |
-| Stock, the rows read, and `total_changes` | 3.20 µs | 19.5 µs | 184 µs | 1.85 ms |
+| `Changes`, each row named, and `no_other` | 27.1 ms | 27.4 ms | 28.9 ms | 43.1 ms |
+| `Snapshot.diff`, its rows compared by hand | 26.1 ms | 26.0 ms | 26.2 ms | 26.8 ms |
+| Stock, a `FULL JOIN` of each table | 17.6 ms | 17.6 ms | 17.8 ms | 18.5 ms |
+| Stock, `EXCEPT` both ways | 56.7 ms | 57.6 ms | 55.9 ms | 56.9 ms |
+| Stock, the rows read, and `total_changes` | 3.20 µs | 19.9 µs | 189 µs | 1.85 ms |
 | **One row is not named, and it fails** | | | | |
-| `Changes` | 27.0 ms | 27.3 ms | 38.4 ms | 951 ms |
-| `Snapshot.diff`, by hand | 26.6 ms | 26.8 ms | 26.9 ms | 28.8 ms |
-| Stock, a `FULL JOIN` | 17.8 ms | 17.9 ms | 18.3 ms | 20.1 ms |
-| Stock, `EXCEPT` | 55.9 ms | 55.6 ms | 56.0 ms | 58.0 ms |
-| Stock, `total_changes` | 1.70 µs | 18.0 µs | 183 µs | 1.85 ms |
+| `Changes` | 27.2 ms | 27.4 ms | 29.3 ms | 42.9 ms |
+| `Snapshot.diff`, by hand | 26.7 ms | 26.2 ms | 26.3 ms | 28.3 ms |
+| Stock, a `FULL JOIN` | 17.6 ms | 17.6 ms | 17.9 ms | 19.7 ms |
+| Stock, `EXCEPT` | 57.5 ms | 57.9 ms | 57.6 ms | 59.9 ms |
+| Stock, `total_changes` | 1.70 µs | 18.4 µs | 187 µs | 1.86 ms |
 
 - **`total_changes` reads no table, and is not the same check.** It is SQLite's count of
   the rows a connection wrote. It needs the connection the code ran on, and says neither
@@ -1783,11 +1784,11 @@ in one table. The two states are there before the clock starts, on every side. p
   has to fail; with 1,000 rows, on 100 of them. That each timed call holds or fails as it
   should is checked at every number of rows. The time of one that fails has the making of
   its message in it.
-- **The figures of `Changes` are from before its search was changed.** It looked for each
-  row it was told of among all that changed: for n rows, each named by its key and with one
-  new value, that is n² + 3n comparisons. Up to 10 rows that is little beside the diff, at
-  100 it adds 40%, and with 1,000 rows the check took 35 times as long as the diff alone.
-  It now looks a row up by its content. The figures have not been taken again since.
+- **`Changes` adds 5% to the diff at 10 rows, 11% at 100 and 62% at 1,000.** It looks each
+  row up by its content, so its own work grows with the rows that are named and not with
+  their square. In `bench/results/python/expectations.txt`, the record before this one, it
+  compared each row it was told of with all that changed: 37.6 ms with 100 rows, and 951 ms
+  with 1,000.
 - **The `FULL JOIN` is the faster comparison**: at each number of rows it takes
   about two thirds of the time of `Snapshot.diff`. `EXCEPT` takes twice as long as
   the diff.
@@ -1994,6 +1995,7 @@ The recorded files:
 | `bench/results/environment.txt`, `build_info.txt` | machine, toolchain, compile options |
 | `bench/results/linux/` | the same raw files for the Linux run |
 | `bench/results/python/` | what was measured from Python: one record for each part |
+| `bench/results/python/changes/` | the part on expectations again, after the search of `Changes` was changed |
 | `docs/figures/` | generated figures |
 
 The Windows files `run1.txt` to `run3.txt` were recorded before the harness
