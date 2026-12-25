@@ -1,8 +1,10 @@
 # Benchmarks
 
 Measured on 2026-12-20 on one computer (AMD Ryzen 5 5600X, 32 GB), under
-Windows 11 and again under Linux. The tables are the Windows run unless they
-say otherwise; ["The same matrix on Linux"](#the-same-matrix-on-linux)
+Windows 11 and again under Linux, but for the section
+[measured from Python](#measured-from-python-tests-diffs-and-states),
+whose records have their own date and version. The tables are the Windows run unless
+they say otherwise; ["The same matrix on Linux"](#the-same-matrix-on-linux)
 compares the two. Absolute figures will not transfer to another machine.
 What the README calls a *step* is an *expansion* here, and throughput is in
 nodes (expansions) per second.
@@ -17,20 +19,24 @@ Contents:
   [schema load](#schema-load), [when the schema changes](#when-the-schema-changes),
   [resetting state between tests](#resetting-state-between-tests),
   [work outside the database](#when-the-work-outside-the-database-dominates).
+- From Python: [tests, diffs and states](#measured-from-python-tests-diffs-and-states).
 - [Comparison with another implementation](#comparison-with-vfsmvcc-of-ncrucesgo-sqlite3),
   [what was not measured](#what-was-not-measured), [reproducing](#reproducing).
 
 ## Method
 
+This is the method of the sections measured in Rust. The section measured from
+Python has its own.
+
 - AMD Ryzen 5 5600X (6 cores, 12 threads), 32 GB RAM, Windows 11 build
   26300. rustc 1.100.1, MSVC target, release profile with thin LTO.
   `rusqlite` 0.44.0 with bundled SQLite 3.55.0.
-- Every number on this page was recorded with the library as of 0.1.1, whose
+- Every number of those sections was recorded with the library as of 0.1.1, whose
   default purged the page cache with a forged change-counter read. The
-  default is now SQLite's `SQLITE_FCNTL_RESET_CACHE`. Where this page says
+  default is now SQLite's `SQLITE_FCNTL_RESET_CACHE`. Where they say
   "forklite" or "library default" it means the former; the rows "forklite,
   fcntl" in the [peer comparison](#comparison-with-vfsmvcc-of-ncrucesgo-sqlite3)
-  measure the latter. Nothing on this page was measured again after the
+  measure the latter. Nothing in them was measured again after the
   change.
 - `bench/run_matrix.sh` ran the whole matrix three times. Every number
   below is the median of the three passes, with `[min .. max]` where the
@@ -793,13 +799,304 @@ run alternately:
 - Versions: `go-sqlite3` v0.39.0, Go 1.26.7; SQLite 3.55.0 on the forklite
   side and inside the peer (`bench/results/build_info.txt`, with the compile options of both builds).
 
+## Measured from Python: tests, diffs and states
+
+**No figure is recorded yet.** This section says what is measured and how. A
+cell with `…` waits for the run, and one with words is as it will stay. Each
+record begins with its date, the number of logical processors, the memory, the
+system, what else was running, the wheel and the two versions of SQLite.
+
+The rest of this page was measured in Rust. The scripts of `bench/python/`
+measure from Python, on a release wheel, with Python's own `sqlite3` as the other
+side. They have three parts, each with a record of its own: what one test costs
+for each way of giving it its state, what `Snapshot.diff` costs, and how many
+states a second can be made.
+
+### The ways a test gets its state
+
+Each is written as someone who uses it well would write it. Two ways are set
+side by side only where both hold the same thing.
+
+| Way | Holds when a test commits | Several states at once | A second connection, opened before the commit, sees it |
+|---|---|---|---|
+| Stock, one connection in memory, `BEGIN` and `ROLLBACK` | no | no | no |
+| Stock, the same, with the transaction of the test as a `SAVEPOINT` in it | yes, by the call | no | no |
+| Stock, `deserialize` of the image for each test | yes | yes, a copy each | no |
+| Stock, the backup API from a connection kept as a template | yes | yes, a copy each | yes, if the copy is a named database in memory (`vfs=memdb`) |
+| Stock, a copy of a template file | yes | yes, a copy each | yes |
+| Stock, the schema and the rows written again | yes | yes, a copy each | yes, as with the backup |
+| forklite, a `Fork` for each test | yes | yes | no: a fork of the fork is another database |
+| forklite, a pooled transaction for each test, under `"trusted"` | yes, by the call | yes | no |
+| forklite, an `Episode` for each test | yes, by the call | yes | no |
+| Stock, a cloning copy of a template file | not run: NTFS has none | | |
+| forkdb, a branch for each test | not run: not installed | | |
+| Offshoot, a branch for each test | not run: not installed | | |
+
+- "By the call" means that the SQL of the test cannot say `BEGIN` or `COMMIT`.
+  With savepoints the transaction of the test is `SAVEPOINT`, its statements and
+  `RELEASE`, inside a transaction that is rolled back after the test: the recipe
+  of many test suites. On the pooled ways of forklite a commit is the end of a
+  call, and a write committed twice is two calls.
+- An episode has the deadline and the page quota of `Environment.load`, and the
+  policy `"dml"`. For the test that changes the schema it has `"dml_ddl"`.
+- Foreign keys are enforced on every way. The stock connections turn them on.
+- The copy of a file is made by `shutil.copy2`, and opened with
+  `synchronous=OFF` and `journal_mode=MEMORY`, as nobody keeps it.
+- The rows that are written again wait as Python objects, whose making is not in
+  the time, and the foreign keys are turned on after them.
+
+### How the time is taken
+
+- **One test** is its state made, the test run, and what it made let go, timed as
+  one with `time.perf_counter_ns` in a loop. There is no pytest in it.
+- **Before anything is measured a checker runs the same tests on every way**, at
+  every run, on a base of 1 MB. By a dump of the schema and of every row, each
+  test has to find the base, and to leave what the same statements leave on a
+  fresh copy of the file. What it reads has to be the same too, and a row without
+  its parent has to be refused. `bench/python/test_checker.py` plants ways that
+  leak, that commit nothing, that forget to release a savepoint, that lose a row,
+  that leave the foreign keys off, or that give a fork of the fork as a second
+  connection, and each is caught. Around each timed cell the schema, the number of
+  rows and the sums of the columns the tests write are compared with those of the
+  file, on the base that was timed, and after the last test the answer of one more
+  is compared with that of its twin.
+- A way that cannot run a test is marked "cannot" and is not timed on it.
+- **The bases** are made again at every run from a fixed seed: tables of equal
+  length with an integer key, two secondary indexes, a foreign key and a text.
+  The record has the digest of each. Another version of SQLite can write the same
+  rows as other bytes.
+- **Counts.** 10,000 tests to a cell where 1,000 take under a second, and else
+  1,000. Where those would take over 90 seconds it is 100, and where 100 would the
+  cell is marked as not run, with what one test took.
+- **Rounds.** Three, with the cells in an order that a seed shuffles. A figure is
+  the median of the rounds, with `[least .. most]`. Nothing is removed as an
+  outlier, and a difference under about 15% is not called one.
+- Each record says what share of the processors was in use before each round, and
+  what other processes used during it. It has the commit of the scripts and that
+  of the library in the wheel.
+- Python's collector of cycles is off while a cell is timed, as in `timeit`.
+
+### One test
+
+p50 of one test, with p99 in parentheses. 20 tables, rows of about 200 bytes.
+
+**By size**, for a test that reads 100 rows and for one that writes 20 rows in one
+transaction and commits it:
+
+| Way | Read, 1 MB | 10 MB | 100 MB | 1 GB | Commit, 1 MB | 10 MB | 100 MB | 1 GB |
+|---|---|---|---|---|---|---|---|---|
+| Stock, `BEGIN` and `ROLLBACK` | … | … | … | … | cannot | cannot | cannot | cannot |
+| Stock, the same, commits as savepoints | … | … | … | … | … | … | … | … |
+| Stock, `deserialize` | … | … | … | … | … | … | … | … |
+| Stock, backup from a template | … | … | … | … | … | … | … | … |
+| Stock, copy of a file | … | … | … | … | … | … | … | … |
+| Stock, schema and rows written again | … | … | … | not run | … | … | … | not run |
+| forklite, a fork | … | … | … | … | … | … | … | … |
+| forklite, a pooled transaction | … | … | … | … | … | … | … | … |
+| forklite, an episode | … | … | … | … | … | … | … | … |
+
+**By schema**, at 100 MB:
+
+| Way | Read, 20 tables | Read, 200 tables | Commit, 20 tables | Commit, 200 tables |
+|---|---|---|---|---|
+| Stock, `BEGIN` and `ROLLBACK` | … | … | cannot | cannot |
+| Stock, the same, commits as savepoints | … | … | … | … |
+| Stock, `deserialize` | … | … | … | … |
+| Stock, backup from a template | … | … | … | … |
+| Stock, copy of a file | … | … | … | … |
+| Stock, schema and rows written again | … | … | … | … |
+| forklite, a fork | … | … | … | … |
+| forklite, a pooled transaction | … | … | … | … |
+| forklite, an episode | … | … | … | … |
+
+**By what the test does**, at 100 MB with 20 tables. "Write" is the write of 20
+rows with no commit by the test, "schema" is a column added and written in 20 rows,
+and in "second connection" the test opens another connection, commits on the first
+and reads on the other:
+
+| Way | Nothing | Write | Commit | Commit twice | Schema | Second connection |
+|---|---|---|---|---|---|---|
+| Stock, `BEGIN` and `ROLLBACK` | … | … | cannot | cannot | … | cannot |
+| Stock, the same, commits as savepoints | … | … | … | … | … | cannot |
+| Stock, `deserialize` | … | … | … | … | … | cannot |
+| Stock, backup from a template | … | … | … | … | … | … |
+| Stock, copy of a file | … | … | … | … | … | … |
+| Stock, schema and rows written again | not run | not run | … | not run | not run | not run |
+| forklite, a fork | … | … | … | … | … | cannot |
+| forklite, a pooled transaction | … | … | … | … | … | cannot |
+| forklite, an episode | … | … | … | … | … | cannot |
+
+- **"Nothing" is not the same work on each way.** Opening a fork opens a
+  connection and reads the schema. `deserialize` copies the image and reads nothing
+  of it, so the schema is read by the first statement of a test, and is in every
+  column but this one. An episode does nothing at all until its first statement.
+- **"Write" is committed on an episode**, where each statement is a transaction, as
+  it is on a connection in autocommit: `deserialize`, the backup, the copy of a file
+  and a fork. It stays open, and is rolled back, on the two ways with `ROLLBACK` and
+  on the pooled transaction.
+
+**One connection kept for all tests**, `BEGIN` and `ROLLBACK`, on each side. This is
+no way to use forklite. It is here because a cell above holds more than the cost
+of a fork, and this is what the two sides cost with none:
+
+| Base | Read, `sqlite3` | `sqlite3`, 16 statements | One `Fork` | Write, `sqlite3` | `sqlite3`, 16 statements | One `Fork` |
+|---|---|---|---|---|---|---|
+| 1 MB, 20 tables | … | … | … | … | … | … |
+| 10 MB, 20 tables | … | … | … | … | … | … |
+| 100 MB, 20 tables | … | … | … | … | … | … |
+| 100 MB, 200 tables | … | … | … | … | … | … |
+| 1 GB, 20 tables | … | … | … | … | … | … |
+
+Between the first column and the third several things differ, and the table tells
+one of them apart from the rest:
+
+- **The statements kept compiled**: 128 on a connection of Python's `sqlite3`, 16
+  on one of forklite. The column in the middle is stock SQLite with 16. A test takes
+  its table at random, and a read is one text for each table and a write two. So at
+  20 tables `sqlite3` keeps all of them. `BEGIN` and `ROLLBACK` take two of the 16
+  places, so forklite keeps about 14 of the 20 for a read, and for a write compiles
+  most of the 40 again. At 200 tables neither keeps more than a
+  part. The same 16 hold for the pooled transaction and the episode in the tables
+  above.
+- **What holds the pages**: SQLite's own database in memory, against forklite's file
+  system and its tree of pages.
+- **The page cache**: 256 pages in front of that tree. In a database in memory the
+  cache of SQLite is the database.
+- **The build of SQLite and the binding.**
+
+### A diff
+
+From Python a diff is one call, so what is timed is the whole call. Its parts are
+told by moving one thing at a time from one middle pair: 10 MB in ten tables, rows
+of about 200 bytes, three rows changed in one table. Beside each pair:
+
+- `SELECT name, pageno FROM dbstat` on a `Fork` of the first snapshot, which says
+  which table owns each page. Opening the fork is not in the time.
+- A `Fork` opened and closed, because a diff opens a connection and reads the
+  schema too.
+- The same comparison in Python's `sqlite3`, with the three queries a diff runs on
+  a table and a clock around each table. Its connection holds both images and
+  stays open.
+
+p50 of one call:
+
+| Pair | `Snapshot.diff` | `dbstat` | Fork opened | Stock, all tables | Of which tables that did not change |
+|---|---|---|---|---|---|
+| The middle pair | … | … | … | … | … |
+| 1 MB | … | … | … | … | … |
+| 100 MB | … | … | … | … | … |
+| 1 table | … | … | … | … | none |
+| 100 tables | … | … | … | … | … |
+| 1,000 tables, which are 12 MiB: each is three pages at least | … | … | … | … | … |
+| Three rows in each of 3 tables | … | as the middle | as the middle | … | … |
+| Three rows in each of all 10 | … | as the middle | as the middle | … | none |
+| One row in a hundred of the table | … | as the middle | as the middle | … | … |
+| As many rows as one in a hundred of the base, in one table | … | as the middle | as the middle | … | … |
+| Rows of 20 characters | … | … | … | … | … |
+| Rows of 1,000 | … | … | … | … | … |
+| Rows of 3,000 | … | … | … | … | … |
+| Rows of 10,000, longer than a page | … | … | … | … | … |
+| Every page shared | … | as the middle | as the middle | … | all |
+| One page written, and written back | … | as the middle | as the middle | … | all |
+
+### States a second
+
+A tree of three levels of four children, 84 states, from one base. Each state is
+one transaction of 5 reads and 2 updates of one row, on eight rows of one table, so
+that a state often reads what those above it wrote. What a search reads has to add
+up to what a model with no database in it says, for each search that is timed. On
+several threads each searches the whole tree, and the figure is what all did
+together.
+
+**Depth first.** Only the states above the one that is searched have to be there:
+
+| | 10 MB, 1 thread | 12 threads | 100 MB, 1 thread | 12 threads | 1 GB, 1 thread | 12 threads |
+|---|---|---|---|---|---|---|
+| Stock, savepoints on one connection | … | … | … | … | … | not run: 12 copies of the base |
+| Stock, a copy of the image for each state | … | … | … | … | … | not run: 48 copies at one time |
+| forklite, a `Fork` for each state | … | … | … | … | … | … |
+| forklite, a pooled transaction for each | … | … | … | … | … | … |
+
+**Breadth first, with every state kept to the end**, as a search does that goes back
+to the best state it has seen. One arm keeps the decisions that lead to each in its
+place:
+
+| | 10 MB, 1 thread | 12 threads | 100 MB, 1 thread | 12 threads | 1 GB, 1 thread | 12 threads |
+|---|---|---|---|---|---|---|
+| Stock, savepoints on one connection | cannot | cannot | cannot | cannot | cannot | cannot |
+| Stock, the decisions kept and no state alive | … | … | … | … | … | not run: 12 copies of the base |
+| Stock, a copy of the image for each state | … | not run | … | not run | not run | not run |
+| forklite, a `Fork` for each state | … | … | … | … | … | … |
+| forklite, a pooled transaction for each | … | … | … | … | … | … |
+
+- **Savepoints hold one line of states**: the one the connection is at and those it
+  came from. To go to another branch is to roll the first back, and it is gone. That
+  is all a depth-first search asks. It rules out a frontier, two states compared side
+  by side, and a state handed to another thread; nothing is committed either.
+- **Decisions kept are no states kept.** That arm is
+  [replay](#keeping-decisions-instead-of-states) on one connection: it keeps the
+  steps that lead to each state, and to go to one it rolls back to what the two
+  share and writes the rest again. Every state can be had again and one is alive at a
+  time. So it can keep a frontier, and what it rules out is two states alive side by
+  side, and a state handed to another thread. A tree this shallow favours it:
+  at most two steps are written again, and none for a child of the same parent. The
+  deeper searches of that section repeat 6 to 15.
+- **On several threads each has a connection of its own**, with a copy of the base of
+  its own. The forks of forklite share one.
+- A `Fork` opens a connection for each state. A pooled transaction does not, and is
+  the better way where the search needs no connection of its own.
+- Copies that would take more than 9 GiB together are not run, nor those that do not
+  fit in the memory that is free with 1 GiB left over.
+
+**A fork, and an episode:**
+
+| | 10 MB, 1 thread | 12 threads | 100 MB, 1 thread | 12 threads | 1 GB, 1 thread | 12 threads |
+|---|---|---|---|---|---|---|
+| Forks opened and closed, a second | … | … | … | … | … | … |
+| `branch()` of an episode and one read on it, a second | … | … | … | … | … | … |
+
+**`branch()` and `rewind()` alone make no state.** They move a reference to a snapshot
+that is there, so these are calls of Python a second and stand in no comparison:
+
+| | 10 MB, 1 thread | 12 threads | 100 MB, 1 thread | 12 threads | 1 GB, 1 thread | 12 threads |
+|---|---|---|---|---|---|---|
+| `branch()` | … | … | … | … | … | … |
+| `rewind()` | … | … | … | … | … | … |
+
+### What this section does not cover
+
+- **A suite.** pytest, its fixtures and what it costs with nothing in the tests
+  are not in these figures.
+- **One computer, under Windows.** The copy of a file has in it what the file
+  system and a virus scanner do to a new file. Nothing is read on macOS.
+- **A cloning copy, forkdb and Offshoot** were not run.
+- **The loading of the base** is before the clock where a test or a state is timed.
+- **Few statements, all short.** The tests are a handful of statements on the tables
+  of the base, and no test runs a long query. How many of them a connection still has
+  compiled is said above, and is another number in a suite with other SQL.
+- **What of the gap between the two sides is the storage, the page cache, the
+  binding or the build** is not told apart. The statements kept are, for one read
+  and one write.
+- **At 1 GB a copy has 100 tests** and not 1,000, so its p99 is the second longest
+  of a hundred. So has the way that writes the rows again at 100 MB, and there it
+  has only the read and the commit, to keep the run short. At 1 GB it is
+  not run: its rows would wait as millions of Python objects.
+- **What a diff spends inside.** The sweeps tell its parts, and no clock does. The
+  comparison in stock SQLite is on another build and keeps its connection.
+- **The tree is small.** 84 states of one shape say nothing of what thousands of
+  states hold. The searches [above](#tree-search) are larger, in Rust.
+- **The checker** dumps whole databases on the base of 1 MB alone.
+- **Memory.** Nothing here says what a way holds.
+
 ## What was not measured
 
-- The computer was a desktop with other applications open during every run.
+- In the sections measured in Rust the computer was a desktop with other
+  applications open during every run. A record from Python says what was running.
 - Linux was measured in a container on the same computer, not on a
   separate machine or a server. On macOS only the test suite ran (in CI);
   nothing was measured there.
-- Memory is allocator accounting, not process resident size.
+- In the sections measured in Rust memory is allocator accounting, not process
+  resident size.
 - A reflink file copy (NTFS has none) and a process `fork()`.
 
 ## What is held automatically
@@ -852,6 +1149,11 @@ python bench/summarize.py bench/out/peers_run*.txt > bench/out/peers_summary.txt
 bash bench/study/run_study.sh
 bash bench/study/run_peer_work.sh     # needs Go
 python bench/study/analyze.py         # tables and figures in bench/out/
+
+# What is measured from Python (the environment is made by the first line, which
+# names its Python). `--only PART` runs one of the three parts
+python bench/python/make_wheel.py
+target/bench-python/venv/Scripts/python bench/python/run.py --out bench/out/python --note "nothing else running"
 
 # The correctness matrix of docs/correctness.md (under a minute)
 bash bench/study/run_correctness.sh
