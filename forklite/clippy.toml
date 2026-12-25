@@ -26,12 +26,12 @@ disallowed-methods = [
     { path = "rusqlite::Connection::open_in_memory_with_flags", reason = "connections are opened only by `open_connection`, on the forklite VFS" },
     { path = "rusqlite::Connection::open_in_memory_with_flags_and_vfs", reason = "connections are opened only by `open_connection`, on the forklite VFS" },
 
-    # "Without the `experimental` feature the library reads no environment
-    # variable."
-    { path = "std::env::var", reason = "the library reads no environment variable outside the `experimental` feature" },
-    { path = "std::env::var_os", reason = "the library reads no environment variable outside the `experimental` feature" },
-    { path = "std::env::vars", reason = "the library reads no environment variable outside the `experimental` feature" },
-    { path = "std::env::vars_os", reason = "the library reads no environment variable outside the `experimental` feature" },
+    # "Without the `internal-test-variants` feature the library reads no
+    # environment variable."
+    { path = "std::env::var", reason = "the library reads no environment variable outside the `internal-test-variants` feature" },
+    { path = "std::env::var_os", reason = "the library reads no environment variable outside the `internal-test-variants` feature" },
+    { path = "std::env::vars", reason = "the library reads no environment variable outside the `internal-test-variants` feature" },
+    { path = "std::env::vars_os", reason = "the library reads no environment variable outside the `internal-test-variants` feature" },
 
     # The library touches a file only in `Db::import_file` and
     # `Snapshot::export_file`.

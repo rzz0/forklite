@@ -12,5 +12,5 @@ rust-version.workspace = true
 probe = ["forklite/probe"]
 
 [dependencies]
-forklite = { path = "../forklite", features = ["experimental"] }
+forklite = { path = "../forklite", features = ["internal-test-variants"] }
 rusqlite = { workspace = true, features = ["serialize", "backup"] }

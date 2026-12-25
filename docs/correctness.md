@@ -115,8 +115,8 @@ schema change. Concurrency: 6 threads, 25 steps each, sharing one pool.
 
 Variants are selected per database through a hidden `Experiment` option,
 which exists only when the crate is built with the cargo feature
-`experimental` (the tests and benchmarks turn it on; applications get the
-default and nothing else). The
+`internal-test-variants` (the tests and benchmarks turn it on; applications
+get the default and nothing else). The
 library's default did not change: `default_mode_passes_every_scenario` runs the
 16 groups with pools of 0, 1 and 16 as part of the normal test suite. So does
 `variant_matrix_matches_the_record`, which runs all 21 variants and compares

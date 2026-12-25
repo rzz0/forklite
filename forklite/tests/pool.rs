@@ -591,7 +591,7 @@ fn a_delete_on_a_secure_sibling_leaves_no_word_in_its_index() -> Result<(), Erro
 /// What the changelog tells a user of 0.1.0 and 0.1.1 to do. The mode that
 /// goes by the schema cookie alone does what those versions did. The published
 /// crate has no such mode, so there this test is left out.
-#[cfg(feature = "experimental")]
+#[cfg(feature = "internal-test-variants")]
 #[test]
 fn a_rebuild_repairs_the_index_that_0_1_1_damaged() -> Result<(), Error> {
     use forklite::{Experiment, SchemaIdentity};

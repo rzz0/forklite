@@ -74,7 +74,7 @@ mod policy;
 #[doc(hidden)]
 pub mod probe;
 
-#[cfg(feature = "experimental")]
+#[cfg(feature = "internal-test-variants")]
 #[doc(hidden)]
 pub use db::{CacheReset, Experiment, Fault, SchemaIdentity};
 // For a caller that cannot give `Snapshot::apply` a closure. Not part of the

@@ -188,8 +188,9 @@ request with the evidence in its description. None of them merges.
 
 The full run also packs the crate as crates.io receives it, unpacks it outside
 the workspace and runs its tests there. The matrix in `tests/schema_reuse.rs`
-needs the `experimental` feature, which only the repository turns on, so the
-published crate skips that file. Packing asks the index of crates.io, so the
+needs the `internal-test-variants` feature, which only the repository turns
+on, so the published crate skips that file.
+Packing asks the index of crates.io, so the
 step needs the network; when the name of the index does not resolve, the step
 packs again, twice at most and after a pause, and its log says so. No other
 failure is tried twice.
@@ -244,7 +245,7 @@ scenario in `tests/schema_reuse.rs`. A new mechanism comes with a variant of
 that the model oracle fails without it, or that `tests/cost.rs` does when the
 mechanism is about cost and not about answers. The other mechanisms the matrix
 compares, some of them incorrect on purpose, are behind the cargo feature
-`experimental`; none of them may become reachable without it. Read
+`internal-test-variants`; none of them may become reachable without it. Read
 [docs/architecture.md](docs/architecture.md) and
 [docs/correctness.md](docs/correctness.md) first.
 
@@ -258,7 +259,7 @@ library therefore accepts only the SQLite versions in `TESTED_SQLITE`
 other. To accept a new version:
 
 1. Run every suite above against it, the longer runs included. With the
-   cargo feature `experimental`, which the tests turn on,
+   cargo feature `internal-test-variants`, which the tests turn on,
    `FORKLITE_ANY_SQLITE=1` takes the version check out of the way.
    `just sqlite-newest` and `just sqlite-trunk` do this every week.
 2. If every cell of the matrix is as recorded, widen `TESTED_SQLITE` and say

@@ -1,10 +1,11 @@
 //! Which mechanisms the library uses when nobody chooses.
 //!
-//! The switches are visible only with the cargo feature `experimental`,
-//! which this crate's tests turn on and the published crate cannot, so
-//! without it this file is empty. The library takes its default from one
-//! constant in both builds; what is read here is that constant.
-#![cfg(feature = "experimental")]
+//! The switches are visible only with the cargo feature
+//! `internal-test-variants`, which this crate's tests turn on and the
+//! published crate cannot, so without it this file is empty. The library
+//! takes its default from one constant in both builds; what is read here is
+//! that constant.
+#![cfg(feature = "internal-test-variants")]
 
 use forklite::{CacheReset, Experiment, Fault, Options, SchemaIdentity};
 

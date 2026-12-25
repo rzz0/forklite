@@ -103,7 +103,7 @@ fn fresh_unique_cookie() -> u32 {
 /// How a reused connection is made to drop the pages it cached from the
 /// snapshot it served before. Experiment switch, not part of the API.
 #[doc(hidden)]
-#[cfg_attr(not(feature = "experimental"), allow(dead_code))]
+#[cfg_attr(not(feature = "internal-test-variants"), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CacheReset {
     /// Answer SQLite's next version read with an impossible value. Relies
@@ -117,7 +117,7 @@ pub enum CacheReset {
 }
 
 /// How the library purges the cache when nobody chooses: the same with and
-/// without the feature `experimental`.
+/// without the feature `internal-test-variants`.
 const DEFAULT_CACHE_RESET: CacheReset = CacheReset::FileControl;
 
 /// The message of the error a call gets when SQLite did not purge the cache
@@ -128,7 +128,7 @@ const PURGE_REFUSED: &str = "SQLite did not purge the page cache of a reused con
 /// How a reused connection is kept from using a schema it parsed from a
 /// different snapshot. Experiment switch, not part of the API.
 #[doc(hidden)]
-#[cfg_attr(not(feature = "experimental"), allow(dead_code))]
+#[cfg_attr(not(feature = "internal-test-variants"), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SchemaIdentity {
     /// Schema ids assigned by lineage; a connection only serves snapshots
@@ -205,7 +205,7 @@ fn schema_hash(conn: &Connection) -> rusqlite::Result<SchemaId> {
 /// One mechanism taken away, to show that a test fails without it. Every
 /// variant but `None` makes the library incorrect. Not part of the API: it
 /// is selected through `Options::fault`, a field that exists only when the
-/// crate is built with the cargo feature `experimental`, and
+/// crate is built with the cargo feature `internal-test-variants`, and
 /// `tests/faults.rs` says which test has to catch each one.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -247,7 +247,7 @@ pub enum Fault {
     NoAuthorizer,
 }
 
-#[cfg(feature = "experimental")]
+#[cfg(feature = "internal-test-variants")]
 impl Fault {
     /// Every variant, in the order of the declaration. `tests/faults.rs`
     /// fails when one is missing.
@@ -283,9 +283,9 @@ const TRANSACTION_ENDED: &str =
 
 /// Experiment switches. Not part of the API. Some of them make the library
 /// incorrect on purpose, so they can be selected only when the crate is
-/// built with the cargo feature `experimental`, which the test matrix and
-/// the benchmarks turn on. Without the feature the library always uses the
-/// defaults and reads no environment variable.
+/// built with the cargo feature `internal-test-variants`, which the test
+/// matrix and the benchmarks turn on. Without the feature the library always
+/// uses the defaults and reads no environment variable.
 ///
 /// With the feature, `FORKLITE_CACHE_RESET` (`fcntl`, `counter`, `none`) and
 /// `FORKLITE_SCHEMA_IDENTITY` (`lineage`, `cookie`, `reload`, `unique`,
@@ -301,12 +301,12 @@ pub struct Experiment {
 }
 
 impl Default for Experiment {
-    #[cfg(not(feature = "experimental"))]
+    #[cfg(not(feature = "internal-test-variants"))]
     fn default() -> Self {
         Experiment { cache_reset: DEFAULT_CACHE_RESET, schema_identity: SchemaIdentity::Lineage }
     }
 
-    #[cfg(feature = "experimental")]
+    #[cfg(feature = "internal-test-variants")]
     fn default() -> Self {
         let var = environment;
         Experiment {
@@ -329,10 +329,10 @@ impl Default for Experiment {
 }
 
 /// The value of an environment variable, empty when it is not set.
-#[cfg(feature = "experimental")]
+#[cfg(feature = "internal-test-variants")]
 #[expect(
     clippy::disallowed_methods,
-    reason = "the one place that reads the environment, compiled only with `experimental`"
+    reason = "the one place that reads the environment, compiled only with `internal-test-variants`"
 )]
 fn environment(name: &str) -> String {
     std::env::var(name).unwrap_or_default()
@@ -569,47 +569,47 @@ pub struct Options {
     #[doc(hidden)]
     pub quota_pages: Option<u64>,
     /// Experiment switches; leave at the default. Present only with the
-    /// cargo feature `experimental`.
-    #[cfg(feature = "experimental")]
+    /// cargo feature `internal-test-variants`.
+    #[cfg(feature = "internal-test-variants")]
     #[doc(hidden)]
     pub experiment: Experiment,
     /// A mechanism to take away; leave at the default. Present only with
-    /// the cargo feature `experimental`.
-    #[cfg(feature = "experimental")]
+    /// the cargo feature `internal-test-variants`.
+    #[cfg(feature = "internal-test-variants")]
     #[doc(hidden)]
     pub fault: Fault,
     /// The SQLite version to check in place of the one linked into the
     /// process, as `sqlite3_libversion_number` writes it; `None` checks the
     /// linked one. For testing the check, and for running the tests on a
     /// SQLite that is not accepted yet. Present only with the cargo feature
-    /// `experimental`.
-    #[cfg(feature = "experimental")]
+    /// `internal-test-variants`.
+    #[cfg(feature = "internal-test-variants")]
     #[doc(hidden)]
     pub linked_sqlite: Option<i32>,
 }
 
 impl Options {
     /// The experiment switches in force: the defaults, unless the crate was
-    /// built with the `experimental` feature.
+    /// built with the `internal-test-variants` feature.
     fn experiment(&self) -> Experiment {
-        #[cfg(feature = "experimental")]
+        #[cfg(feature = "internal-test-variants")]
         {
             self.experiment
         }
-        #[cfg(not(feature = "experimental"))]
+        #[cfg(not(feature = "internal-test-variants"))]
         {
             Experiment::default()
         }
     }
 
     /// The fault selected: none, unless the crate was built with the
-    /// `experimental` feature.
+    /// `internal-test-variants` feature.
     fn fault(&self) -> Fault {
-        #[cfg(feature = "experimental")]
+        #[cfg(feature = "internal-test-variants")]
         {
             self.fault
         }
-        #[cfg(not(feature = "experimental"))]
+        #[cfg(not(feature = "internal-test-variants"))]
         {
             Fault::None
         }
@@ -620,14 +620,14 @@ impl Options {
     }
 
     /// The version the check of the SQLite version is made on: the linked
-    /// one, unless the crate was built with the `experimental` feature and
-    /// the options name another.
+    /// one, unless the crate was built with the `internal-test-variants`
+    /// feature and the options name another.
     fn sqlite_version(&self) -> i32 {
-        #[cfg(feature = "experimental")]
+        #[cfg(feature = "internal-test-variants")]
         {
             self.linked_sqlite.unwrap_or_else(rusqlite::version_number)
         }
-        #[cfg(not(feature = "experimental"))]
+        #[cfg(not(feature = "internal-test-variants"))]
         {
             rusqlite::version_number()
         }
@@ -644,11 +644,11 @@ impl Default for Options {
             policy: Policy::Trusted,
             deadline: None,
             quota_pages: None,
-            #[cfg(feature = "experimental")]
+            #[cfg(feature = "internal-test-variants")]
             experiment: Experiment::default(),
-            #[cfg(feature = "experimental")]
+            #[cfg(feature = "internal-test-variants")]
             fault: Fault::None,
-            #[cfg(feature = "experimental")]
+            #[cfg(feature = "internal-test-variants")]
             linked_sqlite: match environment("FORKLITE_ANY_SQLITE").as_str() {
                 "" | "0" => None,
                 _ => Some(*TESTED_SQLITE.start()),
