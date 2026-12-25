@@ -147,7 +147,9 @@ def processes(asked, store, work, file):
     subprocess.run([sys.executable, program, *made, *words], check=True)
 
 
-def measure(part, asked, work, store, head, checked, file):
+def measure(part, asked, work, store, head, checked, file, parts=None):
+    part_of = (parts or PARTS)[part]
+
     def say(text):
         print(text, flush=True)
         if file:
@@ -162,11 +164,11 @@ def measure(part, asked, work, store, head, checked, file):
         for text in checked:
             print(text, file=file)
     store.asked.clear()
-    cells = PARTS[part].cells(store, work, asked.trial)
+    cells = part_of.cells(store, work, asked.trial)
     say("# the bases")
     for base in store.asked.values():
         say(f"  {base}")
-    for text in PARTS[part].notes(store, asked.trial):
+    for text in part_of.notes(store, asked.trial):
         say(f"  {text}")
     if asked.trial:
         minutes = rounds.run(cells, 1, asked.seed, 0.5, say)
