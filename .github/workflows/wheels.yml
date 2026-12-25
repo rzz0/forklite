@@ -9,6 +9,12 @@ name: wheels
 # oldest Python the package declares (`just python-oldest`). A wheel that
 # passed both is kept as an artifact of the run, for a person to download.
 #
+# One job, that of Linux x86-64, also makes the source distribution, compiles
+# it outside the repository and runs the tests on what that gave
+# (`just python-sdist`). It is for the systems with no wheel here, holds the
+# library as well as the binding, and is kept like a wheel. Whoever installs
+# from it needs a Rust toolchain and a C compiler.
+#
 # Nothing here publishes. No step uploads to a package index, makes a release
 # or a tag, or writes to the repository: the artifacts of the run are the
 # only place a wheel goes.
@@ -59,6 +65,8 @@ on:
       - python/**
       - forklite/src/**
       - forklite/Cargo.toml
+      - Cargo.toml
+      - rust-toolchain.toml
       - xtask/src/python.rs
       - xtask/src/steps.rs
       - .github/workflows/wheels.yml
@@ -125,6 +133,9 @@ jobs:
       - run: cargo xtask python
       - if: runner.os == 'Linux'
         run: cargo xtask python-tag
+      # The archive is of sources alone, for any platform, so one job makes it.
+      - if: matrix.platform == 'linux-x86_64'
+        run: cargo xtask python-sdist
       # The oldest Python of python/pyproject.toml, put first on the PATH
       # after the wheel was built with the newer one. On Linux the image has it,
       # and elsewhere GitHub's action gives it. The command refuses any other,
@@ -140,7 +151,7 @@ jobs:
         if: always()
         shell: bash
         run: |
-          for run in python python-tag python-oldest; do
+          for run in python python-tag python-sdist python-oldest; do
             if [ -s "target/verify/$run/evidence.md" ]; then
               cat "target/verify/$run/evidence.md" >> "$GITHUB_STEP_SUMMARY"
             fi
@@ -157,4 +168,10 @@ jobs:
         with:
           name: wheel-${{ matrix.platform }}
           path: target/python/wheels/*.whl
+          if-no-files-found: error
+      - if: matrix.platform == 'linux-x86_64'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sdist
+          path: target/python-sdist/dist/*.tar.gz
           if-no-files-found: error
