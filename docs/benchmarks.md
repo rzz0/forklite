@@ -2,7 +2,7 @@
 
 Measured on 2026-12-20 on one computer (AMD Ryzen 5 5600X, 32 GB), under
 Windows 11 and again under Linux, but for the section
-[measured from Python](#measured-from-python-tests-diffs-and-states),
+[measured from Python](#measured-from-python-tests-diffs-states-and-memory),
 whose records have their own date and version. The tables are the Windows run unless
 they say otherwise; ["The same matrix on Linux"](#the-same-matrix-on-linux)
 compares the two. Absolute figures will not transfer to another machine.
@@ -19,7 +19,7 @@ Contents:
   [schema load](#schema-load), [when the schema changes](#when-the-schema-changes),
   [resetting state between tests](#resetting-state-between-tests),
   [work outside the database](#when-the-work-outside-the-database-dominates).
-- From Python: [tests, diffs and states](#measured-from-python-tests-diffs-and-states).
+- From Python: [tests, diffs, states and memory](#measured-from-python-tests-diffs-states-and-memory).
 - [Comparison with another implementation](#comparison-with-vfsmvcc-of-ncrucesgo-sqlite3),
   [what was not measured](#what-was-not-measured), [reproducing](#reproducing).
 
@@ -799,18 +799,21 @@ run alternately:
 - Versions: `go-sqlite3` v0.39.0, Go 1.26.7; SQLite 3.55.0 on the forklite
   side and inside the peer (`bench/results/build_info.txt`, with the compile options of both builds).
 
-## Measured from Python: tests, diffs and states
+## Measured from Python: tests, diffs, states and memory
 
 **No figure is recorded yet.** This section says what is measured and how. A
 cell with `…` waits for the run, and one with words is as it will stay. Each
 record begins with its date, the number of logical processors, the memory, the
-system, what else was running, the wheel and the two versions of SQLite.
+system, what else was running, the wheel and the two versions of SQLite. For the
+processes that each load one base the memory is what was free at the start.
 
 The rest of this page was measured in Rust. The scripts of `bench/python/`
 measure from Python, on a release wheel, with Python's own `sqlite3` as the other
-side. They have three parts, each with a record of its own: what one test costs
-for each way of giving it its state, what `Snapshot.diff` costs, and how many
-states a second can be made.
+side. They have five parts, each with a record of its own: what one test costs
+for each way of giving it its state, what `Snapshot.diff` costs, how many states a
+second can be made, what the ways hold in memory, and what many processes cost
+that each load one base. Runs that are timed and runs that read memory are
+different runs.
 
 ### The ways a test gets its state
 
@@ -871,9 +874,12 @@ side by side only where both hold the same thing.
 - **Rounds.** Three, with the cells in an order that a seed shuffles. A figure is
   the median of the rounds, with `[least .. most]`. Nothing is removed as an
   outlier, and a difference under about 15% is not called one.
-- Each record says what share of the processors was in use before each round, and
-  what other processes used during it. It has the commit of the scripts and that
-  of the library in the wheel.
+- A record says what share of the processors was in use before each round, and what
+  other processes used during it. It has the commit of the scripts and that of the
+  library in the wheel. Two differ. Where memory is read the measured processes are
+  among the others. The record of the processes that each load one base has what was
+  in use before and after each round and not during it, and of the two commits that
+  of the library: the scripts are at the commit of the records of the same run.
 - Python's collector of cycles is off while a cell is timed, as in `timeit`.
 
 ### One test
@@ -1063,14 +1069,186 @@ that is there, so these are calls of Python a second and stand in no comparison:
 | `branch()` | … | … | … | … | … | … |
 | `rewind()` | … | … | … | … | … | … |
 
+### How the memory of a process is read
+
+With the standard library alone, by `bench/python/memory.py`, from what the
+system says of a process. These are different things and are not put in one
+column:
+
+| Word | Windows | Linux |
+|---|---|---|
+| allocated | the pages forklite counts, from `stats()`, for its arms alone | the same |
+| resident | the working set | `VmRSS` |
+| private | the private working set | `RssAnon` |
+| committed | `PrivateUsage`: promised to the process, resident or not | not read |
+| in proportion | the system has no such figure | `Pss`: a shared page divided among those that have it |
+
+- **What a base costs** is what the load added to the process, its memory after
+  the load less that after the imports, next to what the stock arms added. It is
+  not the library's count, which has the pages alone. The private memory is more
+  than that count by the interpreter, by what the allocator has not given back,
+  and by what the library holds beside each page: two counters, and what the heap
+  rounds the block up by.
+- **The peak of the load** is the highest of the life of the process, read right
+  after the load. Where it is no higher than the imports had been, the cell says so.
+- **The peak of a phase**, such as a run of tests, needs a count that starts with
+  it: a new job object on Windows, whose peak is of what is committed, and
+  `clear_refs` on Linux, after which `VmHWM` starts again. Where the system
+  refuses that, the peak is given only if it rose above the one before, and is
+  otherwise "not above the load peak".
+- **Each process is a new interpreter**, and no copy of the one that started it.
+- **Nothing samples from a thread.**
+- **A self-test** comes before every run of `processes.py` and is in its record. It
+  tells a phase of 300 MiB from one of 100 MiB after it, and reads 100 MiB that are
+  asked for, written to, given back, and shared by two processes. A figure that is
+  more than 10 MiB off stops the run.
+
+### What the ways hold in memory
+
+Each cell is a process that loads the base and runs 50 tests, once with one state at
+a time and once with all 50 held at once, as tests in parallel or a search would
+hold them. It is read at four points: after the imports, after the load, after the
+tests with the last state or all of them still held, and after those are dropped
+with the base still loaded. 20 tables. The cells are the private memory, in MiB; the
+record has the peaks of the load and of the tests as well, and the pages forklite
+counts. "After the load" and "dropped" are of the process that held 50, and for a
+way that cannot, of the one that held one.
+
+After the imports, before there is any base, a process has … MiB. That is in every
+cell below.
+
+Two ways stand here that are not timed above, as they are the same work from another
+place: `deserialize` from a mapping of the file, with no image in the memory of the
+process, and the backup from a connection to the file, with no template in memory.
+
+A test that reads 100 rows:
+
+| Way | 10 MB, after the load | One state held | 50 held | Dropped | 100 MB, after the load | One state held | 50 held | Dropped |
+|---|---|---|---|---|---|---|---|---|
+| Stock, `BEGIN` and `ROLLBACK` | … | … | cannot | … | … | … | cannot | … |
+| Stock, the same, commits as savepoints | … | … | cannot | … | … | … | cannot | … |
+| Stock, `deserialize` from `bytes` | … | … | … | … | … | … | … | … |
+| Stock, `deserialize` from a mapping of the file | … | … | … | … | … | … | … | … |
+| Stock, backup from a template | … | … | … | … | … | … | … | … |
+| Stock, backup from the file | … | … | … | … | … | … | … | … |
+| Stock, copy of a file | … | … | … | … | … | … | … | … |
+| Stock, schema and rows written again | … | … | … | … | not run | not run | not run | not run |
+| forklite, a fork | … | … | … | … | … | … | … | … |
+| forklite, a pooled transaction | … | … | … | … | … | … | … | … |
+| forklite, an episode | … | … | … | … | … | … | … | … |
+
+A test that writes 20 rows and commits:
+
+| Way | 10 MB, after the load | One state held | 50 held | Dropped | 100 MB, after the load | One state held | 50 held | Dropped |
+|---|---|---|---|---|---|---|---|---|
+| Stock, `BEGIN` and `ROLLBACK` | cannot | cannot | cannot | cannot | cannot | cannot | cannot | cannot |
+| Stock, the same, commits as savepoints | … | … | cannot | … | … | … | cannot | … |
+| Stock, `deserialize` from `bytes` | … | … | … | … | … | … | … | … |
+| Stock, `deserialize` from a mapping of the file | … | … | … | … | … | … | … | … |
+| Stock, backup from a template | … | … | … | … | … | … | … | … |
+| Stock, backup from the file | … | … | … | … | … | … | … | … |
+| Stock, copy of a file | … | … | … | … | … | … | … | … |
+| Stock, schema and rows written again | … | … | … | … | not run | not run | not run | not run |
+| forklite, a fork | … | … | … | … | … | … | … | … |
+| forklite, a pooled transaction | … | … | … | … | … | … | … | … |
+| forklite, an episode | … | … | … | … | … | … | … | … |
+
+- What a way holds after the load is not the same thing on each: the image as
+  `bytes` for `deserialize`, a database in memory for the backup from a template, the
+  rows as Python objects where they are written again, and next to nothing for the two
+  from the file and for the copy of a file. Those copies are on the disk: 50 of them
+  take 50 times the base there.
+- The pages of a mapping are of the cache of the system, so they are in the resident
+  memory of the process and not in the private one.
+- The rows written again are not run at 100 MB to keep the run short, and not because
+  they would not fit.
+- With one state at a time a copy can lie in memory the one before gave back, so
+  what a state takes is read from the 50, and from the peak.
+- An episode that only reads has no state of its own, and holds the snapshot of the
+  base.
+- A cell whose copies might not fit in what is free, each counted as twice the base
+  because SQLite can double the buffer of one that gains a page, is not run, and says
+  so. The same holds for the copies of a file and what is free on the disk.
+
+### Processes that each load one base
+
+1, 4 and 12 processes, started fresh, import the same modules. Then each loads the
+base, all at once, and when the last has it each does the same reads, all at once:
+1,000 rows by rowid over all tables, and one table read whole. Every arm reads on
+one connection that is kept, which with forklite is a `Fork`, as someone who reads
+many rows would; a query of the snapshot takes one from the pool each time. Between
+two steps they wait, and the process that started them reads the memory of all in
+one sweep.
+
+| Arm | What it does |
+|---|---|
+| `forklite.load` | loads the file |
+| `forklite.loads` | reads the file into `bytes` and loads those, which are dropped after. It takes nothing but `bytes` |
+| `deserialize`, mapping | the standard `sqlite3` module, which copies from a mapping of the file |
+| `deserialize`, bytes | the same from `bytes` the file was read into |
+| stock on the file | the standard module on the file itself, opened as immutable and mapped. For reads alone: nothing can be written |
+
+- The reads are timed beside the load because the mapped file is not loaded: what
+  it costs is in the reads. In every arm the schema has been read when the load
+  ends: a `Fork` reads it as it opens, and the stock arms are asked for one row of
+  `sqlite_schema` at the end of theirs.
+- The rows each process read, in the runs of time too, are held to those of the
+  file by a checksum. In the timed runs it is made when the clock has stopped. A
+  cell with other rows, with a process that died, or with one that did not answer
+  in ten minutes has no figure and says why. An arm that did not answer once is
+  not started again in that run.
+- The share of the processors that was in use is written down before each round and
+  after it, when no process of the run is there.
+- **The total** on Linux is the sum of `Pss`. Windows has no such figure: the
+  total is the sum of the private working sets, and the sum of the working sets,
+  which counts a shared page once in each process, is the bound above it.
+- `each` is the median of the processes of a round, `the last` the slowest of
+  them.
+- **A cell that would not fit** is not started. What one process takes is measured
+  first, without the pages of a mapped file, which are of the cache of the system,
+  and as many of them have to fit in the memory that is free with 1 GiB left over.
+  On Windows "free" is also held to what may still be committed.
+
+Time, milliseconds:
+
+| Base | Processes | | `forklite.load` | `forklite.loads` | `deserialize`, mapping | `deserialize`, bytes | stock on the file |
+|---|---|---|---|---|---|---|---|
+| 10 MB | 1 | load | … | … | … | … | … |
+| | | the reads | … | … | … | … | … |
+| | 4 | load, the last | … | … | … | … | … |
+| | | the reads, the last | … | … | … | … | … |
+| | 12 | load, the last | … | … | … | … | … |
+| | | the reads, the last | … | … | … | … | … |
+| 100 MB | as above | | … | … | … | … | … |
+| 1 GB | as above | | … | … | … | … | … |
+
+Memory, MiB:
+
+| Base | Processes | | `forklite.load` | `forklite.loads` | `deserialize`, mapping | `deserialize`, bytes | stock on the file |
+|---|---|---|---|---|---|---|---|
+| 10 MB | 1 | after the imports, private | … | … | … | … | … |
+| | | peak of the load, committed | … | … | … | … | … |
+| | | added by the load, private | … | … | … | … | … |
+| | | added by the load, allocated | … | … | - | - | - |
+| | | after the reads, private | … | … | … | … | … |
+| | 4 | the same, each | … | … | … | … | … |
+| | | after the reads, private, all | … | … | … | … | … |
+| | | after the reads, resident, all: the bound above | … | … | … | … | … |
+| | 12 | as for 4 | … | … | … | … | … |
+| 100 MB | as above | | … | … | … | … | … |
+| 1 GB | as above | | … | … | … | … | … |
+
 ### What this section does not cover
 
 - **A suite.** pytest, its fixtures and what it costs with nothing in the tests
-  are not in these figures.
+  are not in these figures, and a worker of pytest imports more than the processes
+  here.
 - **One computer, under Windows.** The copy of a file has in it what the file
   system and a virus scanner do to a new file. Nothing is read on macOS.
 - **A cloning copy, forkdb and Offshoot** were not run.
 - **The loading of the base** is before the clock where a test or a state is timed.
+  It is timed for the processes, with the file in the cache of the system: a first
+  load from the disk was not measured.
 - **Few statements, all short.** The tests are a handful of statements on the tables
   of the base, and no test runs a long query. How many of them a connection still has
   compiled is said above, and is another number in a suite with other SQL.
@@ -1086,7 +1264,15 @@ that is there, so these are calls of Python a second and stand in no comparison:
 - **The tree is small.** 84 states of one shape say nothing of what thousands of
   states hold. The searches [above](#tree-search) are larger, in Rust.
 - **The checker** dumps whole databases on the base of 1 MB alone.
-- **Memory.** Nothing here says what a way holds.
+- **The memory of the cache of the system** is in no figure as such. The pages of a
+  mapped file are in the resident memory of each process that touched them, and the
+  mapped arm holds what the reads touched: other reads give it another figure.
+- **Processes whose tests write**, and so what forks add to each.
+- **Other allocators.** What a page takes beside its bytes is the rounding of the
+  heap of Windows, and is another on another system.
+- **Peaks of several processes have no sum**: they need not be of one moment.
+- **Swapped memory** is not told apart, and the system can take pages from the
+  working set of a process that waits. Committed memory does not change by that.
 
 ## What was not measured
 
@@ -1151,7 +1337,7 @@ bash bench/study/run_peer_work.sh     # needs Go
 python bench/study/analyze.py         # tables and figures in bench/out/
 
 # What is measured from Python (the environment is made by the first line, which
-# names its Python). `--only PART` runs one of the three parts
+# names its Python). `--only PART` runs one of the five parts
 python bench/python/make_wheel.py
 target/bench-python/venv/Scripts/python bench/python/run.py --out bench/out/python --note "nothing else running"
 

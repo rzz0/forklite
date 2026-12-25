@@ -119,7 +119,7 @@ class NoForeignKeys(ways.Deserialize):
 
 
 def test_the_ways_that_are_timed_are_held(base, tmp_path):
-    for way in [*ways.WAYS, *ways.KEPT]:
+    for way in ways.CHECKED:
         assert wrong(way, base, tmp_path) == []
 
 

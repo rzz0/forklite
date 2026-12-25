@@ -5,6 +5,7 @@ A test is written once and runs on every way through the same few methods,
 in `cannot` which tests it cannot run and why.
 """
 
+import mmap
 import os
 import random
 import shutil
@@ -365,6 +366,26 @@ class Deserialize(Way):
         return Stock(conn)
 
 
+class DeserializeMapping(Way):
+    """`Deserialize` without the image in memory of its own: it is copied from
+    a mapping of the file."""
+
+    name = "stock, deserialize from a mapping"
+    cannot = {"second": ONE_CONNECTION}
+
+    def __init__(self, base, test, directory):
+        with open(base.path, "rb") as file:
+            self.image = mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ)
+
+    def open(self):
+        conn = connect(":memory:")
+        conn.deserialize(self.image)
+        return Stock(conn)
+
+    def end(self):
+        self.image.close()
+
+
 def new_in_memory(test, number, **options):
     """A new database in memory; for the test that opens a second connection,
     one that has a name in this process, which SQLite calls `memdb`."""
@@ -389,6 +410,16 @@ class Backup(Way):
 
     def end(self):
         self.template.close()
+
+
+class BackupOfFile(Backup):
+    """`Backup` without the template in memory: the pages come from the file."""
+
+    name = "stock, backup from the file"
+
+    def __init__(self, base, test, directory):
+        self.template = sqlite3.connect(base.path)
+        self.test, self.number = test, 0
 
 
 class CopyOfFile(Way):
@@ -513,8 +544,11 @@ WAYS = [
     ATransaction,
     AnEpisode,
 ]
+# The two that copy from the file, for what they do not hold; they are not timed.
+FROM_THE_FILE = [DeserializeMapping, BackupOfFile]
 # One connection for all tests, on each side.
 KEPT = [Rollback, FewStatements, OneFork]
+CHECKED = list(dict.fromkeys([*WAYS, *FROM_THE_FILE, *KEPT]))
 
 NOT_RUN = {
     "stock, a cloning copy of a file": "NTFS has none, and neither have the usual containers",
