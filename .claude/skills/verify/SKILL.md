@@ -42,9 +42,9 @@ Say so when it matters to the claim being made:
   (`cargo xtask miri`), the sanitizers (`cargo xtask asan`, `tsan`, Linux
   x86-64 only) and the dependency policy (`cargo xtask deny`, needs the
   network). CI runs all of them for every pull request.
-- macOS. No job of a pull request runs there. The weekly `wheels` run
-  builds and tests the Python wheel there, and nothing runs the tests of the
-  library there.
+- macOS. No job of a pull request runs there. The workflow `weekly` runs
+  the full verification there, and `wheels` builds and tests the Python
+  wheel, each once a week and when it is started by hand.
 - Whether a new check detects anything. That is `/harden`.
 
 CI decides what merges. A green run here is a reason to open a pull request,

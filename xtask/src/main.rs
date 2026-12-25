@@ -684,6 +684,60 @@ mod tests {
         assert!(events.contains("\n  workflow_dispatch:\n"), "and so does a run by hand");
     }
 
+    /// The library's tests run on macOS every week and by hand. For a pull
+    /// request they do not, for the reason above, and so no job of ci.yml,
+    /// which the gate waits for, is on macOS.
+    #[test]
+    fn the_library_is_tested_on_macos_weekly_and_not_for_a_pull_request() {
+        // Which workflows name a macOS runner, comments left out.
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../.github/workflows");
+        let mut on_macos: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| {
+                github_file(&format!("workflows/{name}"))
+                    .lines()
+                    .any(|line| !line.trim().starts_with('#') && line.contains("macos-"))
+            })
+            .collect();
+        on_macos.sort();
+        assert_eq!(on_macos, ["weekly.yml", "wheels.yml"], "workflows with a job on macOS");
+
+        let weekly = github_file("workflows/weekly.yml");
+        let (after_jobs, jobs) = jobs_of(&weekly);
+        let after = after_jobs.split_once("\n  macos:\n").expect("a `macos` job").1;
+        let (job, rest) = after.split_once("\n\n").expect("a job after `macos`");
+        assert!(job.contains("\n    runs-on: macos-latest\n"), "the job runs on macOS");
+        assert!(
+            job.contains("\n    if: github.event_name != 'pull_request'\n"),
+            "the macOS job must not run for a pull request"
+        );
+        assert!(
+            job.contains("run: cargo xtask evidence\n"),
+            "it runs what the `verify` job of ci.yml runs"
+        );
+        let before = after_jobs.split_once("\n  macos:\n").unwrap().0;
+        for others in [before, rest] {
+            assert!(!others.contains("runs-on: macos"), "one job of weekly.yml is on macOS");
+        }
+        let events = weekly.split_once("\njobs:\n").unwrap().0;
+        assert!(events.contains("\n  schedule:\n"), "it runs every week");
+        assert!(events.contains("\n  workflow_dispatch:\n"), "and when started by hand");
+
+        // Nobody watches a weekly run. The issue it opens covers every job,
+        // and a macOS job that got no runner, which `failure()` does not.
+        let report = after_jobs.split_once("\n  report:\n").expect("a `report` job").1;
+        let others: Vec<&str> = jobs.iter().copied().filter(|job| *job != "report").collect();
+        assert!(
+            report.contains(&format!("needs: [{}]\n", others.join(", "))),
+            "the report must need every other job, in order: {others:?}"
+        );
+        assert!(
+            report.contains("(failure() || needs.macos.result != 'success')"),
+            "a macOS job that did not run must be reported"
+        );
+    }
+
     /// The gate does not wait for `guard`, so only the ruleset makes a merge
     /// wait for it. What this holds is the record in the repository; that the
     /// ruleset on GitHub equals its record is the owner's to keep.

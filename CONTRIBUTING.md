@@ -34,10 +34,13 @@ step that comes near its limit while it passes needs the limit raised, with
 the run that shows it.
 
 CI runs `just evidence` on Linux and Windows for every pull request. No job
-a merge waits for runs on macOS now: GitHub's hosted macOS runners were
+a merge waits for runs on macOS: GitHub's hosted macOS runners were
 assigned to few of the runs, and a job that waits for one fails without
-having run. The tests of the library do not run on macOS at all, so a change
-that breaks them only there is not found by CI. Five more checks have
+having run. The same command runs on macOS every week and when the workflow
+`weekly` is started by hand, so a change that breaks the library only there
+is found after its merge.
+
+Five more checks have
 recipes of their own and run for every pull request too: `just msrv`,
 `just miri`, `just asan`, `just tsan` and `just deny`. rustup installs the
 toolchain each of the first four needs. The two sanitizers run on Linux
@@ -60,10 +63,10 @@ The same command runs on Linux x86-64 and arm64, Windows x86-64 and macOS
 arm64 every week, and on the first three for a pull request that changes
 what a wheel is built from (`.github/workflows/wheels.yml`). Each wheel that
 passed its tests is kept as an artifact of the run. Nothing is published,
-and no merge waits for any of these jobs. The macOS one is the only job on
-macOS. It runs every week and when the workflow is started by hand, and not
-for a pull request: when no hosted runner is assigned it is cancelled without
-having run, and there that is a red mark that says nothing about the change.
+and no merge waits for any of these jobs. The macOS one runs every week and
+when the workflow is started by hand, and not for a pull request: when no
+hosted runner is assigned it is cancelled without having run, and there that
+is a red mark that says nothing about the change.
 A change that breaks the macOS wheel is found by the weekly run, after its
 merge.
 
@@ -71,7 +74,11 @@ A job named `gate` succeeds only when every other job of `ci.yml` did. A
 merge waits for one more check, `guard`, described below.
 
 Five slower checks run every week and when their subject changes, and no
-merge waits for any of them (`.github/workflows/weekly.yml`).
+merge waits for any of them (`.github/workflows/weekly.yml`). The same
+workflow runs `just evidence` on macOS, every week and when it is started by
+hand, never for a pull request. When one of them fails in the weekly run,
+or the macOS job gets no runner there, the run opens an issue, unless one is
+open already.
 
 `just mutants` (`cargo xtask mutants`) asks more of the page table than of
 the rest: cargo-mutants makes every change it knows to

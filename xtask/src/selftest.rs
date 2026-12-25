@@ -89,6 +89,14 @@ const LABEL_EVENTS: &[&str] =
     &["cargo", "test", "-p", "xtask", "--locked", "a_label_starts_the_guard_and_nothing_else"];
 const MACOS_WHEEL: &[&str] =
     &["cargo", "test", "-p", "xtask", "--locked", "no_macos_wheel_is_built_for_a_pull_request"];
+const MACOS_LIBRARY: &[&str] = &[
+    "cargo",
+    "test",
+    "-p",
+    "xtask",
+    "--locked",
+    "the_library_is_tested_on_macos_weekly_and_not_for_a_pull_request",
+];
 const PACKING_AGAIN: &[&str] = &["cargo", "test", "-p", "xtask", "--locked", "packing_is_"];
 const TIME_LIMIT_STEP: &[&str] =
     &["cargo", "test", "-p", "xtask", "--locked", "a_step_is_held_to_the_limit_it_names"];
@@ -416,6 +424,20 @@ pub const CASES: &[Case] = &[
         Plant::Replace("&& 'macos-arm64' || 'none'", "&& 'none' || 'none'"),
         MACOS_WHEEL,
         &["no_macos_wheel_is_built_for_a_pull_request ... FAILED"],
+    ),
+    case(
+        "the library tested on macOS for a pull request again",
+        ".github/workflows/weekly.yml",
+        Plant::Replace("github.event_name != 'pull_request'", "always()"),
+        MACOS_LIBRARY,
+        &["the_library_is_tested_on_macos_weekly_and_not_for_a_pull_request ... FAILED"],
+    ),
+    case(
+        "a macOS job that got no runner and is not reported",
+        ".github/workflows/weekly.yml",
+        Plant::Replace("(failure() || needs.macos.result != 'success')", "failure()"),
+        MACOS_LIBRARY,
+        &["the_library_is_tested_on_macos_weekly_and_not_for_a_pull_request ... FAILED"],
     ),
     // The one step that is run again, and the one reason it is.
     case(
