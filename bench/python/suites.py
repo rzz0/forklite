@@ -121,16 +121,24 @@ WAYS = [given for way in ways.WAYS for given in ([PLUGIN] if way is ways.AFork e
 
 # --- the files of a suite
 
-DATA = """\
+DATA = '''\
 import pickle
 from pathlib import Path
 
 HERE = Path(__file__).parent
 BASE, TEST, JOBS, ANSWERS, FOUND, LEFT = pickle.loads((HERE / "data.pickle").read_bytes())
-"""
+
+
+def work():
+    """A few milliseconds of Python, which wait on nothing."""
+    total = 0
+    for number in range(150_000):
+        total = (total * 31 + number) % 1_000_003
+    return total
+'''
 
 HEAD = """\
-from suite_data import ANSWERS, JOBS, TEST
+from suite_data import ANSWERS, JOBS, TEST, work
 
 from ways import TESTS, OnFork
 
@@ -157,10 +165,11 @@ def test_look({takes}):
 """
 
 
-def body(given, name, number, dumps):
+def body(given, name, number, work, dumps):
     """What a test does, as lines of Python."""
+    last = ["work()"] if work else []
     if not given.takes or name == "nothing":
-        return ["pass"]
+        return last or ["pass"]
     lines = [f"db = {given.db}"] if given.db != "db" else []
     lines.append(f"assert run(db, JOBS[{number}]) == ANSWERS[{number}]")
     if dumps:
@@ -168,7 +177,7 @@ def body(given, name, number, dumps):
         if ways.TESTS[name].commits:
             lines.append("db.drop_open()")
         lines.append(f"assert dump(db.rows) == LEFT[{number}]")
-    return lines
+    return lines + last
 
 
 @cache
@@ -191,7 +200,7 @@ def expected(base, name, count):
 glance_at = cache(checker.glance_at)
 
 
-def write(home, base, given, name, data, files, each, dumps=False):
+def write(home, base, given, name, data, files, each, work=False, dumps=False):
     """Makes the suite in the directory `home`: `files` files of `each` tests."""
     home.mkdir()
     (home / "pytest.ini").write_text("[pytest]\n")  # the root of it, whatever is above
@@ -202,7 +211,7 @@ def write(home, base, given, name, data, files, each, dumps=False):
     if given.takes:
         (home / "look.pickle").write_bytes(pickle.dumps(glance_at(base)))
         (home / "test_look.py").write_text(LOOK.format(takes=given.takes, db=given.db))
-    bodies = [body(given, name, number, dumps) for number in range(each)]
+    bodies = [body(given, name, number, work, dumps) for number in range(each)]
     text = "" if bodies[0] == ["pass"] else HEAD
     text = HEAD_OF_DUMPS + text if dumps else text
     for number, lines in enumerate(bodies):
@@ -216,10 +225,11 @@ class SuiteFailed(Exception):
     """Something did not pass, or pytest ran another number of tests."""
 
 
-def run(home, count, few=False):
+def run(home, count, workers=0, few=False):
     """Runs the suite of `count` tests and returns the nanoseconds of the process,
     without those of the look, and what the reports said. With `few` pytest collects
-    all of them and runs the first ones."""
+    all of them and runs the first ones. `workers` are those of pytest-xdist, which is
+    not loaded for 0; they look at one time, so the longest look is taken off."""
     said, states = home / "reports.json", home / "temporary"
     said.unlink(missing_ok=True)
     env = {name: value for name, value in os.environ.items() if not name.startswith("PYTEST_")}
@@ -232,6 +242,8 @@ def run(home, count, few=False):
         env[suite_reports.FEW] = str(count)
     command = [sys.executable, "-m", "pytest", "-q", "-p", "suite_reports"]
     command.append(f"--basetemp={states}")
+    if workers:
+        command += ["-p", "xdist", "-n", str(workers)]
     # What pytest prints has directories in it, and nobody reads it here.
     quiet = dict.fromkeys(["stdin", "stdout", "stderr"], subprocess.DEVNULL)
     start = now()
@@ -249,9 +261,14 @@ def run(home, count, few=False):
         raise SuiteFailed(f"{len(bad)} of {count} tests did not pass, the first {bad[0]}")
     if code or ran != count:
         raise SuiteFailed(f"pytest ended with {code} after {ran} of {count} tests")
+    processes = workers or 1
+    if found["lost"]:
+        raise SuiteFailed(f"{len(found['lost'])} workers died, the first {found['lost'][0]}")
+    if len(found["first"]) != processes:
+        raise SuiteFailed(f"{len(found['first'])} processes ran tests, and not {processes}")
     if (home / "test_look.py").exists():
-        if len(looks) != 1:
-            raise SuiteFailed(f"{len(looks)} looks at the end, and not 1")
+        if len(looks) != processes:
+            raise SuiteFailed(f"{len(looks)} looks at the end, and not {processes}")
         if not all(look["passed"] for look in looks):
             raise SuiteFailed("the look at the end found another base, or no foreign keys")
         took -= max(look["ns"] for look in looks)
@@ -306,11 +323,12 @@ def medians(found):
 
 def figures(count, took, found):
     phases = found["took"]
-    seconds = [phases["setup"][0], *medians(found), sum(map(sum, phases.values()))]
+    seconds = [max(found["first"].values()), *medians(found), sum(map(sum, phases.values()))]
     return (took, count / (took / 1e9), *(s * 1e9 for s in seconds))
 
 
-def cell(group, base, given, name, count, directory, not_run=""):
+def cell(group, base, given, name, count, directory, *, name_of_cell="", not_run="",
+         workers=0, work=False, told=FIGURES, figures=figures):
     """One suite. It is written when it is first tried and stays, so that what pytest
     compiles of it is compiled before a round."""
     homes = []
@@ -320,25 +338,26 @@ def cell(group, base, given, name, count, directory, not_run=""):
             made, answers = expected(base, name, IN_A_FILE)
             homes.append(Path(directory) / f"suite-{next(NUMBERS)}")
             data = (made, answers, None, None)
-            write(homes[0], base, given, name, data, count // IN_A_FILE, IN_A_FILE)
+            write(homes[0], base, given, name, data, count // IN_A_FILE, IN_A_FILE, work)
         return homes[0]
 
     def guess():
-        took, found = run(home(), count, few=True)
-        return took / 1e9 + (count - TRIED) * (sum(medians(found)) + BETWEEN)
+        took, found = run(home(), count, workers, few=True)
+        rest = (count - TRIED) * (sum(medians(found)) + BETWEEN)
+        return took / 1e9 + rest / (workers or 1)
 
     def open_():
         suite = home()
-        return (lambda i: figures(count, *run(suite, count))), lambda: None
+        return (lambda i: figures(count, *run(suite, count, workers))), lambda: None
 
     if name in given.cannot:
         not_run = f"cannot: {given.cannot[name]}"
     return Cell(
         group,
-        given.name,
+        name_of_cell or given.name,
         open_,
-        figures=tuple(FIGURES),
-        unit=tuple(FIGURES.values()),
+        figures=tuple(told),
+        unit=tuple(told.values()),
         not_run=not_run,
         guess=guess,
     )

@@ -16,7 +16,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 WORK = ROOT / "target" / "bench-python"
-TOOLS = ["maturin==1.16.0", "pytest==9.2.0", "hypothesis==6.177.1"]
+TOOLS = ["maturin==1.16.0", "pytest==9.2.0", "hypothesis==6.177.1", "pytest-xdist==3.9.0"]
 LIBRARY = ["forklite", "python", "Cargo.toml", "Cargo.lock"]
 
 
