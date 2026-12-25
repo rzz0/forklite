@@ -1866,7 +1866,7 @@ A workflow of the repository (`.github/workflows/wheels.yml`) runs the same
 command on Linux x86-64 and arm64, Windows x86-64 and macOS arm64, so each
 of the four wheels is built and tested on the platform it is for. Its weekly
 run covers the four, and its run for a pull request leaves macOS out. Each
-wheel is tested on Python 3.11, the oldest it is for, and on one more: 3.14 for
+wheel is tested on Python 3.11, the oldest it is for, and on one more: 3.15 for
 Linux, and for Windows and macOS the one the runner comes with.
 A wheel that passed is kept as an artifact of the run. The workflow publishes
 nothing. Its Linux wheels are manylinux wheels that need glibc 2.28 or newer,

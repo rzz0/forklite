@@ -2,12 +2,17 @@ name: wheels
 
 # `just python` on the four platforms a wheel is meant for: Linux x86-64 and
 # arm64, Windows x86-64 and macOS arm64, each on a hosted runner of that
-# platform, with the Python the runner comes with or, for Linux, the 3.14 of
+# platform, with the Python the runner comes with or, for Linux, the 3.15 of
 # the image named below. Every job builds the wheel from the lock file,
 # installs it in a virtual environment the run makes and tests what was
 # installed. It then does the same with that wheel, not built again, on the
 # oldest Python the package declares (`just python-oldest`). A wheel that
 # passed both is kept as an artifact of the run, for a person to download.
+#
+# The Python of the Linux jobs is the newest release the image has, so that
+# what a new Python breaks is found here and not by who installs the wheel.
+# Nothing moves it by itself: when the image is moved to one with a newer
+# release, the step that names it moves too.
 #
 # One job, that of Linux x86-64, also makes the source distribution, compiles
 # it outside the repository and runs the tests on what that gave
@@ -22,7 +27,7 @@ name: wheels
 # The two Linux wheels are manylinux wheels, which a package index takes, and
 # they need glibc 2.28 or newer. Their jobs run in a container of the image
 # that PyPA, the group that maintains pip, makes for this: an AlmaLinux 8,
-# whose glibc is 2.28, with a recent gcc and several CPythons, 3.11 and 3.14
+# whose glibc is 2.28, with a recent gcc and several CPythons, 3.11 and 3.15
 # among them. The wheel is built there and both runs of the tests are there
 # too, so it is seen to load on the oldest glibc it is for. Built on the
 # runner itself, the extension asks for 2.34. `just python-tag` reads the tag
@@ -127,7 +132,7 @@ jobs:
           chmod +x "$init"
           "$init" -y --no-modify-path --profile minimal --default-toolchain none
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          echo "/opt/python/cp314-cp314/bin" >> "$GITHUB_PATH"
+          echo "/opt/python/cp315-cp315/bin" >> "$GITHUB_PATH"
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
       - run: rustup toolchain install
       - run: cargo xtask python

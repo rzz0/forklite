@@ -784,6 +784,45 @@ mod tests {
         );
     }
 
+    /// The Linux wheels are tested on the newest Python of the image too.
+    /// Which one is the newest no test here can tell, but the texts that say
+    /// what a wheel was tested on name the one the workflow takes.
+    #[test]
+    fn the_texts_state_the_newer_python_of_the_linux_wheels() {
+        let wheels = github_file("workflows/wheels.yml");
+        let (job, _) = jobs_of(&wheels);
+        let (before, _) = job.split_once("\n      - run: cargo xtask python\n").unwrap();
+        let mut paths = before.lines().filter_map(|line| line.split_once("/opt/python/"));
+        let path = paths.next().expect("a Python of the image on the PATH").1;
+        assert!(paths.next().is_none(), "one Python builds the wheel");
+        let abi = path.split('/').next().unwrap();
+        // The free-threaded one has a `t` at its end and takes no such wheel.
+        let (python, same) = abi.split_once('-').unwrap();
+        assert_eq!(python, same, "the CPython with the interpreter lock");
+        let minor: u32 = python.strip_prefix("cp3").and_then(|minor| minor.parse().ok()).unwrap();
+        let version = format!("3.{minor}");
+
+        let manifest = concat!(env!("CARGO_MANIFEST_DIR"), "/../python/pyproject.toml");
+        let manifest = fs::read_to_string(manifest).unwrap();
+        let oldest = python::oldest_declared(&manifest).expect("a `requires-python` line");
+        assert_ne!(oldest, version, "the wheel is tested on two Pythons");
+
+        let words = |text: &str| {
+            let words = text.split_whitespace().filter(|word| *word != "#");
+            words.collect::<Vec<_>>().join(" ")
+        };
+        let readme = concat!(env!("CARGO_MANIFEST_DIR"), "/../python/README.md");
+        let readme = words(&fs::read_to_string(readme).unwrap());
+        let head = words(wheels.split_once("\non:\n").unwrap().0);
+        for (file, text, says) in [
+            ("python/README.md", &readme, format!("on one more: {version} for Linux")),
+            ("wheels.yml", &head, format!("for Linux, the {version} of the image")),
+            ("wheels.yml", &head, format!("several CPythons, {oldest} and {version} among them")),
+        ] {
+            assert!(text.contains(&says), "{file} does not say `{says}`");
+        }
+    }
+
     /// Who has no wheel for their system is given the source distribution, so
     /// one that is kept was compiled and tested. It is of sources alone, for
     /// any platform, and one job is enough.
