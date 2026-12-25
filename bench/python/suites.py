@@ -350,6 +350,7 @@ def cell(group, base, given, name, count, directory, *, name_of_cell="", not_run
         suite = home()
         return (lambda i: figures(count, *run(suite, count, workers))), lambda: None
 
+    copied = base.bytes if given.name == ways.CopyOfFile.name else 0
     if name in given.cannot:
         not_run = f"cannot: {given.cannot[name]}"
     return Cell(
@@ -360,6 +361,8 @@ def cell(group, base, given, name, count, directory, *, name_of_cell="", not_run
         unit=tuple(told.values()),
         not_run=not_run,
         guess=guess,
+        # A state for each test and one for the look.
+        copies=lambda samples: ((count if samples else TRIED) + 1) * copied,
     )
 
 

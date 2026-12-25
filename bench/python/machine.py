@@ -54,7 +54,19 @@ def memory_gib():
     return round(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 2**30)
 
 
+def plain(note):
+    """The note, if nothing would be taken out of it. What stands in the place of a
+    word says that the word was there, so such a note is refused and not mended."""
+    if public(note) != note:
+        sys.exit(
+            "--note: something in it is a path, or could tell whose computer this is, "
+            "and the record is published: say it in other words, with no /"
+        )
+    return note
+
+
 def head(note):
+    said = plain(note) if note else "not said"
     built = wheel()
     return [
         f"recorded: {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}",
@@ -66,7 +78,7 @@ def head(note):
         "wheel: "
         + (f"{built[0]}, library at {built[1]}" if built else "NOT KNOWN, not by make_wheel.py"),
         f"scripts: {scripts()}",
-        f"also running: {public(note or 'not said')}",
+        f"also running: {said}",
     ]
 
 

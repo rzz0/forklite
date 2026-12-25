@@ -22,6 +22,9 @@ import machine
 from processes import public
 
 TRIED = 3  # samples in the try of a cell, after one that is not counted
+# Of each call of `run`, the bytes that the copies of its ways write to the disk, in
+# the tries and in all the rounds.
+COPIES = []
 
 
 @dataclass
@@ -41,6 +44,9 @@ class Cell:
     # Where a whole sample is too much for a try: tries less, and returns the
     # seconds a sample will take. The cell then has one sample a round.
     guess: Callable = None
+    # The bytes of the copies of a file that opening the cell and taking so many samples
+    # write to the disk. Of a guess it is asked with none.
+    copies: Callable = lambda samples: 0
     count: int = 0
     cost: float = 0.0  # seconds of one round, as far as the tries tell
     rounds: list = field(default_factory=list)
@@ -126,15 +132,21 @@ class DoesNotFit(Exception):
     """Raised by a cell that cannot be run now; its text says why."""
 
 
+def in_a_try(cell):
+    """How many samples a try takes."""
+    if cell.guess:
+        return 0
+    return TRIED + 1 if cell.unit == "ns" else 1
+
+
 def try_out(cell):
     if cell.guess:
         cell.count, cell.cost = 1, cell.guess()
         return
     began = time.perf_counter()
-    tried = TRIED + 1 if cell.unit == "ns" else 1
     took = []
     with opened(cell) as sample:
-        for i in range(tried):
+        for i in range(in_a_try(cell)):
             before = time.perf_counter()
             sample(i)
             took.append(time.perf_counter() - before)
@@ -171,8 +183,10 @@ def run(cells, rounds, seed, wait, say, estimate_only=False):
             raise
 
     say("# each cell tried a few times, which gives the counts and nothing else")
+    tries = 0
     for cell in cells:
         if not cell.not_run:
+            tries += cell.copies(in_a_try(cell))
             try:
                 saying_why(cell, try_out, cell)
             except DoesNotFit as why:
@@ -182,6 +196,12 @@ def run(cells, rounds, seed, wait, say, estimate_only=False):
     ready = [cell for cell in cells if not cell.not_run]
     minutes = rounds * sum(cell.cost for cell in ready) / 60
     say(f"# estimate: {minutes:.1f} minutes for {rounds} rounds of {len(ready)} cells")
+    copies = rounds * sum(cell.copies(cell.count) for cell in ready)
+    COPIES.append(tries + copies)
+    say(
+        f"# the copies of a file write about {copies / 1e9:.1f} GB to the disk in the "
+        f"rounds, and {tries / 1e9:.1f} in the tries"
+    )
     if estimate_only:
         return minutes
 

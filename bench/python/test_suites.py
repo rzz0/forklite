@@ -196,6 +196,17 @@ def test_what_a_failure_says_names_no_place(base, tmp_path):
     assert str(Path.home().name) not in text and "/" not in text and "\\" not in text
 
 
+def test_a_whole_run_and_its_estimate_write_under_100_gb(monkeypatch, tmp_path):
+    def store(shape):  # a file is a little larger than its name says
+        return bases.Base(shape, tmp_path / "none.db", 1, int(1.02 * shape.mb * 2**20), "")
+
+    monkeypatch.setattr(suites, "held", lambda *given: None)
+    every = [c for part in [suites, workers_part] for c in part.cells(store, tmp_path, False)]
+    timed = [cell for cell in every if not cell.not_run]
+    assert any(cell.copies(1) for cell in timed)
+    assert sum(3 * cell.copies(1) + 2 * cell.copies(0) for cell in timed) < 100e9
+
+
 def test_only_a_way_that_copies_files_asks_for_a_directory():
     asks = {way for way in ways.WAYS if "tmp_path_factory" in suites.of(way).conftest}
     assert asks == {ways.CopyOfFile}
