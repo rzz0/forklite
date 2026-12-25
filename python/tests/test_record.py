@@ -633,10 +633,12 @@ AS_DOT = r"""digraph record {
 def test_each_kind_of_event_is_drawn_as_it_is_written_here():
     record = an_episode_of_each_kind_of_event()
     messages = [event.message for event in record.events if event.message is not None]
-    assert len(messages) == 2 and all(len(" ".join(one.split())) <= 60 for one in messages)
+    # Drawn whole: the message of a refusal is longer than what is shown of one.
+    most = 200
+    assert len(messages) == 2 and all(len(" ".join(one.split())) <= most for one in messages)
     for drawn, wanted, number in (
-        (record.to_mermaid(), AS_MERMAID, "#{};"),
-        (record.to_dot(), AS_DOT, "&#{};"),
+        (record.to_mermaid(max_text=most), AS_MERMAID, "#{};"),
+        (record.to_dot(max_text=most), AS_DOT, "&#{};"),
     ):
         for message, name in zip(messages, ("MESSAGE", "OTHER")):
             written = re.sub("[^A-Za-z0-9 ]", lambda one: number.format(ord(one[0])), message)

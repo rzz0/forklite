@@ -60,10 +60,11 @@ impl Transaction {
     }
 
     /// Runs `work` on the connection of the transaction, with the
-    /// interpreter lock released.
+    /// interpreter lock released. `sql` is what it runs.
     fn run<T: Send>(
         &self,
         py: Python<'_>,
+        sql: Sql<'_>,
         work: impl FnOnce(&Connection) -> Result<T, Fail> + Send,
     ) -> PyResult<T> {
         let (state, given, refused) = (&self.state, &self.given, &self.refused);
@@ -71,10 +72,11 @@ impl Transaction {
             State::Open(tx) => {
                 let conn = tx.conn().ok_or(Fail::Closed(ENDED))?;
                 given.store(true, Ordering::Relaxed);
-                work(conn).inspect_err(|fail| {
+                work(conn).map_err(|fail| {
                     if fail.is_refusal() {
                         refused.store(true, Ordering::Relaxed);
                     }
+                    self.home.policy.explain(fail, sql)
                 })
             }
             State::Committed(_) | State::RolledBack => Err(Fail::Closed(ENDED)),
@@ -117,7 +119,7 @@ impl Transaction {
         params: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyList>> {
         let params = to_params(params)?;
-        self.run(py, |conn| sql::query(conn, sql, &params, self.home.limits))?.into_tuples(py)
+        self.run(py, sql, |conn| sql::query(conn, sql, &params, self.home.limits))?.into_tuples(py)
     }
 
     /// As `query`, with each row as a dict keyed by column name.
@@ -129,7 +131,7 @@ impl Transaction {
         params: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyList>> {
         let params = to_params(params)?;
-        self.run(py, |conn| sql::query(conn, sql, &params, self.home.limits))?.into_dicts(py)
+        self.run(py, sql, |conn| sql::query(conn, sql, &params, self.home.limits))?.into_dicts(py)
     }
 
     /// The first rows of one statement, and whether they are all of them, as
@@ -147,7 +149,7 @@ impl Transaction {
     ) -> PyResult<QueryPreview> {
         let params = to_params(params)?;
         let limits = self.home.limits.within(max_rows, max_bytes);
-        QueryPreview::new(py, self.run(py, |conn| sql::preview(conn, sql, &params, limits))?)
+        QueryPreview::new(py, self.run(py, sql, |conn| sql::preview(conn, sql, &params, limits))?)
     }
 
     /// Runs one statement and returns how many rows it changed. A statement
@@ -160,7 +162,7 @@ impl Transaction {
         params: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<u64> {
         let params = to_params(params)?;
-        self.run(py, |conn| sql::execute(conn, sql, &params))
+        self.run(py, sql, |conn| sql::execute(conn, sql, &params))
     }
 
     /// Runs one statement once per set of parameters and returns how many
@@ -172,12 +174,12 @@ impl Transaction {
         seq_of_params: &Bound<'_, PyAny>,
     ) -> PyResult<u64> {
         let many = to_many(seq_of_params)?;
-        self.run(py, |conn| sql::execute_many(conn, sql, &many))
+        self.run(py, sql, |conn| sql::execute_many(conn, sql, &many))
     }
 
     /// Runs several statements separated by semicolons.
     fn executescript(&self, py: Python<'_>, sql: Sql<'_>) -> PyResult<()> {
-        self.run(py, |conn| sql::script(conn, sql))
+        self.run(py, sql, |conn| sql::script(conn, sql))
     }
 
     /// Commits and returns the result as a new snapshot. The transaction

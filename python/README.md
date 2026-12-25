@@ -152,7 +152,12 @@ and `loads`:
 Under the first three a statement cannot reach a file, attach a database,
 load an extension, change a setting of its connection, or end the
 transaction it runs in. One that tries raises `SqliteError`, with SQLite's
-`not authorized`, and changes nothing. The presets are those of the Rust
+`not authorized`, and changes nothing. After those words the message names the
+policy, `"dml_ddl"` for example, and says that a `Fork` is under none. With a
+[page quota](#how-many-pages-a-call-may-hold), which refuses savepoints in the
+same words, a bare `not authorized` stays bare if `savepoint`, `release` or
+`rollback` is anywhere in the text of the call, in a literal, a comment or
+another statement of a script too. The presets are those of the Rust
 crate, which holds each to a table of every statement, function and pragma
 of SQLite.
 

@@ -324,6 +324,15 @@ moving to a new major version of `rusqlite` counts as a breaking change.
   to its end. `query` answers as it did.
   `Episode.sql_preview` is the same for an episode, and the event of a record
   says with `finished` whether the rows were whole.
+- In the Python package the error of a statement that the policy of the
+  database refused says so after SQLite's words, which were all it said: the
+  name of the policy, and that a `Fork` is under none. With a page quota, which
+  refuses savepoints in the same words, a bare `not authorized` stays bare if
+  `savepoint`, `release` or `rollback` is anywhere in the text. The class and
+  the codes of the error are the same. The message of a refused function no
+  longer has the SQL in it, nor the offset at which the function is. An error
+  of an FTS5 table whose own name begins with `not authorized to use function`
+  no longer counts as a refusal in `Episode.stats` and in a record.
 - Tests: every cell of the variant matrix is compared with its record on each
   run, and the long differential run takes its first seed from
   `FORKLITE_FIRST_SEED`.

@@ -53,21 +53,45 @@ pub(crate) enum Fail {
     /// The statement returned more than the database hands to Python, or
     /// the diff has more.
     Limit(String),
+    /// The policy refused the statement, and the text says so. The code is the
+    /// extended one SQLite gave.
+    Refused {
+        text: String,
+        code: i32,
+    },
 }
 
 impl Fail {
-    /// Whether the policy refused the statement. One that calls a function
-    /// the policy refuses fails with the code of a misspelt one, and only
-    /// the message, which begins with these words, tells the two apart.
+    /// Whether SQLite was told to refuse the statement, by the policy or by
+    /// the quota, which refuses savepoints. One that calls a function the
+    /// policy refuses fails with the code of a misspelt one, and only the
+    /// message tells the two apart.
     pub(crate) fn is_refusal(&self) -> bool {
+        self.refusal().is_some()
+    }
+
+    /// The extended code and the words of SQLite, if this is a refusal.
+    ///
+    /// With `SQLITE_ERROR` the words have to be SQLite's to the end: after
+    /// the last colon there is the name of a function it knows, and nothing
+    /// more. Other errors of that code can begin with a name out of the
+    /// schema. `x: table does not support scanning` is one, where `x` is what
+    /// somebody called a table of FTS5.
+    pub(crate) fn refusal(&self) -> Option<(i32, &str)> {
         let Fail::Lib(forklite::Error::Sqlite(e)) = self else {
-            return false;
+            return None;
         };
-        match extended_code(e).map(|code| code & PRIMARY) {
-            Some(ffi::SQLITE_AUTH) => true,
-            Some(ffi::SQLITE_ERROR) => e.to_string().starts_with("not authorized to use function"),
+        let (code, words) = reported(e)?;
+        let refused = match code & PRIMARY {
+            ffi::SQLITE_AUTH => true,
+            ffi::SQLITE_ERROR => {
+                words.strip_prefix("not authorized to use function: ").is_some_and(|name| {
+                    name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+                })
+            }
             _ => false,
-        }
+        };
+        refused.then_some((code, words))
     }
 }
 
@@ -86,7 +110,10 @@ impl From<rusqlite::Error> for Fail {
 impl From<Fail> for PyErr {
     fn from(fail: Fail) -> PyErr {
         match fail {
-            Fail::Lib(forklite::Error::Sqlite(e)) => sqlite_error(&e),
+            Fail::Lib(forklite::Error::Sqlite(e)) => {
+                sqlite_error(e.to_string(), reported(&e).map(|(code, _)| code))
+            }
+            Fail::Refused { text, code } => sqlite_error(text, Some(code)),
             Fail::Lib(e @ forklite::Error::InvalidImage(_)) => {
                 InvalidImageError::new_err(e.to_string())
             }
@@ -107,13 +134,17 @@ impl From<Fail> for PyErr {
 /// extends.
 const PRIMARY: i32 = 0xff;
 
-/// The extended result code of an error SQLite reported.
-fn extended_code(e: &rusqlite::Error) -> Option<i32> {
+/// The extended result code of an error SQLite reported, and its words.
+fn reported(e: &rusqlite::Error) -> Option<(i32, &str)> {
     // The two shapes in which `rusqlite` hands over what SQLite reported:
-    // the second is an error of the SQL text, with where in the text it is.
+    // the second is an error of the SQL text, with that text and where in it
+    // the error is.
     match e {
-        rusqlite::Error::SqliteFailure(error, _) | rusqlite::Error::SqlInputError { error, .. } => {
-            Some(error.extended_code.get())
+        rusqlite::Error::SqliteFailure(error, words) => {
+            Some((error.extended_code.get(), words.as_deref().unwrap_or_default()))
+        }
+        rusqlite::Error::SqlInputError { error, msg, .. } => {
+            Some((error.extended_code.get(), msg.as_str()))
         }
         _ => None,
     }
@@ -124,9 +155,9 @@ fn extended_code(e: &rusqlite::Error) -> Option<i32> {
 /// (`SQLITE_INTERRUPT`) and one over its quota (`SQLITE_FULL`) without
 /// reading the message. An error SQLite did not report, such as text with a
 /// second statement in it, has neither, and keeps the `None` of the class.
-fn sqlite_error(e: &rusqlite::Error) -> PyErr {
-    let err = SqliteError::new_err(e.to_string());
-    let Some(extended) = extended_code(e) else {
+fn sqlite_error(text: String, extended: Option<i32>) -> PyErr {
+    let err = SqliteError::new_err(text);
+    let Some(extended) = extended else {
         return err;
     };
     let coded = Python::attach(|py| {
