@@ -77,6 +77,17 @@ def _is(found, wanted):
     return _storage(found) == _storage(wanted) and found == wanted
 
 
+# The types whose equal values have one hash. One made from them can have an
+# equality of its own.
+_EXACT = (type(None), int, float, str, bytes)
+
+
+def _content(row, names):
+    """The values of a row under `names`. Two are equal where `_is` says so of
+    each value."""
+    return tuple((_storage(row[name]), row[name]) for name in names)
+
+
 def _column(name):
     if not isinstance(name, str):
         raise TypeError(f"the name of a column is a str, not a {type(name).__name__}")
@@ -192,6 +203,9 @@ class Changes:
         # of a table is found there.
         self._read = {}
         self._found_by = {}
+        # Where the rows with the same values are in a list of the diff, by the
+        # table, the kind and the columns that calls named rows by.
+        self._places = {}
 
     @property
     def diff(self):
@@ -502,22 +516,47 @@ class Changes:
     def _matching(self, table, kind, where):
         """The places in the list of `kind` of the rows `where` names. A row
         that is gone is read only where its key does not tell it apart."""
-        found = range(len(getattr(table, kind)))
-        side = self._was if kind == "deleted" else self._now
         # The key first: it is known of every row.
         of_key = {name: value for name, value in where.items() if name in table.key}
         rest = {name: value for name, value in where.items() if name not in table.key}
-        for part in (of_key, rest):
-            if part:
-                found = [
-                    at
-                    for at in found
-                    if all(
-                        _is(value, part[name])
-                        for name, value in side(table, kind, at, part).items()
-                    )
-                ]
-        return list(found)
+        if not of_key:
+            return self._places_of(table, kind, rest)
+        found = self._places_of(table, kind, of_key)
+        return self._those_with(table, kind, rest, found) if rest else found
+
+    def _places_of(self, table, kind, values):
+        """The places of the rows with `values`. The first call for these
+        columns looks at every row, and no other call for them does."""
+        every = range(len(getattr(table, kind)))
+        if any(type(value) not in _EXACT for value in values.values()):
+            # What such a value is equal to is its own to say, of each row.
+            return self._those_with(table, kind, values, every)
+        names = tuple(sorted(values))
+        places = self._places.get((table.name, kind, names))
+        if places is None:
+            places = {}
+            for at in every:
+                # Read in the order of the caller, whom an error is told of.
+                row = self._side(kind)(table, kind, at, values)
+                places.setdefault(_content(row, names), []).append(at)
+            self._places[table.name, kind, names] = places
+        return places.get(_content(values, names), [])
+
+    def _those_with(self, table, kind, values, places):
+        """Those of `places` whose row has `values`."""
+        side = self._side(kind)
+        return [
+            at
+            for at in places
+            if all(
+                _is(value, values[name]) for name, value in side(table, kind, at, values).items()
+            )
+        ]
+
+    def _side(self, kind):
+        """What reads the values `where` goes by: of a row that is gone, those
+        it had."""
+        return self._was if kind == "deleted" else self._now
 
     def _now(self, table, kind, at, names):
         """The values of the columns `names` of a row, as `after` has it."""
