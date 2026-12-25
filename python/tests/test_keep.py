@@ -41,6 +41,7 @@ from test_map import (
     tracing,
     values,
     within,
+    without_the_collector,
     writes,
 )
 
@@ -928,7 +929,8 @@ def test_an_exception_that_is_sent_during_a_write_is_told_in_the_outcome(tmp_pat
     sender = threading.Thread(target=sends, daemon=True)
     sender.start()
     keep = Keep(tmp_path, always)
-    outcomes = mapped(standing(before), lambda _episode, item: item, range(4), 1, keep=keep)
+    with without_the_collector():
+        outcomes = mapped(standing(before), lambda _episode, item: item, range(4), 1, keep=keep)
     sender.join(HELD)
     assert values(outcomes) == [0, 1, 2, 3]
     assert ["Sent" in (outcome.keep_error or "") for outcome in outcomes] == [

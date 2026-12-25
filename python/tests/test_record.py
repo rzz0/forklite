@@ -28,6 +28,7 @@ import forklite
 import forklite.env
 from forklite import _record
 from forklite.env import Environment, Episode, Record
+from test_map import without_the_collector
 
 ROWS = 30
 COUNT = "SELECT count(*) FROM t"
@@ -1886,16 +1887,17 @@ def test_an_exception_that_is_sent_to_a_thread_stops_no_other_episode():
                 caught += 1
 
     thread = threading.Thread(target=works, daemon=True)
-    thread.start()
-    try:
-        for number in range(200):
-            assert ready.get(timeout=WAIT) == number
-            other.sql(COUNT)
-            send(ctypes.c_ulong(thread.ident), ctypes.py_object(Sent))
-        assert ready.get(timeout=WAIT) == 200
-    finally:
-        done.set()
-    thread.join(WAIT)
+    with without_the_collector():
+        thread.start()
+        try:
+            for number in range(200):
+                assert ready.get(timeout=WAIT) == number
+                other.sql(COUNT)
+                send(ctypes.c_ulong(thread.ident), ctypes.py_object(Sent))
+            assert ready.get(timeout=WAIT) == 200
+        finally:
+            done.set()
+        thread.join(WAIT)
     assert not thread.is_alive()
     assert [event.episode for event in record.events].count(3) == 200
     assert_whole(record)
