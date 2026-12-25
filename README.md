@@ -34,7 +34,7 @@ one it is talking about.
 |---|---|---|
 | **Released** | `forklite` 0.2.0 on crates.io | `Db`, `Snapshot` and `Fork`; `apply`, `read`, `fork`, `promote`, `compare_and_promote`; import and export of a database image. Everything on this page is about this, unless it says otherwise. 0.2.0 has changes that break code written for 0.1, and [CHANGELOG.md](https://github.com/rzz0/forklite/blob/main/CHANGELOG.md) lists them |
 | **Experimental** | In the crate 0.2.0, hidden from the documentation and not part of the stable API | Transactions that are handed out (`Snapshot::begin`), a row-by-row comparison of two snapshots (`Snapshot::diff`), its counts, its first rows and what it covers (`Snapshot::diff_summary`, `Snapshot::diff_preview`, `Snapshot::diff_coverage`), the exact length of a snapshot in bytes and the page size SQLite gave it (`Snapshot::size_bytes`, `Snapshot::sqlite_page_size`), and three options that hold SQL the program did not write: a policy, a deadline and a page quota. They change without notice |
-| **Not released** | The `main` branch, [python/](https://github.com/rzz0/forklite/blob/main/python/README.md) | A Python package over the same engine, with episodes for evaluating a program that writes SQL, a plugin for pytest and checks of what a test changed. It is not on PyPI |
+| **Released, alpha** | `forklite` 0.2.0 on PyPI, [python/](https://github.com/rzz0/forklite/blob/main/python/README.md) | A Python package over the same engine, with episodes for evaluating a program that writes SQL, a plugin for pytest and checks of what a test changed. Its names may still change in any 0.x version |
 
 ## What it is for
 
@@ -45,9 +45,9 @@ some of them. How far each use has been taken:
 |---|---|
 | A planner or solver that tries many next moves from one state, scores each with a query and continues from the best few (beam search, Monte Carlo tree search, best-first search) | Released. The [`beam`](https://github.com/rzz0/forklite/blob/main/forklite/examples/beam.rs) and [`mcts`](https://github.com/rzz0/forklite/blob/main/forklite/examples/mcts.rs) examples, and the two shapes the [benchmarks](https://github.com/rzz0/forklite/blob/main/docs/benchmarks.md) measure |
 | A tool with several candidate changes for a database, such as migrations or data repairs, that runs each against the real data and keeps the one that passes its checks | Released. The [`candidates`](https://github.com/rzz0/forklite/blob/main/forklite/examples/candidates.rs) example and its tests |
-| Tests that all start from one preloaded database, commit freely and run in parallel | Released. The [`fixtures`](https://github.com/rzz0/forklite/blob/main/forklite/examples/fixtures.rs) example. The crate has no integration with a test framework: the tests call the library. Repository only: the [Python package](#python-in-the-repository-not-released) has a plugin for pytest |
+| Tests that all start from one preloaded database, commit freely and run in parallel | Released. The [`fixtures`](https://github.com/rzz0/forklite/blob/main/forklite/examples/fixtures.rs) example. The crate has no integration with a test framework: the tests call the library. The [Python package](#python-alpha), which is alpha, has a plugin for pytest |
 | A simulation that branches at every decision and compares the outcomes | Released API. No example or measurement of its own; it has the shape of the search |
-| Evaluating a program that writes SQL, an agent for one: each attempt on its own line of versions, with a way back and a record of what it changed | Repository only: the episodes of the [Python package](#python-in-the-repository-not-released), over the experimental policy and limits. Not measured with a model in the loop, and where each step waits for a model the speed of a branch does not show ([When not to use it](#when-not-to-use-it)) |
+| Evaluating a program that writes SQL, an agent for one: each attempt on its own line of versions, with a way back and a record of what it changed | Released, alpha: the episodes of the [Python package](#python-alpha), over the experimental policy and limits. Not measured with a model in the loop, and where each step waits for a model the speed of a branch does not show ([When not to use it](#when-not-to-use-it)) |
 
 With stock SQLite the choices are to copy the database for every branch,
 which is slow and takes memory in proportion to its size, or to use
@@ -483,23 +483,23 @@ in full.
   system library linked in place of the bundled one, fails with
   `Error::UnsupportedSqlite`: keep the bundled SQLite.
 
-## Python (in the repository, not released)
+## Python (alpha)
 
-The repository has a Python package, a binding to this crate with SQLite
-compiled in. It is not released and not on PyPI, and its names may still
-change. It is built from a checkout, with Python 3.11 or newer and a Rust
-toolchain:
+`forklite` on PyPI is a Python package, a binding to this crate with SQLite
+compiled in. 0.2.0 is its first release and is alpha: its names may still
+change in any 0.x version, and the last three modules below are provisional.
 
 ```sh
-cargo xtask python
+pip install forklite
 ```
 
-builds the wheel in a new virtual environment under `target/python`,
-installs it there and runs its tests.
+There are wheels for CPython 3.11 or newer, but not for its free-threaded
+build, on Linux (x86-64 and arm64, with glibc 2.28 or newer), Windows (x86-64)
+and macOS (arm64). Its own page, named below, says what it needs elsewhere.
 
 | Module | What it is for |
 |---|---|
-| `forklite` | Snapshots, transactions and forks, as the crate has them, and what the crate keeps experimental: the comparison of two snapshots, the policy (on by default there), the deadline and the page quota. It adds a bound on the rows and bytes one statement returns, and a call that gives the first rows of a longer result |
+| `forklite` | Snapshots, transactions and forks, as the crate has them, and what the crate keeps experimental: the comparison of two snapshots, the policy (on by default there, and never on a fork), the deadline and the page quota. It adds a bound on the rows and bytes one statement returns, and a call that gives the first rows of a longer result |
 | [`forklite.env`](https://github.com/rzz0/forklite/blob/main/python/README.md#episodes-forkliteenv) | Evaluating a program that writes SQL: one base, and an *episode* for each attempt, a line of snapshots that no other episode sees. An episode goes back, branches, and can keep a record of what it did, as data or as the text of a drawing |
 | [`forklite.testing`](https://github.com/rzz0/forklite/blob/main/python/README.md#checking-what-changed-forklitetesting) | Tests that say which rows they expect to have changed, and that no other did |
 | [`forklite.pytest_plugin`](https://github.com/rzz0/forklite/blob/main/python/README.md#keeping-the-databases-of-the-tests-that-failed) | A fork of one base for each test, and the databases of the tests that failed, kept in files when asked for. It works with several processes, under pytest-xdist |

@@ -309,30 +309,31 @@ compiling or from working is marked **Breaking**.
   out as an `OpenTransaction`, for a caller that cannot give `apply` a
   closure. Both are hidden from the documentation and are not part of the
   stable API.
-- The Python package has `query_preview`, of a `Snapshot` and of a
-  `Transaction`: the first rows of a statement, up to a limit of rows and one
-  of bytes, and whether they are all of them, where `query` over its limit
-  raises and returns nothing. A statement that SQLite says only reads is
-  stopped at the limit, and does and fails at nothing past it. Any other runs
-  to its end. `query` answers as it did.
-  `Episode.sql_preview` is the same for an episode, and the event of a record
-  says with `finished` whether the rows were whole.
-- In the Python package the error of a statement that the policy of the
-  database refused says so after SQLite's words, which were all it said: the
-  name of the policy, and that a `Fork` is under none. With a page quota, which
-  refuses savepoints in the same words, a bare `not authorized` stays bare if
-  `savepoint`, `release` or `rollback` is anywhere in the text. The class and
-  the codes of the error are the same. The message of a refused function no
-  longer has the SQL in it, nor the offset at which the function is. An error
-  of an FTS5 table whose own name begins with `not authorized to use function`
-  no longer counts as a refusal in `Episode.stats` and in a record.
-- The Python wheel carries its licence texts, the notice of rusqlite, and the
-  address of the repository.
 - Tests: every cell of the variant matrix is compared with its record on each
   run, and the long differential run takes its first seed from
   `FORKLITE_FIRST_SEED`.
 - CI: every week, the long differential run on new seeds, and the tests on
   the newest SQLite `cargo update` reaches and on SQLite's trunk.
+
+### The Python package, 0.2.0 (alpha)
+
+The first release of `forklite` on PyPI, a binding to the crate 0.2.0. It is
+alpha: a name may still change in any 0.x version.
+
+- `Database`, `Snapshot`, `Transaction` and `Fork`. The SQL of a `Snapshot` and
+  of a `Transaction` is held to a policy and to limits on what a statement
+  returns, which are on by default, and to a deadline and a page quota when they
+  are given. A `Fork` is under none of these.
+- What differs between two snapshots, as rows, counts or the first rows.
+- `forklite.env`: episodes over one base, for evaluating a program that writes
+  SQL.
+- Provisional: `forklite.testing`, `forklite.pytest_plugin` and
+  `forklite.catalog`.
+- Wheels for CPython 3.11 or newer, but not for its free-threaded build, on
+  Linux x86-64 and arm64 (glibc 2.28 or newer), Windows x86-64 and macOS arm64,
+  and a source distribution.
+
+[python/README.md](python/README.md) is its documentation.
 
 ## 0.1.1
 
