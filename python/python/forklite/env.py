@@ -86,6 +86,14 @@ __all__ = [
 # by the release and by who built it: `codeop` does in the Python of Debian and
 # Ubuntu, `importlib.util` from 3.14.9 on. Not every Python has them all. The
 # codec of a source file may be any: these are the usual ones.
+#
+# The last five are for 3.15 on. There any text imports `_colorize`, and that of
+# an attribute that is not there `inspect`. That of a module that is not found
+# looks for one built for another Python: `importlib.readers` brings what that
+# takes, some thirty modules with `zipfile` and `tempfile` among them,
+# `_adapters` is for a module of a package, and `cp437` is the codec of the
+# names in an archive, for a package that is in one. An older Python makes its
+# texts without them and is spared the time they take to import.
 for _late in (
     "_suggestions",
     "ast",
@@ -97,6 +105,17 @@ for _late in (
     "encodings.latin_1",
     "encodings.utf_8_sig",
     "importlib.util",
+    *(
+        (
+            "_colorize",
+            "encodings.cp437",
+            "importlib.readers",
+            "importlib.resources._adapters",
+            "inspect",
+        )
+        if sys.version_info >= (3, 15)
+        else ()
+    ),
 ):
     try:
         import_module(_late)
@@ -350,14 +369,18 @@ class Environment:
         comes while Python imports a module can leave the lock of its imports
         taken, and `map` then waits for good if a call or a text imports
         another. A text imports the codec of a source file it has a line of,
-        unless that is UTF-8, ASCII or Latin-1 or was used before. If there are
-        several, one that is not an `Exception` is raised before one that is,
-        and then the first. The outcomes so far are its attribute `outcomes`: a
-        list in the order of the items with a place for each call that had
-        begun, and `None` in the place of a call that has no outcome: it ended
-        by an exception that is not an `Exception`, or one was sent before the
-        outcome was made. An error that comes before `map` has set itself up,
-        such as that of a wrong argument, has no `outcomes`.
+        unless that is UTF-8, ASCII or Latin-1 or was used before. It can also
+        run code that imports, and no list made beforehand has that: to say
+        more of an error, Python may import the module or the package it is
+        about, once more if that failed, and read attributes of the object that
+        lacks one. If there are several, one that is not an `Exception` is
+        raised before one that is, and then the first. The outcomes so far are
+        its attribute `outcomes`: a list in the order of the items with a place
+        for each call that had begun, and `None` in the place of a call that
+        has no outcome: it ended by an exception that is not an `Exception`, or
+        one was sent before the outcome was made. An error that comes before
+        `map` has set itself up, such as that of a wrong argument, has no
+        `outcomes`.
 
         Another interrupt that follows does not cut the wait short, unless it
         comes in the few steps in which `map` puts an interrupt away: then it
@@ -732,14 +755,23 @@ def _message(error):
 
 
 def _text(error):
-    """The exception as Python prints it."""
+    """The exception as Python prints it, or what can be told of it."""
     try:
         return "".join(traceback.format_exception(error))
     except Exception as other:
-        return (
-            f"{_name(type(error))}: {_message(error)}\n"
-            f"<the exception has no traceback: its text failed with {_name(type(other))}>\n"
-        )
+        failed = _name(type(other))
+    message = f"{_name(type(error))}: {_message(error)}\n"
+    try:
+        # The frames alone, for which Python asks nothing of the error. From
+        # 3.15 on the text fails for a package that fails to import a module of
+        # its own: Python imports the package again to look for that module.
+        frames = "".join(traceback.format_tb(BaseException.__traceback__.__get__(error)))
+    except Exception:
+        return f"{message}<the exception has no traceback: its text failed with {failed}>\n"
+    return (
+        f"Traceback (most recent call last):\n{frames}{message}"
+        f"<there is no more of the exception: its text failed with {failed}>\n"
+    )
 
 
 class Keep:
