@@ -8,6 +8,9 @@ description = "Forkable in-memory SQLite databases with copy-on-write snapshots"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT OR Apache-2.0"
+# Copies of the two at the root: a pattern may not lead out of this directory.
+# tests/test_metadata.py holds what is installed equal to those.
+license-files = ["LICENSE-APACHE", "LICENSE-MIT"]
 keywords = ["sqlite", "database", "snapshot", "copy-on-write", "branching"]
 classifiers = [
     "Development Status :: 3 - Alpha",
@@ -17,6 +20,9 @@ classifiers = [
     "Typing :: Typed",
 ]
 dynamic = ["version"]
+
+[project.urls]
+Repository = "https://github.com/rzz0/forklite"
 
 [project.optional-dependencies]
 test = ["pytest>=8", "hypothesis>=6", "pytest-xdist>=3.7"]
