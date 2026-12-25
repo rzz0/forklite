@@ -7,6 +7,7 @@ after `WAIT_AGAIN` if three before it still have not.
 """
 
 import _thread
+import contextlib
 import ctypes
 import dis
 import gc
@@ -107,6 +108,22 @@ class Boom(Exception):
 class Sent(Exception):
     """What a package that puts a limit on the time of a thread sends to it,
     with `PyThreadState_SetAsyncExc`."""
+
+
+@contextlib.contextmanager
+def without_the_collector():
+    """For a test that sends an exception to a thread and waits for it. The
+    collector runs code of others in whichever thread it comes, as hypothesis
+    has a function in `gc.callbacks`, and what is raised there is printed and
+    goes nowhere: the exception would never come to the test. It is entered
+    before the thread starts, so none is in a collection."""
+    on = gc.isenabled()
+    gc.disable()
+    try:
+        yield
+    finally:
+        if on:
+            gc.enable()
 
 
 class Halt(BaseException):
