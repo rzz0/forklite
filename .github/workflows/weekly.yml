@@ -10,6 +10,8 @@ name: weekly
 #   with libFuzzer under AddressSanitizer.
 # - `just seeds`: the long differential run of the full verification, on 64
 #   seeds taken from the clock.
+# - `just evidence` on macOS: what the `verify` job of ci.yml runs on Linux
+#   and Windows.
 # - `just sqlite-newest`: the tests on the newest SQLite a user gets from
 #   `cargo update`, and whether the library accepts that version.
 # - `just sqlite-trunk`: the tests on SQLite as it will be released next.
@@ -19,6 +21,14 @@ name: weekly
 # released; neither must stop a pull request that changed something else.
 # They run every week, on demand, and on a pull request that changes what
 # they look at, where a red run is read by a person.
+#
+# The run on macOS is the exception: no pull request starts it. A hosted
+# macOS runner is not always assigned, and a job that waits for one ends
+# without having run, which on a pull request is a red mark that says nothing
+# about the change. A change that breaks the library only there is found by
+# the next weekly run, after its merge. It is here and not in wheels.yml
+# because it tests the library and not a wheel, and because the job `report`
+# below tells of a weekly run that failed.
 #
 # The last two are where a new SQLite is tested first. Connection reuse
 # rests partly on how SQLite behaves and not on what it documents
@@ -107,6 +117,21 @@ jobs:
             fi
           done
 
+  macos:
+    # The whole verification, on the one system no pull request runs it on.
+    # The condition leaves the job listed as skipped on a pull request that
+    # starts this workflow, as `report` is. A test in xtask/ holds it.
+    if: github.event_name != 'pull_request'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - run: rustup toolchain install
+      - run: cargo xtask evidence
+      - name: Show the evidence file on the run's page
+        if: always()
+        shell: bash
+        run: cat target/verify/evidence.md >> "$GITHUB_STEP_SUMMARY"
+
   sqlite-newest:
     # The update is made in a copy of the tree, so the lock file that was
     # checked out is not what this job tests, on purpose.
@@ -146,9 +171,11 @@ jobs:
   report:
     # A weekly run that failed opens an issue, unless one is already open.
     # Nobody is watching a scheduled run; a pull request and a run started by
-    # hand have someone reading them.
-    needs: [mutants, fuzz, seeds, sqlite-newest, sqlite-trunk]
-    if: failure() && github.event_name == 'schedule'
+    # hand have someone reading them. A macOS job that got no runner has not
+    # failed: it ends as cancelled, or with a word GitHub does not document,
+    # so for that job anything but `success` is reported.
+    needs: [mutants, fuzz, seeds, macos, sqlite-newest, sqlite-trunk]
+    if: github.event_name == 'schedule' && (failure() || needs.macos.result != 'success')
     runs-on: ubuntu-latest
     permissions:
       issues: write
@@ -165,5 +192,5 @@ jobs:
             gh issue create --repo "$GITHUB_REPOSITORY" --title "$TITLE" \
               --body "The weekly run failed: $RUN
 
-          For \`mutants\`, the summary of the job lists each change to the page table that no test caught and each that ran past the time limit. A missed mutant is a test to write, or, when no test can tell the change apart, a line of \`.cargo/mutants.toml\` that says why. For \`fuzz\`, the log of the step prints the input that failed; it becomes a test of the library before the fix. For \`seeds\`, the summary names the seed; \`FORKLITE_FIRST_SEED\` set to it runs the same history again, and the fix is in the library, not in the test. For \`sqlite-newest\` and \`sqlite-trunk\`, the summary says which SQLite ran: a test that fails there is a finding about that version to write up in docs/correctness.md, and a run in which only the step \`newest-sqlite-accepted\` fails means the suites pass on a version the library still refuses, which a release fixes by widening \`TESTED_SQLITE\`."
+          For \`mutants\`, the summary of the job lists each change to the page table that no test caught and each that ran past the time limit. A missed mutant is a test to write, or, when no test can tell the change apart, a line of \`.cargo/mutants.toml\` that says why. For \`fuzz\`, the log of the step prints the input that failed; it becomes a test of the library before the fix. For \`seeds\`, the summary names the seed; \`FORKLITE_FIRST_SEED\` set to it runs the same history again, and the fix is in the library, not in the test. For \`macos\`, the summary is the evidence file of the full verification; a job with no step run got no runner, and the workflow is started by hand to try again. For \`sqlite-newest\` and \`sqlite-trunk\`, the summary says which SQLite ran: a test that fails there is a finding about that version to write up in docs/correctness.md, and a run in which only the step \`newest-sqlite-accepted\` fails means the suites pass on a version the library still refuses, which a release fixes by widening \`TESTED_SQLITE\`."
           fi
