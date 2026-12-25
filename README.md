@@ -23,7 +23,7 @@ it.
 
 ## What is released, and what is not
 
-This page describes three things that are not equally ready, and says which
+This page describes four things that are not equally ready, and says which
 one it is talking about.
 
 | | Where it is | What it is |
@@ -31,7 +31,7 @@ one it is talking about.
 | **Released** | `forklite` 0.1.1 on crates.io | `Db`, `Snapshot` and `Fork`; `apply`, `read`, `fork`, `promote`, `compare_and_promote`; import and export of a database image. Everything on this page is about this, unless it says otherwise |
 | **In the repository** | The `main` branch, for the next release | The same API, with changes that break code written for 0.1: the error and statistics types gain variants and fields, and a database is refused on a SQLite the release was not tested with. [CHANGELOG.md](CHANGELOG.md) lists them |
 | **Experimental** | The `main` branch, hidden from the documentation and not part of the stable API | Transactions that are handed out (`Snapshot::begin`), a row-by-row comparison of two snapshots (`Snapshot::diff`), its counts, its first rows and what it covers (`Snapshot::diff_summary`, `Snapshot::diff_preview`, `Snapshot::diff_coverage`), the exact length of a snapshot in bytes and the page size SQLite gave it (`Snapshot::size_bytes`, `Snapshot::sqlite_page_size`), and three options that hold SQL the program did not write: a policy, a deadline and a page quota. They change without notice |
-| **Not released** | The `main` branch, [python/](python/README.md) | A Python package over the same engine, with episodes for evaluating a program that writes SQL. It is not on PyPI |
+| **Not released** | The `main` branch, [python/](python/README.md) | A Python package over the same engine, with episodes for evaluating a program that writes SQL, a plugin for pytest and checks of what a test changed. It is not on PyPI |
 
 ## What it is for
 
@@ -42,7 +42,7 @@ some of them. How far each use has been taken:
 |---|---|
 | A planner or solver that tries many next moves from one state, scores each with a query and continues from the best few (beam search, Monte Carlo tree search, best-first search) | Released. The [`beam`](forklite/examples/beam.rs) and [`mcts`](forklite/examples/mcts.rs) examples, and the two shapes the [benchmarks](docs/benchmarks.md) measure |
 | A tool with several candidate changes for a database, such as migrations or data repairs, that runs each against the real data and keeps the one that passes its checks | Released. The [`candidates`](forklite/examples/candidates.rs) example and its tests |
-| Tests that all start from one preloaded database, commit freely and run in parallel | Released. The [`fixtures`](forklite/examples/fixtures.rs) example. There is no integration with a test framework: the tests call the library |
+| Tests that all start from one preloaded database, commit freely and run in parallel | Released. The [`fixtures`](forklite/examples/fixtures.rs) example. The crate has no integration with a test framework: the tests call the library. Repository only: the [Python package](#python-in-the-repository-not-released) has a plugin for pytest |
 | A simulation that branches at every decision and compares the outcomes | Released API. No example or measurement of its own; it has the shape of the search |
 | Evaluating a program that writes SQL, an agent for one: each attempt on its own line of versions, with a way back and a record of what it changed | Repository only: the episodes of the [Python package](#python-in-the-repository-not-released), over the experimental policy and limits. Not measured with a model in the loop, and where each step waits for a model the speed of a branch does not show ([When not to use it](#when-not-to-use-it)) |
 
@@ -500,12 +500,15 @@ cargo xtask python
 builds the wheel in a new virtual environment under `target/python`,
 installs it there and runs its tests.
 
-It offers snapshots, transactions and forks as the crate does, and what the
-crate keeps experimental: the comparison of two snapshots, the policy (on
-by default there), the deadline and the page quota, with a bound on the
-rows and bytes one statement returns. Its `forklite.env` module is for
-evaluating a program that writes SQL: one base, and an *episode* for each
-attempt, a line of snapshots that no other episode sees.
+| Module | What it is for |
+|---|---|
+| `forklite` | Snapshots, transactions and forks, as the crate has them, and what the crate keeps experimental: the comparison of two snapshots, the policy (on by default there), the deadline and the page quota. It adds a bound on the rows and bytes one statement returns, and a call that gives the first rows of a longer result |
+| [`forklite.env`](python/README.md#episodes-forkliteenv) | Evaluating a program that writes SQL: one base, and an *episode* for each attempt, a line of snapshots that no other episode sees. An episode goes back, branches, and can keep a record of what it did, as data or as the text of a drawing |
+| [`forklite.testing`](python/README.md#checking-what-changed-forklitetesting) | Tests that say which rows they expect to have changed, and that no other did |
+| [`forklite.pytest_plugin`](python/README.md#keeping-the-databases-of-the-tests-that-failed) | A fork of one base for each test, and the databases of the tests that failed, kept in files when asked for. It works with several processes, under pytest-xdist |
+| [`forklite.catalog`](python/README.md#a-catalog-of-images-forklitecatalog) | Snapshots saved in a directory under a name, to be loaded again |
+
+An episode, from its base and back to it:
 
 ```python
 from forklite.env import Environment
@@ -518,9 +521,12 @@ changes = episode.diff()              # from the base to where the episode is
 episode.reset()                       # back to the base
 ```
 
-[python/README.md](python/README.md) is its documentation, with what it
-does not do yet: no `sqlite3.Connection`, no DB-API layer, and so no
-SQLAlchemy or pandas on it.
+[python/README.md](python/README.md) is its documentation, with recipes for
+states made from other states, for property tests with Hypothesis, for a
+search over states and for code that opens its own `sqlite3` connection. It
+also says what the package does not do yet: no `sqlite3.Connection`, no
+DB-API layer, and so no SQLAlchemy or pandas on it. No figure on this page
+is of the Python package.
 
 ## Related work
 
