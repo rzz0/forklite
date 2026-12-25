@@ -1864,11 +1864,13 @@ A workflow of the repository (`.github/workflows/wheels.yml`) runs the same
 command on Linux x86-64 and arm64, Windows x86-64 and macOS arm64, so each
 of the four wheels is built and tested on the platform it is for. Its weekly
 run covers the four, and its run for a pull request leaves macOS out. Each
-wheel is tested on the Python of the runner and on 3.11, the oldest it is for.
+wheel is tested on Python 3.11, the oldest it is for, and on one more: 3.14 for
+Linux, and for Windows and macOS the one the runner comes with.
 A wheel that passed is kept as an artifact of the run. The workflow publishes
-nothing. Its Linux wheels are manylinux wheels that need glibc 2.34 or newer,
-which Ubuntu 22.04, Debian 12 and RHEL 9 have. That is newer than the 2.17 of
-manylinux2014.
+nothing. Its Linux wheels are manylinux wheels that need glibc 2.28 or newer,
+which Ubuntu 20.04, Debian 10 and RHEL 8 have. They are built and tested in a
+container with that glibc. A wheel that you build on a newer Linux may need a
+newer one.
 
 To work on the package in place:
 
