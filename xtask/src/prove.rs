@@ -16,10 +16,11 @@
 //! included and ignored ones left out, under `target/prove/tree`. Its build
 //! output goes to `target/prove/target`, which is kept between runs.
 
+use crate::process;
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 pub const USAGE: &str = "\
 usage: cargo xtask prove [--base <commit>] --without <path>... -- <program> [<argument>...]
@@ -122,7 +123,7 @@ pub fn run(root: &Path, request: &Request) -> Result<Outcome, String> {
     // An index of its own: the index of the repository is not touched.
     let index = work.join("index");
     let git = |args: &[&str]| -> Result<String, String> {
-        let output = Command::new("git")
+        let output = process::command("git")
             .args(args)
             .current_dir(root)
             .env("GIT_INDEX_FILE", &index)
@@ -186,7 +187,7 @@ pub fn check(
     let (program, args) = argv.split_first().ok_or("no check to run")?;
     let out = File::create(log).map_err(|e| format!("cannot create {}: {e}", log.display()))?;
     let err = out.try_clone().map_err(|e| format!("cannot share {}: {e}", log.display()))?;
-    let mut child = Command::new(program);
+    let mut child = process::command(program);
     child.args(args).current_dir(dir).stdin(Stdio::null()).stdout(out).stderr(err);
     child.envs(env.iter().copied());
     let status = child.status().map_err(|e| format!("cannot start `{program}`: {e}"))?;
@@ -268,7 +269,7 @@ mod tests {
     fn repository(name: &str) -> PathBuf {
         let root = scratch::dir(name);
         let git = |args: &[&str]| {
-            let status = Command::new("git")
+            let status = process::command("git")
                 .args(args)
                 .current_dir(&root)
                 .stdout(Stdio::null())
@@ -317,7 +318,7 @@ mod tests {
         assert_eq!(fs::read_to_string(copy.join("new.txt")).unwrap().trim(), "fixed too");
         // The working tree and the index of the repository are as they were.
         assert_eq!(fs::read_to_string(root.join("code.txt")).unwrap().trim(), "fixed");
-        let staged = Command::new("git")
+        let staged = process::command("git")
             .args(["diff", "--cached", "--name-only"])
             .current_dir(&root)
             .output()

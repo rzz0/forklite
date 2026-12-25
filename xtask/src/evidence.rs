@@ -1,10 +1,10 @@
 //! The evidence file: what ran, on which tree, and how each step ended.
 
+use crate::process;
 use crate::run::Exit;
 use crate::steps::Mode;
 use std::fmt::Write as _;
 use std::path::Path;
-use std::process::Command;
 
 /// Lines of a failing step's output that the evidence quotes.
 pub const TAIL_LINES: usize = 40;
@@ -60,7 +60,7 @@ impl Context {
 /// The trimmed standard output of a command, or `None` if it did not succeed.
 pub fn capture(root: &Path, argv: &[&str]) -> Option<String> {
     let (program, args) = argv.split_first()?;
-    let output = Command::new(program).args(args).current_dir(root).output().ok()?;
+    let output = process::command(program).args(args).current_dir(root).output().ok()?;
     if !output.status.success() {
         return None;
     }

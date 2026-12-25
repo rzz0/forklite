@@ -226,8 +226,9 @@ pub fn new_seeds(root: &Path, argv: &[&str], log: &mut File, until: Until) -> Ex
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::process;
     use crate::scratch;
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
 
     #[test]
     fn every_hour_has_seeds_of_its_own() {
@@ -247,7 +248,7 @@ mod tests {
     fn the_copy_holds_what_git_would_commit_and_leaves_the_index_alone() {
         let root = scratch::dir("sqlite-copy");
         let git = |args: &[&str]| {
-            let output = Command::new("git")
+            let output = process::command("git")
                 .args(args)
                 .current_dir(&root)
                 .stdin(Stdio::null())

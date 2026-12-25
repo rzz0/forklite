@@ -12,6 +12,7 @@ mod gate;
 mod guard;
 mod guard_pr;
 mod json;
+mod process;
 mod prove;
 mod python;
 mod run;
