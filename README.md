@@ -294,7 +294,7 @@ what its cost follows:
 | Running SQL | SQLite runs it, reading pages from the tree through the virtual file system | SQLite itself. The layer cost about 10% on point reads and was within noise on writes and scans |
 | Dropping a snapshot | The pages no other snapshot holds are freed, one by one | The pages it alone held: up to about 0.4 µs each |
 | Import and export | An import reads the whole image into memory. `export_bytes` builds it there, and `export_file` writes it in pieces and syncs the file | The size of the database, and for `export_file` the disk. Not timed |
-| `Snapshot::diff` (experimental) | Two snapshots that share every page are found equal without reading a row. Any other two are read in full on a connection opened for the call, and the whole answer is held in memory | The size of the tables of both snapshots, not what changed between them. Not timed. The deadline of a database is the time of the whole call, and no useful bound on it where SQL may create views, which SQLite compiles without being stopped. The size of the answer is bounded in the Python package, by `max_rows` and `max_bytes`, and not in the crate |
+| `Snapshot::diff` (experimental) | Two snapshots that share every page are found equal without reading a row. Any other two are read in full on a connection opened for the call, and the whole answer is held in memory | The size of the tables of both snapshots, not what changed between them. Timed [from Python](https://github.com/rzz0/forklite/blob/main/docs/benchmarks.md#a-diff) alone. The deadline of a database is the time of the whole call, and no useful bound on it where SQL may create views, which SQLite compiles without being stopped. The size of the answer is bounded in the Python package, by `max_rows` and `max_bytes`, and not in the crate |
 
 The figures are from the measurements of the next section and carry its
 conditions.
@@ -359,7 +359,9 @@ Stock SQLite, or something simpler, is enough when:
   memory saved by sharing pages, which needs many versions of a large
   database to matter.
 - **You only need a clean database for each test.** `BEGIN` and `ROLLBACK`
-  on one connection are 7 to 17% cheaper than a fork that is thrown away.
+  on one connection are 7 to 17% cheaper than a pooled call whose changes are
+  thrown away. A `Fork` for each test opens a connection each time, and cost
+  7 to 17 times the rollback.
 - **Most steps change the schema.** The connection pool only helps while
   branches share a schema; with 5% of the steps running `CREATE` or `DROP`,
   most of the speed is gone.
@@ -378,7 +380,7 @@ Stock SQLite, or something simpler, is enough when:
 ## Rules for closures
 
 `apply` and `read` run your closure on a pooled connection that other
-snapshots used before and will use after. Three things follow:
+snapshots used before and will use after. Four things follow:
 
 - Do not change connection settings inside a closure (pragmas, registered
   functions). Put that in `Options::on_connect`, which runs once per
@@ -407,6 +409,8 @@ snapshots used before and will use after. Three things follow:
 - Temporary tables and attached databases work, but a connection that has
   them is closed instead of reused. What can be attached is under
   [Limits](#limits).
+- Do not use an interrupt handle (`get_interrupt_handle`) once the closure has
+  returned: it stops whichever call has the connection then.
 
 `Snapshot::fork` gives you a connection of your own with none of these rules.
 
@@ -415,9 +419,11 @@ snapshots used before and will use after. Three things follow:
 Three things that are easy to take for one another.
 
 **Branches are isolated from each other as databases.** What one branch
-writes, no other branch reads, whatever the SQL. That is what the tests
-check, against independent copies made with stock SQLite. It is tested and
-not proved ([Limits](#limits)).
+writes to its database, no other branch reads, whatever the SQL. That is what
+the tests check, against independent copies made with stock SQLite. It is
+tested and not proved ([Limits](#limits)). What two branches both `ATTACH` is
+in neither of them and is shared: a file, or an in-memory database that SQLite
+opens by name, as `file:x?mode=memory&cache=shared`.
 
 **The crate does not restrict what SQL may do, unless it is asked to.** By
 default 0.2.0 installs no authorizer. SQL that runs in a closure or on a
@@ -435,8 +441,8 @@ documentation and not part of the stable API:
 
 | Option | What it holds | Where it stops |
 |---|---|---|
-| `Options::policy` | The text of SQL statements on pooled connections (`apply`, `read`, `begin`), through SQLite's authorizer and a table that denies by default. Three presets, each adding to the one before: reading; inserting, updating and deleting rows; creating, altering and dropping tables, indexes, views and triggers. None allows `ATTACH`, `VACUUM`, a temporary object, a pragma that sets anything, `load_extension`, or ending the transaction | The default asks nothing. It answers for the statements. A schema that was written without it, such as one that was imported, keeps what it has, but for two things that are refused when a statement uses them: a table declared with `dbstat`, and a `CHECK`, a generated column or an index that calls one of eight functions of SQLite's that the policy refuses |
-| `Options::deadline` | The time the SQL of one call has. A statement that is running when it is up is stopped | It is cooperative: SQLite asks the time every thousand steps of a statement, so it stops a statement that runs long and does not bound a call made of many short ones |
+| `Options::policy` | The text of SQL statements on pooled connections (`apply`, `read`, `begin`), through SQLite's authorizer and a table that denies by default. Three presets, each adding to the one before: reading; inserting, updating and deleting rows; creating, altering and dropping tables, indexes, views and triggers. None allows `ATTACH`, `VACUUM`, making or dropping a virtual table, a temporary object, a pragma that sets anything, `load_extension`, or a `COMMIT` or `ROLLBACK` of its own | The default asks nothing. Under a preset a value, and a row that is written, has at most 64 MiB. It answers for the statements. A schema that was written without it, such as one that was imported, keeps what it has, but for two things that are refused when a statement uses them: a table declared with `dbstat`, and a `CHECK`, a generated column or an index that calls one of eight functions of SQLite's that the policy refuses |
+| `Options::deadline` | The time the SQL of one call has. A statement that is running when it is up is stopped | It is cooperative: SQLite asks the time every thousand steps of a statement, so it stops a statement that runs long. It does not bound a call made of many short ones, nor one step that is long in itself, such as a sort or `replace` on a long text |
 | `Options::quota_pages` | The pages the library keeps for one call beyond those of its snapshot | Not the memory of the process: SQLite's page cache and what it sorts in memory are not counted |
 
 What none of them is:

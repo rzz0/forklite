@@ -119,14 +119,20 @@ Parameters are a sequence for `?` or a mapping for `:name`, `@name` and
 `str` and `bytes`, as in the standard `sqlite3` module. Rows are lists of
 tuples; `query_dicts` gives dicts keyed by column name.
 
-Every error the package raises is a `forklite.Error`: `SqliteError` for what
-SQLite reports, `InvalidImageError` for bytes that are not a database it can
-load, or that a fork left where a snapshot was asked for, `ClosedError` for a
-transaction that has ended or a fork that is closed,
-`TransactionOpenError` for a snapshot asked of a fork whose SQL has a
+But for the cases below, what goes wrong with a database or its SQL raises a
+`forklite.Error`: `SqliteError` for what SQLite reports, `InvalidImageError` for
+bytes that are not a database it can load, or that a fork left where a snapshot
+was asked for, `ClosedError` for a transaction that has ended or a fork that is
+closed, `TransactionOpenError` for a snapshot asked of a fork whose SQL has a
 transaction open, `LimitError` for a statement that returns more than its
-database hands over, or a diff that has more. Parameters that do not fit the statement raise `ValueError`
-or `TypeError`, and a file that cannot be read or written raises `OSError`.
+database hands over, or a diff that has more.
+
+These are exceptions of Python's own and no `forklite.Error`: `ValueError` for
+text in the rows of a query that is not valid UTF-8, which `CAST(a AS BLOB)`
+reads; `ValueError` or `TypeError` for an argument that does not fit, the
+parameters of a statement among them; `OverflowError` for an integer out of
+range, such as a parameter of more than 64 bits, as in `sqlite3`; and `OSError`
+for a file that cannot be read or written.
 
 A `SqliteError` says which error it was: `code` is SQLite's result code and
 `extended_code` its extended one, the number the standard module calls
@@ -180,8 +186,8 @@ and `loads`:
 | `"trusted"` | do anything SQLite does |
 
 Under the first three a statement cannot reach a file, attach a database,
-load an extension, change a setting of its connection, or end the
-transaction it runs in. One that tries raises `SqliteError`, with SQLite's
+load an extension, change a setting of its connection, or run `COMMIT` or
+`ROLLBACK`. One that tries raises `SqliteError`, with SQLite's
 `not authorized`, and changes nothing. After those words the message names the
 policy, `"dml_ddl"` for example, and says that a `Fork` is under none. With a
 [page quota](#how-many-pages-a-call-may-hold), which refuses savepoints in the
@@ -202,6 +208,29 @@ module; a `Fork` writes to the one and reads the other. To read a generated
 column that calls such a function and is `STORED` raises the plainer `not
 authorized to use function`, with `sqlite3.SQLITE_ERROR`: SQLite asks about
 the function as it compiles the statement.
+
+Three things these policies refuse that you may want, each of which a `Fork`
+does:
+
+- **To make or drop a virtual table**, such as one of FTS5 or an R-tree. One
+  that is there is read and written like any other, but `"read_only"` does not
+  read an R-tree.
+- **`ALTER TABLE .. ADD COLUMN` with a `CHECK`**, or with a generated column
+  that is `NOT NULL`, or that is in a `STRICT` table and of a type other than
+  `ANY`. Under `"dml_ddl"` a `CHECK` can be added after the column, with
+  `ALTER TABLE .. ADD CONSTRAINT`.
+- **A value of more than 64 MiB**, or to write a row that long, whatever
+  `max_bytes` is: `string or blob too big`, with `sqlite3.SQLITE_TOOBIG`.
+
+**A statement that fails can end its transaction.** Most undo what they did and
+the transaction goes on. But SQLite rolls all of it back when a conflict meets
+`INSERT OR ROLLBACK`, when a trigger runs `RAISE(ROLLBACK)`, when the
+[deadline](#how-long-a-statement-may-run) stops a write, and at times when a
+write makes a value of more than 64 MiB or the
+[page quota](#how-many-pages-a-call-may-hold) refuses it. The `Transaction` is
+closed then, and nothing of it is kept: `is_open` is false, and its next call
+raises `ClosedError`, as does the end of its `with` block if you caught the
+error.
 
 What one statement returns to Python is bounded as well:
 
@@ -306,8 +335,8 @@ not count that far, and no deadline is said with `None`.
 db = forklite.load("app.db", deadline=2.0)
 ```
 
-A statement that is running when the time is up is stopped, and one that is
-run after it is stopped when SQLite first asks the time. Either raises
+A statement that is running when the time is up is stopped when SQLite next
+asks the time, and so is one that is run after it. Either raises
 `SqliteError` with the code `sqlite3.SQLITE_INTERRUPT` and changes nothing;
 the snapshot is what it was, and the connection serves the next call.
 
@@ -322,6 +351,9 @@ What a deadline is, and what it is not:
   for as long as it likes. The same text run again and again is one prepared
   statement, whose steps add up, and is stopped on the run in which it is
   asked.
+- It does not interrupt a step. Most take next to no time, but a sort, or a
+  function such as `replace` on a long text, can be one step of seconds. A
+  statement that ends before SQLite asks again returns its rows, however late.
 - A commit and a rollback are never what is stopped.
 - `Snapshot.diff` has as many seconds, and there they are the time of the
   whole comparison, as said [below](#what-differs-between-two-snapshots).
@@ -341,8 +373,9 @@ db = forklite.load("app.db", quota_pages=16_384)    # 64 MiB
 ```
 
 A write that needs a page more raises `SqliteError` with the code
-`sqlite3.SQLITE_FULL`, and the call keeps nothing: the snapshot is what it
-was, and the next call has a count of its own. `db.stats()` says what the
+`sqlite3.SQLITE_FULL`. A call on a `Snapshot` then keeps nothing: the snapshot
+is what it was, and the next call has a count of its own. What becomes of a
+`Transaction` is said below. `db.stats()` says what the
 calls of a database with a quota did: `quota_peak_pages`, the most one call
 held; `quota_written_pages`, a diagnostic the quota does not look at; and
 `quota_refused`, the calls in which a write was refused.
@@ -352,7 +385,12 @@ What a quota is, and what it is not:
 - In a transaction the refusal may come late. SQLite keeps the pages a
   transaction changes in its cache and writes them when the cache is full or
   at the commit, so a transaction over its quota is refused by a later
-  statement or by its commit, and keeps nothing either way.
+  statement or by its commit. A commit that is refused keeps nothing. A
+  statement that is refused keeps nothing of its own, and may
+  [end the transaction](#what-sql-may-do-and-how-much-it-returns): `is_open`
+  says whether it did, save under `"trusted"`. There it stays true and the
+  commit fails, unless a `BEGIN` was run since: the commit then keeps what came
+  after it, and says nothing of what was lost.
 - With a quota `SAVEPOINT` is refused under every policy, with
   `sqlite3.SQLITE_AUTH`: an open savepoint keeps pages in memory that
   nothing counts.
