@@ -5,7 +5,30 @@ is a binding to the Rust crate in the same repository, with SQLite compiled
 in. See the [repository README](https://github.com/rzz0/forklite#readme) for
 what the library is and where it is not the right tool.
 
-**Status: not released.** The names below may still change.
+**Status: released, alpha.** The names below may still change in any 0.x
+version. `forklite.testing`, `forklite.pytest_plugin` and `forklite.catalog`
+are provisional: a release may rework one of them or take it out, and may
+change what the last two write beside a database, a `failure.json` or a
+manifest. The databases themselves are plain SQLite files.
+
+## Install
+
+```sh
+pip install forklite
+```
+
+There is a wheel for CPython 3.11 or newer, but not for its free-threaded
+build, on these systems:
+
+- Linux on x86-64 and on arm64, with glibc 2.28 or newer
+- Windows on x86-64
+- macOS on arm64
+
+Anywhere else, with Python 3.11 or newer, pip compiles the source distribution,
+which needs Rust 1.95 or newer and a C compiler. It is tested on Linux x86-64
+alone. To work from a checkout see [Building and testing](#building-and-testing).
+
+## A first look
 
 <!-- example: first-look -->
 ```python
