@@ -108,6 +108,13 @@ def _quoted(name):
     return '"' + name.replace('"', '""') + '"'
 
 
+def _pragma(snapshot, asked, name):
+    """The rows a pragma answers for a table or an index. Asked by its
+    statement, and not as the table `pragma_..` SQLite has for it: an object
+    of the database can have that name, and is then what a query reads."""
+    return snapshot.query(f"PRAGMA {asked}({_quoted(name)})")
+
+
 def _cut(text):
     return text if len(text) <= _TEXT else text[:_TEXT] + "..."
 
@@ -391,9 +398,9 @@ class Changes:
         """Raises `ValueError` for a name that is no column a diff compares.
         `table` is one with no row that differs, of which a diff says no
         columns."""
-        sql = "SELECT name, hidden FROM pragma_table_xinfo(?)"
         try:
-            hidden = dict(self._after.query(sql, (table,)))
+            # Each is cid, name, type, notnull, dflt_value, pk, hidden.
+            hidden = {row[1]: row[6] for row in _pragma(self._after, "table_xinfo", table)}
         except Error as error:
             # A limit of rows holds this list too.
             error.args = (f"the columns of {_cut(table)!r} could not be read: {error}",)
@@ -617,13 +624,15 @@ class Changes:
         `WITHOUT ROWID` can compare by another collation than its column."""
         if table.key[0] not in table.columns:
             return [f"{_quoted(table.key[0])} = ?"]
-        sql = (
-            "SELECT x.name, x.coll FROM pragma_index_list(?) AS l, "
-            "pragma_index_xinfo(l.name) AS x WHERE l.origin = 'pk' AND x.key ORDER BY x.seqno"
-        )
+        # Of an index: seq, name, unique, origin, partial. Of a column in one,
+        # in their order there: seqno, cid, name, desc, coll, key.
+        indexes = _pragma(self._before, "index_list", table.name)
         return [
-            f"{_quoted(name)} COLLATE {_quoted(collation)} = ?"
-            for name, collation in self._before.query(sql, (table.name,))
+            f"{_quoted(column[2])} COLLATE {_quoted(column[4])} = ?"
+            for index in indexes
+            if index[3] == "pk"
+            for column in _pragma(self._before, "index_xinfo", index[1])
+            if column[5]
         ]
 
     def _row(self, table, kind, at):
