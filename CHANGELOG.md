@@ -4,7 +4,7 @@ Versions follow [semantic versioning](https://semver.org). Before 1.0, a
 minor version may break the API. `rusqlite` types appear in the API, so
 moving to a new major version of `rusqlite` counts as a breaking change.
 
-## 0.2.0 (2026-12-25)
+## 0.2.0 (2026-12-28)
 
 **Who has to act:** whoever used 0.1.0 or 0.1.1 on a database with an FTS5
 table that has `secure-delete` set, also if another program set it before the
