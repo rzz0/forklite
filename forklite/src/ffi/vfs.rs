@@ -14,7 +14,7 @@ use std::cell::UnsafeCell;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Once, OnceLock};
 
 use parking_lot::Mutex;
@@ -131,6 +131,13 @@ impl Budget {
     }
 }
 
+/// The transaction the library began may still be open.
+const WATCHED: u8 = 0;
+/// It was rolled back, with what was written in it.
+const ROLLED_BACK: u8 = 1;
+/// It was committed, or none was begun yet.
+const NOT_WATCHED: u8 = 2;
+
 /// One database file. Shared between the SQLite file handle and the `Fork`
 /// that owns the connection, which reads it to take snapshots.
 pub(crate) struct ForkFile {
@@ -140,6 +147,9 @@ pub(crate) struct ForkFile {
     force_cache_reset: AtomicBool,
     /// Highest file lock the connection holds, as SQLite last reported it.
     lock_level: AtomicI32,
+    /// What became of the transaction the library began last: `WATCHED`,
+    /// `ROLLED_BACK` or `NOT_WATCHED`; see `x_unlock`.
+    transaction: AtomicU8,
     /// What the granules this file allocates are charged to, if anything.
     budget: Option<Arc<Budget>>,
     /// Granules this file has charged and not given back.
@@ -177,6 +187,7 @@ impl ForkFile {
             table: Mutex::new(table),
             force_cache_reset: AtomicBool::new(false),
             lock_level: AtomicI32::new(ffi::SQLITE_LOCK_NONE),
+            transaction: AtomicU8::new(NOT_WATCHED),
             budget,
             charged: AtomicU64::new(0),
         })
@@ -283,6 +294,19 @@ impl ForkFile {
     /// statement in progress, and not in exclusive locking mode.
     pub(crate) fn is_unlocked(&self) -> bool {
         self.lock_level.load(Ordering::Acquire) == ffi::SQLITE_LOCK_NONE
+    }
+
+    /// To be called before the library begins the transaction of a call. What
+    /// ended before, in the last call or in the caller's `on_connect`, has no
+    /// say in the answer of `was_rolled_back` from here on.
+    pub(crate) fn watch(&self) {
+        self.transaction.store(WATCHED, Ordering::Relaxed);
+    }
+
+    /// Whether the transaction begun after `watch` was rolled back once a
+    /// statement that writes had begun in it.
+    pub(crate) fn was_rolled_back(&self) -> bool {
+        self.transaction.load(Ordering::Relaxed) == ROLLED_BACK
     }
 }
 
@@ -766,7 +790,10 @@ unsafe extern "C" fn x_file_size(
 }
 
 // One connection per file, so file locks have nothing to exclude. The level
-// is recorded because it tells whether the connection is idle.
+// is recorded because it tells whether the connection is idle, and because the
+// first write lock that is let go tells how the transaction of a call ended:
+// with a commit, which SQLite announced (`x_file_control`), or rolled back.
+// In the exclusive locking mode SQLite keeps its lock, and nothing is seen.
 unsafe extern "C" fn x_lock(file: *mut ffi::sqlite3_file, level: c_int) -> c_int {
     // SAFETY: `file` is an open CowFile.
     unsafe { fork_file(file) }.lock_level.fetch_max(level, Ordering::AcqRel);
@@ -775,7 +802,14 @@ unsafe extern "C" fn x_lock(file: *mut ffi::sqlite3_file, level: c_int) -> c_int
 
 unsafe extern "C" fn x_unlock(file: *mut ffi::sqlite3_file, level: c_int) -> c_int {
     // SAFETY: `file` is an open CowFile.
-    unsafe { fork_file(file) }.lock_level.store(level, Ordering::Release);
+    let file = unsafe { fork_file(file) };
+    // Loads and stores and no exchange: one thread at a time uses a connection.
+    if file.lock_level.load(Ordering::Relaxed) > ffi::SQLITE_LOCK_SHARED
+        && file.transaction.load(Ordering::Relaxed) == WATCHED
+    {
+        file.transaction.store(ROLLED_BACK, Ordering::Relaxed);
+    }
+    file.lock_level.store(level, Ordering::Release);
     ffi::SQLITE_OK
 }
 
@@ -789,10 +823,20 @@ unsafe extern "C" fn x_check_reserved_lock(
 }
 
 unsafe extern "C" fn x_file_control(
-    _file: *mut ffi::sqlite3_file,
-    _op: c_int,
+    file: *mut ffi::sqlite3_file,
+    op: c_int,
     _arg: *mut c_void,
 ) -> c_int {
+    // SQLite sends this once a transaction is committed, before it lets the
+    // lock go, and goes on when it is not known. The transaction of the call
+    // is over then, and what the caller begins after it is the caller's.
+    if op == ffi::SQLITE_FCNTL_COMMIT_PHASETWO {
+        // SAFETY: `file` is an open CowFile.
+        let file = unsafe { fork_file(file) };
+        if file.transaction.load(Ordering::Relaxed) == WATCHED {
+            file.transaction.store(NOT_WATCHED, Ordering::Relaxed);
+        }
+    }
     ffi::SQLITE_NOTFOUND
 }
 
@@ -1574,6 +1618,41 @@ mod tests {
         assert!(!file.is_unlocked());
         assert_eq!(handle.unlock(ffi::SQLITE_LOCK_NONE), ffi::SQLITE_OK);
         assert!(file.is_unlocked());
+    }
+
+    #[test]
+    fn the_first_write_lock_let_go_tells_a_rollback_from_a_commit() {
+        let (file, id, name, _) = published(0);
+        let mut handle = Handle::opened(Some(name.as_bytes()), MAIN);
+        unpublish(id);
+        let control = handle.io().xFileControl.unwrap();
+        let commit = Some(ffi::SQLITE_FCNTL_COMMIT_PHASETWO);
+        for (watch, held, op, expected) in [
+            // Nothing is watched before the first call.
+            (false, ffi::SQLITE_LOCK_RESERVED, None, false),
+            (true, ffi::SQLITE_LOCK_SHARED, None, false),
+            (false, ffi::SQLITE_LOCK_RESERVED, None, true),
+            // No later commit takes that back, and the next call does.
+            (false, ffi::SQLITE_LOCK_RESERVED, commit, true),
+            (true, ffi::SQLITE_LOCK_RESERVED, commit, false),
+            // What follows a commit is not of the transaction of the call.
+            (false, ffi::SQLITE_LOCK_RESERVED, None, false),
+            // And a commit says nothing for the next call.
+            (true, ffi::SQLITE_LOCK_EXCLUSIVE, Some(ffi::SQLITE_FCNTL_SYNC), true),
+        ] {
+            if watch {
+                file.watch();
+            }
+            assert_eq!(handle.lock(held), ffi::SQLITE_OK);
+            if let Some(op) = op {
+                // SAFETY: an open file, and neither code has an argument here.
+                let rc = unsafe { control(handle.raw(), op, ptr::null_mut()) };
+                assert_eq!(rc, ffi::SQLITE_NOTFOUND);
+            }
+            assert_eq!(handle.unlock(ffi::SQLITE_LOCK_SHARED), ffi::SQLITE_OK);
+            assert_eq!(handle.unlock(ffi::SQLITE_LOCK_NONE), ffi::SQLITE_OK);
+            assert_eq!(file.was_rolled_back(), expected, "{watch}, {held}, {op:?}");
+        }
     }
 
     #[test]

@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use forklite::rusqlite::Connection;
 use forklite::rusqlite::limits::Limit;
@@ -1050,4 +1051,271 @@ fn transactions_open_at_once_do_not_see_each_other() -> Result<(), Error> {
     tx.conn().expect("open").execute("UPDATE t SET v = v + 1 WHERE id = 1", [])?;
     assert_eq!(sum(&tx.commit()?)?, 151);
     Ok(())
+}
+
+/// A table with an index a second 1 breaks, and a trigger that rolls back.
+const ONES: &str = "CREATE TABLE ones(a UNIQUE); INSERT INTO ones VALUES (1);
+     CREATE TRIGGER no BEFORE INSERT ON ones WHEN new.a = -1
+     BEGIN SELECT raise(ROLLBACK, 'no'); END;
+     CREATE TABLE plain(a);";
+/// One byte more than SQLite takes in a value, and more than a policy lets it.
+const TOO_LONG: &str = "INSERT INTO plain VALUES (zeroblob(1000000001))";
+const CONFLICT: &str = "INSERT OR ROLLBACK INTO ones VALUES (1)";
+const TRIGGER: &str = "INSERT INTO ones VALUES (-1)";
+/// Finds no row, for far longer than the deadline a test gives it.
+const ENDLESS: &str = "INSERT INTO ones WITH RECURSIVE c(x) AS
+     (SELECT 100 UNION ALL SELECT x + 1 FROM c LIMIT 1000000000) SELECT x FROM c WHERE x < 0";
+/// More than the quota a test gives it.
+const LARGE: &str = "INSERT INTO ones VALUES (zeroblob(1000000))";
+const THREE: &str = "INSERT INTO ones VALUES (3)";
+
+fn soon() -> Options {
+    Options { deadline: Some(Duration::from_millis(100)), ..Options::default() }
+}
+
+/// The snapshot of `sql`, in a database with `opts`.
+fn snapshot_with(sql: &str, opts: Options) -> (Db, Snapshot) {
+    let db = Db::new(opts).unwrap();
+    let fork = db.fork().unwrap();
+    fork.conn().execute_batch(sql).unwrap();
+    let made = fork.into_snapshot().unwrap();
+    (db, made)
+}
+
+fn ones(snapshot: &Snapshot) -> String {
+    let all = "SELECT group_concat(a) FROM (SELECT a FROM ones ORDER BY a)";
+    snapshot.read(|c| c.query_row(all, [], |r| r.get(0))).unwrap()
+}
+
+/// A write, a statement that fails and takes the transaction with it, and
+/// then `after`, each of whose statements may fail too.
+fn goes_on(conn: &Connection, fails: &str, after: &[&str]) {
+    conn.execute_batch("INSERT INTO ones VALUES (2)").unwrap();
+    assert!(conn.execute_batch(fails).is_err());
+    assert!(conn.is_autocommit(), "`{fails}` left the transaction open");
+    for sql in after {
+        conn.execute_batch(sql).ok();
+    }
+}
+
+/// Makes the call by `apply` and by `begin`, and holds both to an error that
+/// has `says` in it.
+fn keeps_nothing(base: &Snapshot, fails: &str, after: &[&str], says: &str) {
+    let what = format!("`{fails}`, then {after:?}");
+    let applied = base.apply(|tx| {
+        goes_on(tx, fails, after);
+        Ok(())
+    });
+    let mut open = base.begin().unwrap();
+    goes_on(open.conn().unwrap(), fails, after);
+    for made in [applied.map(|((), made)| made), open.commit()] {
+        match made {
+            Ok(made) => panic!("{what}: committed {}", ones(&made)),
+            Err(e) => assert!(e.to_string().contains(says), "{what}: {e}"),
+        }
+    }
+}
+
+const ROLLED_BACK: &str = "the transaction was rolled back during the call";
+const NONE_OPEN: &str = "no transaction is active";
+
+#[test]
+fn a_call_whose_transaction_sqlite_rolled_back_keeps_nothing() {
+    let _forks = forks();
+    let policy = || Options { policy: Policy::Dml, ..Options::default() };
+    for (fails, opts) in [
+        (CONFLICT, Options::default()),
+        (CONFLICT, policy()),
+        (TRIGGER, Options::default()),
+        (TRIGGER, policy()),
+        (TOO_LONG, Options::default()),
+        (TOO_LONG, policy()),
+        (ENDLESS, soon()),
+    ] {
+        let trusted = opts.policy == Policy::Trusted;
+        let (_db, base) = snapshot_with(ONES, opts);
+        keeps_nothing(&base, fails, &[THREE], NONE_OPEN);
+        keeps_nothing(&base, fails, &["SAVEPOINT s", THREE], ROLLED_BACK);
+        let twice = ["SAVEPOINT s", "RELEASE s", "SAVEPOINT s", THREE];
+        keeps_nothing(&base, fails, &twice, ROLLED_BACK);
+        if trusted {
+            keeps_nothing(&base, fails, &["BEGIN", THREE], ROLLED_BACK);
+        }
+    }
+    // The closure's own is no different.
+    let (_db, base) = snapshot_with(ONES, Options::default());
+    let made = base.apply(|tx| {
+        tx.execute_batch("INSERT INTO ones VALUES (2); ROLLBACK; BEGIN")?;
+        tx.execute_batch(THREE)
+    });
+    assert!(made.is_err_and(|e| e.to_string().contains(ROLLED_BACK)));
+}
+
+/// The library does not look for a rollback there, because it need not.
+#[test]
+fn under_a_quota_no_savepoint_hides_a_rollback() {
+    let _forks = forks();
+    for policy in [Policy::Trusted, Policy::Dml] {
+        for fails in [CONFLICT, TRIGGER, TOO_LONG, ENDLESS, LARGE] {
+            let quota = Options { quota_pages: Some(40), cache_pages: 5, policy, ..soon() };
+            let (_db, base) = snapshot_with(ONES, quota);
+            let refused = base.apply(|tx| tx.execute_batch("SAVEPOINT s"));
+            assert!(refused.is_err_and(|e| e.to_string().contains("not authorized")));
+            keeps_nothing(&base, fails, &["SAVEPOINT s", THREE], NONE_OPEN);
+        }
+    }
+}
+
+/// None of these takes back a write, and SQLite lets a write lock go in most.
+#[test]
+fn a_transaction_the_caller_committed_or_kept_is_no_rollback() {
+    let _forks = forks();
+    let with_a_key =
+        format!("{ONES} CREATE TABLE child(p REFERENCES ones(a) DEFERRABLE INITIALLY DEFERRED);");
+    let two = "INSERT INTO ones VALUES (2)";
+    for script in [
+        &[two, "COMMIT", "BEGIN"][..],
+        &["COMMIT", "BEGIN", two],
+        // What fails or is rolled back after the caller's commit is its own.
+        &[two, "COMMIT", "INSERT INTO ones VALUES (1)", "BEGIN"],
+        &[two, "COMMIT", CONFLICT, "SAVEPOINT s"],
+        &[two, "COMMIT", "BEGIN IMMEDIATE", "ROLLBACK", "BEGIN"],
+        &[two, "COMMIT", "BEGIN", THREE, "ROLLBACK", "BEGIN"],
+        // A commit of nothing, with a lock and without.
+        &["DELETE FROM ones WHERE a = 7", "COMMIT", "BEGIN", two],
+        &["ROLLBACK", "BEGIN", two],
+        &["SELECT * FROM ones", "ROLLBACK", "PRAGMA journal_mode=OFF", "BEGIN", two],
+        // The savepoint that began a transaction, and one inside another.
+        &["COMMIT", "SAVEPOINT s", two, "RELEASE s", "BEGIN"],
+        &[two, "SAVEPOINT s", THREE, "ROLLBACK TO s"],
+        // SQLite runs a `VACUUM` in a transaction of its own.
+        &["COMMIT", "VACUUM", "BEGIN", two],
+        &[two, "COMMIT", "VACUUM", "SAVEPOINT s"],
+        &[two, "VACUUM"],
+        // A statement that fails alone, and a `COMMIT` a key refuses.
+        &[two, "INSERT INTO ones VALUES (1)", "SAVEPOINT s"],
+        &["INSERT INTO child VALUES (9)", "COMMIT", "DELETE FROM child", two],
+        // What is temporary or attached is not of the snapshot.
+        &["CREATE TEMP TABLE x(a UNIQUE)", "INSERT INTO x VALUES (1)", two],
+        &["COMMIT", "CREATE TEMP TABLE x(a)", "BEGIN", "DELETE FROM x", "ROLLBACK", "BEGIN", two],
+        &[
+            "COMMIT",
+            "ATTACH ':memory:' AS other",
+            "CREATE TABLE other.o(a UNIQUE)",
+            "BEGIN",
+            "INSERT INTO o VALUES (1)",
+            "INSERT OR ROLLBACK INTO o VALUES (1)",
+            "BEGIN",
+            two,
+        ],
+    ] {
+        // A database for each: one of them changes a setting.
+        let (_db, base) = snapshot_with(&with_a_key, Options::default());
+        let run = |conn: &Connection| {
+            for sql in script {
+                conn.execute_batch(sql).ok();
+            }
+        };
+        let applied = base.apply(|tx| {
+            run(tx);
+            Ok(())
+        });
+        let mut open = base.begin().unwrap();
+        run(open.conn().unwrap());
+        for made in [applied.map(|((), made)| made), open.commit()] {
+            let made = made.unwrap_or_else(|e| panic!("{script:?}: {e}"));
+            assert_eq!(ones(&made), "1,2", "{script:?}");
+        }
+    }
+}
+
+/// The limits of what the library sees: it goes by the first write lock that
+/// is let go, and a `COMMIT` before any write has none.
+#[test]
+fn a_call_can_be_refused_though_it_was_rolled_back_with_nothing_in_it() {
+    let _forks = forks();
+    let (_db, base) = snapshot_with(ONES, Options::default());
+    for script in [
+        &[CONFLICT, "SAVEPOINT s", THREE][..],
+        &["DELETE FROM ones WHERE a = 7", "ROLLBACK", "BEGIN", THREE],
+        &["COMMIT", "BEGIN IMMEDIATE", "ROLLBACK", "BEGIN", THREE],
+    ] {
+        let made = base.apply(|tx| {
+            for sql in script {
+                tx.execute_batch(sql).ok();
+            }
+            Ok(())
+        });
+        assert!(made.is_err_and(|e| e.to_string().contains(ROLLED_BACK)), "{script:?}");
+    }
+}
+
+/// The hook commits in the exclusive locking mode, where SQLite keeps the lock,
+/// and leaves the mode. Neither the commit nor the lock is the call's.
+#[test]
+fn what_on_connect_committed_does_not_hide_a_rollback() {
+    let _forks = forks();
+    let hook = |c: &Connection| {
+        c.execute_batch("PRAGMA locking_mode=EXCLUSIVE; PRAGMA user_version=7")?;
+        c.execute_batch("PRAGMA locking_mode=NORMAL")
+    };
+    // With no pool each call is the first of its connection.
+    let opts = Options { pool_size: 0, on_connect: Some(Arc::new(hook)), ..Options::default() };
+    let (_db, base) = snapshot_with(ONES, opts);
+    keeps_nothing(&base, CONFLICT, &["SAVEPOINT s", THREE], ROLLED_BACK);
+    // The lock the hook left is let go by a call that only reads, too.
+    let ((), read) = base.apply(|tx| tx.execute_batch("SELECT * FROM ones")).unwrap();
+    let ((), wrote) = base.apply(|tx| tx.execute_batch(THREE)).unwrap();
+    assert_eq!((ones(&read), ones(&wrote)), ("1".to_owned(), "1,3".to_owned()));
+}
+
+/// The refused call has committed what came after the rollback to its private
+/// copy. The next calls see none of it, with a schema it changed and with a
+/// module that keeps what it read in the connection.
+#[test]
+fn a_connection_is_sound_after_a_call_whose_writes_were_rolled_back() {
+    let _forks = forks();
+    let fts =
+        format!("{ONES} CREATE VIRTUAL TABLE f USING fts5(body); INSERT INTO f VALUES ('first');");
+    let words = |snapshot: &Snapshot, word: &str| -> i64 {
+        let sql = "SELECT count(*) FROM f WHERE f MATCH ?1";
+        snapshot.read(|c| c.query_row(sql, [word], |r| r.get(0))).unwrap()
+    };
+    let lost = "INSERT INTO f VALUES ('lost')";
+    for (schema, after, closed) in [
+        (ONES, &["SAVEPOINT s", THREE][..], 0),
+        (ONES, &["SAVEPOINT s", "CREATE TABLE lost(a)", THREE], 1),
+        (&fts, &["SAVEPOINT s", lost, THREE], 1),
+    ] {
+        let (db, base) = snapshot_with(schema, Options { pool_size: 1, ..Options::default() });
+        assert_eq!(ones(&base), "1");
+        for _ in 0..3 {
+            let before = db.stats().pool_discarded;
+            let refused = base.apply(|tx| {
+                goes_on(tx, CONFLICT, after);
+                Ok(())
+            });
+            assert!(refused.is_err_and(|e| e.to_string().contains(ROLLED_BACK)), "{after:?}");
+            assert_eq!(db.stats().pool_discarded - before, closed, "{after:?}");
+
+            let ((), next) = base
+                .apply(|tx| {
+                    if closed == 1 && schema != ONES {
+                        tx.execute_batch("INSERT INTO f VALUES ('second')")?;
+                    }
+                    tx.execute_batch("CREATE TABLE more(a); INSERT INTO ones VALUES (4)")
+                })
+                .unwrap();
+            assert_eq!((ones(&base), ones(&next)), ("1".to_owned(), "1,4".to_owned()), "{after:?}");
+            if schema != ONES {
+                let found = |s| ["first", "second", "lost"].map(|word| words(s, word));
+                assert_eq!((found(&base), found(&next)), ([1, 0, 0], [1, 1, 0]));
+            }
+            for snapshot in [&base, &next] {
+                let check = "PRAGMA integrity_check";
+                let said = snapshot.read(|c| c.query_row(check, [], |r| r.get::<_, String>(0)));
+                assert_eq!(said.unwrap(), "ok", "{after:?}");
+            }
+        }
+    }
 }
