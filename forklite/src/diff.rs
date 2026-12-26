@@ -777,10 +777,23 @@ struct Shape {
     without_rowid: bool,
 }
 
-/// The rows of one column of text that `sql` answers for table `name` of
-/// the second snapshot.
-fn names(conn: &Connection, sql: &str, name: &str) -> rusqlite::Result<Vec<String>> {
-    conn.prepare(sql)?.query_map([name, SECOND], |row| row.get(0))?.collect()
+/// The rows the pragma `asked` answers for `name`, a table or an index of the
+/// second snapshot, as `read` takes them.
+///
+/// Every pragma of this module is asked by its statement, and never as the
+/// table `pragma_..` that SQLite has for each. The name of that table is free:
+/// an object of the database that has it is what a query then reads, a view
+/// is run for it, and whoever wrote the schema decides what a diff sees. No
+/// object can have the name of a statement.
+fn pragma<T>(
+    conn: &Connection,
+    asked: &str,
+    name: &str,
+    read: impl FnMut(&Row<'_>) -> rusqlite::Result<T>,
+) -> rusqlite::Result<Vec<T>> {
+    conn.prepare(&format!("PRAGMA {SECOND}.{asked}({})", quoted(name)))?
+        .query_map([], read)?
+        .collect()
 }
 
 /// What `PRAGMA table_list` says of a table.
@@ -797,23 +810,22 @@ struct Listed {
 /// settings.
 fn listed(conn: &Connection, clock: &Clock) -> rusqlite::Result<[BTreeMap<String, Listed>; 2]> {
     let mut out = [BTreeMap::new(), BTreeMap::new()];
-    // It is not stopped while it compiles the views of the two. The rows are
-    // told apart here and not by the statement, which is then shorter than
-    // the one that reads a schema, and has no condition: a limit that
-    // `on_connect` set and that takes the rest of a diff takes this too.
-    let mut stmt = prepared(conn, clock, "SELECT schema, name, type, wr FROM pragma_table_list")?;
+    // It is not stopped while it compiles the views of the two. The statement
+    // is shorter than the one that reads a schema: a limit that `on_connect`
+    // set and that takes the rest of a diff takes this too.
+    let mut stmt = prepared(conn, clock, "PRAGMA table_list")?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
         let [first, second] = &mut out;
-        let side = match row.get_ref(0)?.as_bytes_or_null()? {
-            Some(b"main") => first,
-            Some(of) if of == SECOND.as_bytes() => second,
+        let side = match row.get_ref("schema")?.as_bytes()? {
+            b"main" => first,
+            of if of == SECOND.as_bytes() => second,
             _ => continue,
         };
-        // What an authorizer has read as NULL is no table to know.
-        let told = [row.get_ref(1)?.as_bytes_or_null()?, row.get_ref(2)?.as_bytes_or_null()?];
-        if !matches!(told, [None | Some(b"sqlite_schema"), _] | [_, None | Some(b"view")]) {
-            side.insert(row.get(1)?, Listed { kind: row.get(2)?, without_rowid: row.get(3)? });
+        let told = [row.get_ref("name")?.as_bytes()?, row.get_ref("type")?.as_bytes()?];
+        if !matches!(told, [b"sqlite_schema", _] | [_, b"view"]) {
+            let of = Listed { kind: row.get("type")?, without_rowid: row.get("wr")? };
+            side.insert(row.get("name")?, of);
         }
     }
     Ok(out)
@@ -836,14 +848,19 @@ fn shape(
         // it compares each column of the key. The column may be declared
         // with another collation, which is then not the one that decides
         // whether two rows are one.
-        let mut stmt = conn.prepare(
-            "SELECT x.name, x.coll FROM pragma_index_list(?1, ?2) AS l, \
-             pragma_index_xinfo(l.name, ?2) AS x \
-             WHERE l.origin = 'pk' AND x.key ORDER BY x.seqno",
-        )?;
-        let of_key: Vec<(String, Option<String>)> = stmt
-            .query_map([name, SECOND], |row| Ok((row.get(0)?, row.get(1)?)))?
-            .collect::<rusqlite::Result<_>>()?;
+        let indexes = pragma(conn, "index_list", name, |row| {
+            let of_key = row.get_ref("origin")?.as_bytes()? == b"pk";
+            of_key.then(|| row.get::<_, String>("name")).transpose()
+        })?;
+        let mut of_key: Vec<(String, Option<String>)> = Vec::new();
+        for index in indexes.into_iter().flatten() {
+            let columns = pragma(conn, "index_xinfo", &index, |row| {
+                // The index holds the other columns of the table too.
+                let in_key: bool = row.get("key")?;
+                in_key.then(|| Ok((row.get("name")?, row.get("coll")?))).transpose()
+            })?;
+            of_key.extend(columns.into_iter().flatten());
+        }
         if of_key.is_empty() {
             return Err(failure(format!(
                 "table {name} has no rowid, and the index of its primary key was not found"
@@ -852,8 +869,8 @@ fn shape(
         of_key.into_iter().unzip()
     } else {
         // Every column takes a name, the generated ones too, which
-        // `pragma_table_info` does not list.
-        let taken = names(conn, "SELECT name FROM pragma_table_xinfo(?1, ?2)", name)?;
+        // `table_info` does not list.
+        let taken: Vec<String> = pragma(conn, "table_xinfo", name, |row| row.get("name"))?;
         let free = ROWID_NAMES
             .iter()
             .find(|rowid| !taken.iter().any(|column| column.eq_ignore_ascii_case(rowid)));
@@ -864,7 +881,7 @@ fn shape(
     };
     // Without the generated columns: they are not stored, and cannot be
     // written.
-    let columns = names(conn, "SELECT name FROM pragma_table_info(?1, ?2) ORDER BY cid", name)?;
+    let columns = pragma(conn, "table_info", name, |row| row.get("name"))?;
     Ok(Ok(Shape { key, collations, columns, without_rowid }))
 }
 
