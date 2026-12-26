@@ -283,6 +283,9 @@ const HOOK_MOVED_TEMP: &str = "`Options::on_connect` changed `temp_store`, and w
 const TRANSACTION_ENDED: &str =
     "the transaction has ended: it was committed or rolled back before this call";
 
+const ROLLED_BACK: &str =
+    "the transaction was rolled back during the call, so nothing of the call is kept";
+
 /// Experiment switches. Not part of the API. Some of them make the library
 /// incorrect on purpose, so they can be selected only when the crate is
 /// built with the cargo feature `internal-test-variants`, which the test
@@ -1157,6 +1160,12 @@ fn open_connection(
             // its own, and a connection has one.
             clock.watch(&mut conn)?;
         }
+        // A hook that wrote in the exclusive locking mode and left the mode
+        // left its lock. The next read lets it go, and in a call that would
+        // pass for a rollback. An authorizer of the hook's may refuse this.
+        if !file.is_unlocked() {
+            conn.execute_batch("PRAGMA schema_version").ok();
+        }
     }
     Ok((conn, file, id))
 }
@@ -1210,6 +1219,13 @@ impl Lease {
             return Err(Error::TransactionOpen);
         }
         let mut table = frozen(&self.file, self.part.as_deref())?;
+        // What was committed is then not all the call wrote.
+        if self.lost_writes(shared.opts.policy) {
+            return Err(Error::Sqlite(rusqlite::Error::SqliteFailure(
+                ffi::Error::new(ffi::SQLITE_ABORT_ROLLBACK),
+                Some(ROLLED_BACK.to_owned()),
+            )));
+        }
         let (cookie, counter) = cookie_and_counter(&table);
         let identity = shared.opts.experiment().schema_identity;
         debug_assert_eq!(self.schema_id, Some(base));
@@ -1276,6 +1292,19 @@ impl Lease {
         if let (Some(slot), Some(quota)) = (&self.slot, quota) {
             slot.budget().begin(quota);
         }
+    }
+
+    /// Whether the transaction of the call was rolled back once a statement
+    /// that writes had begun in it, by SQLite for a statement that failed or
+    /// by a `ROLLBACK`. That a transaction is open does not say that it was
+    /// not: a `SAVEPOINT` begins one where there is none.
+    ///
+    /// Under a quota a caller that no policy holds may go on after a `COMMIT`
+    /// that was refused, so there the answer is no. A savepoint is refused
+    /// there, and the commit fails unless the caller gave a `BEGIN` of its
+    /// own. After one it succeeds without what was rolled back.
+    fn lost_writes(&self, policy: Policy) -> bool {
+        (self.slot.is_none() || policy.asks()) && self.file.was_rolled_back()
     }
 
     /// True when nothing from the last use can leak into the next one.
@@ -1865,6 +1894,20 @@ impl Snapshot {
     /// Forks, runs `f` inside one transaction, commits, and returns the
     /// result with the new snapshot. If `f` fails nothing is kept.
     ///
+    /// Nor is anything kept if the transaction is rolled back once a statement
+    /// that writes has begun in it, and `f` goes on and returns `Ok`: the call
+    /// then fails. A `ROLLBACK` does that, and so can a statement that fails:
+    /// `INSERT OR ROLLBACK`, a trigger with `RAISE(ROLLBACK)`, a write that is
+    /// interrupted, and at times one with a value that is too long, or one
+    /// that finds no room or no memory. SQLite then rolls back the transaction
+    /// and not the statement alone.
+    ///
+    /// The library does not see that where [`Options::on_connect`] or `f` set
+    /// `PRAGMA locking_mode=EXCLUSIVE`. If `f` then gives a `SAVEPOINT` or a
+    /// `BEGIN` the call succeeds, without what was written before the rollback.
+    /// Nor does it look any more once `f` has given a `COMMIT` for what it
+    /// wrote: the transactions `f` begins after that are its own.
+    ///
     /// The connection may be a reused one. `f` must not change connection
     /// settings (pragmas, registered functions); use [`Snapshot::fork`] for
     /// that. If it does, and the header of what it leaves shows that nothing
@@ -1883,6 +1926,7 @@ impl Snapshot {
         let own = lease.own.clone();
         let result = {
             let begin = probe::span(Phase::Begin);
+            lease.file.watch();
             let tx = own.speak(|| lease.conn.transaction());
             drop(begin);
             match tx {
@@ -1931,7 +1975,8 @@ impl Snapshot {
     /// Opens a transaction on a private copy of this snapshot and hands it
     /// out, for a caller that cannot put its work in a closure. The
     /// connection may be a reused one, as in [`Snapshot::apply`], and the
-    /// same rule holds: no change to connection settings.
+    /// same rule holds: no change to connection settings. A transaction that
+    /// is rolled back is treated as there too.
     ///
     /// Not part of the stable API. Prefer [`Snapshot::apply`]: a transaction
     /// that was handed out keeps a connection out of the pool for as long
@@ -1941,6 +1986,7 @@ impl Snapshot {
         let lease = self.shared.checkout(self)?;
         let begun = {
             let _probe = probe::span(Phase::Begin);
+            lease.file.watch();
             lease.own.speak(|| lease.conn.execute_batch("BEGIN"))
         };
         if let Err(e) = begun {
