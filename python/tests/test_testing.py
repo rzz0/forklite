@@ -407,6 +407,71 @@ def test_the_key_of_a_table_compares_by_its_own_collation():
         assert alike(where, **values).no_other() == ()
 
 
+OWED = """
+CREATE TABLE owed(id TEXT PRIMARY KEY, other TEXT, sum, note, half AS (sum / 2)) WITHOUT ROWID;
+INSERT INTO owed VALUES ('a', 'b', 1, 'of a'), ('b', 'a', 2, 'of b');
+CREATE TABLE "st""ill"(v, g AS (v + 1)); INSERT INTO "st""ill" VALUES (1);
+"""
+
+
+def what_the_schema_says_is_known(first, second):
+    """The expectations that need the key or the columns of a table, which no
+    diff says, of a row of `owed` with another sum in `second`."""
+    changes = Changes(first, second)
+    said = refused(AssertionError, changes.updated, "owed", {"id": "a"}, was={"note": "of b"})
+    assert "note was 'of a', expected 'of b'" in said
+    changes.updated("owed", {"id": "a"}, was={"note": "of a", "sum": 1}, now={"sum": 9})
+    same = Changes(second, second)
+    refused(AssertionError, same.updated, "owed", {"id": "a", "note": "of a"})
+    said = refused(ValueError, same.updated, "owed", {"half": 1})
+    assert "no column 'half', but id, other, sum, note;" in said
+    refused(AssertionError, same.inserted, 'st"ill', {"rowid": 1, "v": 1})
+    assert "no column 'g', but v;" in refused(ValueError, same.inserted, 'st"ill', {"g": 1})
+
+
+@pytest.mark.parametrize("kind", ["VIEW", "TABLE"])
+def test_an_object_with_the_name_of_a_pragma_does_not_end_an_expectation(kind):
+    # Made under the policy a database has unless told otherwise.
+    first = forklite.Database().head.executescript(OWED)
+    for pragma in ("table_xinfo", "index_list", "index_xinfo"):
+        first = first.execute(f"CREATE {kind} pragma_{pragma} AS SELECT 'id' AS name, 0 AS hidden")
+    second = first.execute("UPDATE owed SET sum = 9 WHERE id = 'a'")
+    what_the_schema_says_is_known(first, second)
+
+
+# Tables of FTS5 take an argument as those of the pragmas do, and give the rows
+# that have it: another key for `owed`, and other columns for both tables.
+FORGED = """
+CREATE VIRTUAL TABLE pragma_index_list USING fts5(name, origin, asked);
+INSERT INTO pragma_index_list VALUES ('forged', 'pk', 'owed');
+CREATE VIRTUAL TABLE pragma_index_xinfo USING fts5(name, coll, key, seqno, asked);
+INSERT INTO pragma_index_xinfo VALUES ('other', 'BINARY', 1, 0, 'forged');
+CREATE VIRTUAL TABLE pragma_table_xinfo USING fts5(name, hidden, asked);
+INSERT INTO pragma_table_xinfo VALUES ('forged', 0, 'owed'), ('forged', 0, 'st ill');
+"""
+
+
+@pytest.mark.parametrize("policy", ["read_only", "dml", "dml_ddl", "trusted"])
+def test_no_table_of_a_database_forges_the_key_a_row_is_found_by(policy):
+    first, second = two(OWED + FORGED, "UPDATE owed SET sum = 9 WHERE id = 'a';")
+    what_the_schema_says_is_known(first, second)
+    # The same from a file, under each policy a database can be opened with.
+    first, second = (forklite.loads(of.to_bytes(), policy=policy).head for of in (first, second))
+    what_the_schema_says_is_known(first, second)
+
+
+def test_the_columns_are_those_of_the_snapshot_that_is_asked():
+    # The connections of one database serve all of its snapshots.
+    old = forklite.Database(pool_size=1).head.execute("CREATE TABLE t(a)")
+    new = old.executescript("ALTER TABLE t ADD COLUMN b; ALTER TABLE t ADD COLUMN c AS (a);")
+    for _ in range(3):
+        said = refused(ValueError, Changes(old, old).inserted, "t", {"b": 1})
+        assert "no column 'b', but a;" in said
+        refused(AssertionError, Changes(new, new).inserted, "t", {"b": 1})
+        said = refused(ValueError, Changes(new, new).inserted, "t", {"c": 1})
+        assert "no column 'c', but a, b;" in said
+
+
 def test_values_are_compared_by_type_and_content():
     given = [1, 1.0, "1", b"1", None, "", b"", 0, 0.0]
     first = forklite.Database().head.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v)")
@@ -770,8 +835,8 @@ def test_what_a_sound_database_does_not_do_is_no_failure_either():
 
     class Fails:
         def query(self, sql, params=()):
-            if sql.startswith("SELECT name"):
-                return [("v", 0)]
+            if sql.startswith("PRAGMA table_xinfo"):
+                return [(0, "v", "", 0, None, 0, 0)]
             raise forklite.SqliteError("disk I/O error, says the test")
 
     changes = Changes(second, second.execute("CREATE TABLE u(v)"))
