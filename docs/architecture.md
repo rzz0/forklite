@@ -738,7 +738,7 @@ adds until it is given a line.
 
 | Preset | Allows, on top of the one above |
 |---|---|
-| `ReadOnly` | `SELECT` from the tables, views and virtual tables of `main`; the built-in functions that read only their arguments; the pragmas that describe the schema (`table_info`, `index_list` and the like) and a few that are read and never set (`user_version`, `page_count`, `data_version`) |
+| `ReadOnly` | `SELECT` from the tables, views and virtual tables of `main`, R-tree excepted; the built-in functions that read only their arguments; the pragmas that describe the schema (`table_info`, `index_list` and the like) and a few that are read and never set (`user_version`, `page_count`, `data_version`) |
 | `Dml` | `INSERT`, `UPDATE`, `DELETE` on tables that are not SQLite's own; savepoints |
 | `DmlDdl` | `CREATE`, `DROP`, `ALTER` of tables, indexes, views and triggers; `REINDEX`, `ANALYZE`; writes to `sqlite_sequence` and the `sqlite_stat` tables |
 
@@ -827,9 +827,12 @@ call. SQLite calls the handler once every thousand instructions of a
 prepared statement, counted over all of its runs, so a statement short
 enough to end before it is asked completes after the time is up, and a call
 made of short statements alone, a long script of them included, is not
-stopped. The clock runs while the caller's own code does: that code is not
-stopped, and the time it takes between two statements counts against the
-SQL that follows.
+stopped. Nor is an instruction that has begun. Most take next to no time, but
+a function called on a long value (`replace`, `instr`) is one instruction, and
+so is the step of a sort that puts its rows in order, and each can take
+seconds. If the statement ends before SQLite asks again, it gives its answer.
+The clock runs while the caller's own code does: that code is not stopped, and
+the time it takes between two statements counts against the SQL that follows.
 
 Neither bounds what a call writes. `Options::quota_pages`, hidden as well
 and independent of both, does: how many 4 KiB pages the files of one
@@ -837,12 +840,22 @@ and independent of both, does: how many 4 KiB pages the files of one
 beyond the pages of its snapshot. A write that needs a page more fails with
 `SQLITE_FULL`. The next section says what that counts.
 
-Two things a policy refuses
-that a reader may want: an R-tree
-table under `ReadOnly`, because the module compiles the statements that write
-its index when a connection first uses the table; and `PRAGMA
-integrity_check`, which on a database with an FTS table runs an `INSERT` of
-the module's.
+`on_connect` can reach what SQLite keeps one of for each connection through
+the raw handle, and on a pooled connection the library's comes after it: the
+authorizer of a policy or of a page quota replaces one that the hook set, and
+the progress handler of a deadline replaces the hook's.
+
+Three things a policy refuses that a reader may want:
+
+- An R-tree table under `ReadOnly`, because the module compiles the statements
+  that write its index when a connection first uses the table.
+- `PRAGMA integrity_check` and `quick_check`, which on a database with an FTS
+  table run an `INSERT` of the module's.
+- `ALTER TABLE .. ADD COLUMN` under `DmlDdl`, when the column has a `CHECK`, or
+  is a generated one that is `NOT NULL`, or that is in a `STRICT` table and of a
+  type other than `ANY`: SQLite checks the rows that are there with a
+  `quick_check` of its own. A `CHECK` can be added after the column, with
+  `ALTER TABLE .. ADD CONSTRAINT`.
 
 ### A page quota: what it counts, and what it does not
 
@@ -1008,7 +1021,7 @@ VFS. Miri cannot run SQLite, so what it sees of the `unsafe` code is those
 callbacks called directly; the wrappers in `ffi/conn.rs`, with the callbacks
 a policy registers there, and the registration of the VFS call into SQLite and
 are left to AddressSanitizer.
-The modules of `ffi/` that call the system are seen by less. On Linux the three
+The modules of `ffi/` that call the system are seen by less. On Linux the four
 blocks of `ffi/access_list_linux.rs` run under AddressSanitizer with the suite;
 Miri runs what the module works out by itself, and none of the calls. On
 Windows neither runs: the tests and a reading are all there is of the four

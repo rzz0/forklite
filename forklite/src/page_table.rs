@@ -921,10 +921,10 @@ mod tests {
     }
 
     #[test]
-    fn grows_to_three_levels_sparsely() {
+    fn grows_to_four_levels_sparsely() {
         let mut table = PageTable::new();
         table.write_at(0, b"head").unwrap();
-        // Past one leaf (2 MiB) and past two levels (1 GiB).
+        // Past one leaf (128 KiB), two levels (4 MiB) and three (128 MiB).
         let far = 3 * (1u64 << 30) + 123;
         table.write_at(far, b"tail").unwrap();
         assert_eq!(table.size(), far + 4);
