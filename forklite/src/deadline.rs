@@ -22,9 +22,11 @@ use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, ffi};
 
-/// How many instructions SQLite runs between two looks at the clock. A
-/// thousand of them take microseconds, which is how late a statement can be
-/// stopped, and a look is one load and one read of the time.
+/// How many instructions SQLite runs between two looks at the clock, each of
+/// which is one load and one read of the time. A thousand instructions mostly
+/// take microseconds, and that is how late a statement is stopped. It is no
+/// bound: one instruction that calls a function on a long value, or sorts,
+/// can take seconds, and SQLite asks nothing until it is over.
 pub(crate) const EVERY: c_int = 1000;
 
 /// The same for the statements of a diff, which read two values of each

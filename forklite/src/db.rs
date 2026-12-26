@@ -267,7 +267,6 @@ impl Fault {
     ];
 }
 
-/// What `OpenTransaction::commit` says of a transaction that has ended.
 /// What a pooled call says when the connection opened for it cannot carry
 /// the policy of its database.
 const HOOK_LEFT_STATE: &str = "`Options::on_connect` left an attached database or a temporary \
@@ -276,8 +275,11 @@ const HOOK_LEFT_STATE: &str = "`Options::on_connect` left an attached database o
 
 /// What a pooled call says when the connection opened for it does not keep
 /// what is temporary where the quota of its database counts it.
-const HOOK_MOVED_TEMP: &str = "`Options::on_connect` changed `temp_store`, and with     `Options::quota_pages` a pooled connection keeps what is temporary in files, where it is     counted";
+const HOOK_MOVED_TEMP: &str = "`Options::on_connect` changed `temp_store`, and with \
+    `Options::quota_pages` a pooled connection keeps what is temporary in files, where it is \
+    counted";
 
+/// What `OpenTransaction::commit` says of a transaction that has ended.
 const TRANSACTION_ENDED: &str =
     "the transaction has ended: it was committed or rolled back before this call";
 
@@ -462,9 +464,14 @@ pub struct Options {
     /// `CREATE VIRTUAL TABLE`, is not in the schema and the library does not
     /// see it: it must keep nothing of the database between statements.
     ///
-    /// A setup that changes the database, and not only the connection, costs
-    /// every [`Snapshot::read`] a new connection when the schema has a virtual
-    /// table: the connection no longer has the file of the snapshot.
+    /// Set up the connection here and leave the database as it is. What the
+    /// hook writes goes to the private copy of the one call, or the fork, that
+    /// the connection is opened for. That call sees it, and an `apply` keeps
+    /// it; a call on a reused connection has none of it, so what a snapshot
+    /// seems to hold would depend on the pool. A hook that changes the schema,
+    /// or writes at all where the schema has a virtual table, also costs every
+    /// [`Snapshot::read`] a new connection: the one it had no longer fits the
+    /// snapshot.
     pub on_connect: Option<ConnectHook>,
     /// What the SQL run by [`Snapshot::apply`], [`Snapshot::read`] and
     /// [`Snapshot::begin`] may do; see [`Policy`]. The default asks
@@ -483,7 +490,8 @@ pub struct Options {
     /// `PRAGMA integrity_check` in the hook opens every virtual table, so it
     /// fails on a database that has one of `dbstat`. A function the hook
     /// registered under one of those names, with as many arguments, is
-    /// replaced too; any other stays.
+    /// replaced too; any other stays. An authorizer the hook set is replaced
+    /// by that of the policy, for a connection has one.
     ///
     /// Not part of the stable API.
     #[doc(hidden)]
@@ -499,8 +507,12 @@ pub struct Options {
     /// is asked fails with SQLite's `SQLITE_INTERRUPT`, an error of the
     /// call's SQL like any other. So:
     ///
-    /// - A statement that is running when the time is up is stopped within
-    ///   a thousand instructions, which take microseconds.
+    /// - A statement that is running when the time is up is stopped when it
+    ///   is next asked. A thousand instructions mostly take microseconds, but
+    ///   one of them can take seconds and is not interrupted: a function
+    ///   called on a long value, such as `replace` or `instr`, or the step of
+    ///   a sort that puts its rows in order. A statement that ends before it
+    ///   is asked gives its answer, however late that is.
     /// - A statement the call runs afterwards is stopped when it is first
     ///   asked, and not before. One short enough to end by then completes.
     ///   One that is kept prepared and run again and again fails on the run
@@ -514,6 +526,9 @@ pub struct Options {
     ///
     /// A [`Snapshot::diff`] has as long too, and there it is the time of the
     /// whole call: see there.
+    ///
+    /// With a deadline, a progress handler that `on_connect` set is replaced:
+    /// a connection has one.
     ///
     /// `None`, the default, is no deadline. A [`Fork`] has none. The time
     /// is counted in nanoseconds in 64 bits, so a deadline of 2^64
@@ -547,7 +562,9 @@ pub struct Options {
     ///   Without a limit they are in memory SQLite allocates.
     /// - `SAVEPOINT` is refused with SQLite's `SQLITE_AUTH`, under every
     ///   [`Policy`]. Each open savepoint keeps in SQLite's memory the pages
-    ///   changed since it, and nothing bounds how many are nested.
+    ///   changed since it, and nothing bounds how many are nested. What
+    ///   refuses it is an authorizer, which takes the place of one that
+    ///   `on_connect` set.
     /// - [`Options::on_connect`] runs within the count of the call a
     ///   connection is opened for: a hook that allocates more than the
     ///   limit fails that call with `SQLITE_FULL`. A hook that changes
@@ -1666,10 +1683,13 @@ impl Db {
     /// Loads a SQLite database image, as produced by `sqlite3_serialize` or
     /// read from a database file.
     ///
-    /// An image shorter than its header says is refused: it was cut short,
-    /// or is still being written. That is the one check of the content made
-    /// here. Any other damage loads, and is SQLite's to report when the
-    /// database is read; `PRAGMA integrity_check` looks for it.
+    /// Three things are refused, with [`Error::InvalidImage`]: bytes that are
+    /// not a SQLite database, a database in WAL mode, on which `PRAGMA
+    /// journal_mode=DELETE` has to be run first, and an image shorter than its
+    /// header says, which was cut short or is still being written. No bytes at
+    /// all are an empty database. Any other damage loads, and is SQLite's to
+    /// report when the database is read; `PRAGMA integrity_check` looks for
+    /// it.
     ///
     /// An old file can have no length in its header that SQLite goes by, and
     /// is taken as long as it is. If it ends inside its last page, a
@@ -1850,6 +1870,9 @@ impl Snapshot {
     /// that. If it does, and the header of what it leaves shows that nothing
     /// could open it, the call fails as [`Fork::snapshot`] does, with
     /// [`Error::InvalidImage`].
+    ///
+    /// Do not use an interrupt handle of the connection once `f` has returned:
+    /// it stops whichever call has the connection then.
     pub fn apply<T>(
         &self,
         f: impl FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<T>,
@@ -1894,7 +1917,8 @@ impl Snapshot {
     }
 
     /// Runs `f` against a private copy and discards any change it makes.
-    /// The connection may be a reused one, as in [`Snapshot::apply`].
+    /// The connection may be a reused one, and the rules for `f` are those of
+    /// [`Snapshot::apply`].
     pub fn read<T>(&self, f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> Result<T, Error> {
         let lease = self.shared.checkout(self)?;
         let closure = probe::span(Phase::Closure);

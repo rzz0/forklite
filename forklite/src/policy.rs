@@ -32,7 +32,9 @@ use crate::ffi::conn as raw;
 /// policy, whatever the database says, so it is where a program does what
 /// its own SQL needs and a policy refuses.
 ///
-/// Each preset allows what the one before it allows.
+/// Each preset allows what the one before it allows. Under every preset a
+/// value, and a row that is written, has at most 64 MiB, where SQLite's own
+/// bound is 1 GB. A longer one fails with SQLite's `SQLITE_TOOBIG`.
 ///
 /// The schema may be one no statement under a policy could have written: an
 /// imported file has its own, and a fork writes what it likes. Two things in
@@ -76,7 +78,14 @@ pub enum Policy {
     /// And `INSERT`, `UPDATE` and `DELETE` on its tables, and savepoints.
     Dml,
     /// And `CREATE`, `DROP` and `ALTER` of its tables, indexes, views and
-    /// triggers, `REINDEX` and `ANALYZE`.
+    /// triggers, `REINDEX` and `ANALYZE`. A virtual table is neither made nor
+    /// dropped.
+    ///
+    /// `ALTER TABLE .. ADD COLUMN` is refused for a column with a `CHECK`, and
+    /// for a generated one that is `NOT NULL`, or that is in a `STRICT` table
+    /// and of a type other than `ANY`. SQLite then checks the rows that are
+    /// there with `PRAGMA quick_check`, which no preset allows. A `CHECK` can
+    /// be added after the column, with `ALTER TABLE .. ADD CONSTRAINT`.
     DmlDdl,
 }
 
@@ -471,9 +480,10 @@ macro_rules! innocuous {
 /// and a view, a trigger and a `DEFAULT` are compiled with the statement
 /// that uses them. A `CHECK`, a generated column, and the expressions and
 /// the `WHERE` of an index are resolved when it reads the schema, and then
-/// it asks nobody. A statement under a policy cannot write a schema that
-/// calls a function it refuses, but an imported file and a fork can have
-/// one. SQLite keeps the functions it does not mark innocuous out of every
+/// it asks nobody. An imported file and a fork can have a schema that calls a
+/// function the policy refuses, and `ALTER TABLE .. ADD COLUMN` can write one
+/// under it: SQLite does not ask about the function in a generated column that
+/// is added. SQLite keeps the functions it does not mark innocuous out of every
 /// schema that is not trusted. These it lets in, so on a connection under a
 /// policy they are replaced.
 ///

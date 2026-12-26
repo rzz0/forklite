@@ -92,8 +92,9 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 const MAX_ROWS: u64 = 1_000_000;
 
 /// The most bytes one statement returns to Python unless the caller says
-/// otherwise: 64 MiB, which is the most one row can have under a policy, so
-/// that any row a statement may read can be returned.
+/// otherwise: 64 MiB, which is also the most one value can have under a
+/// policy. A row that is read can have more, in several values, and is
+/// returned only with a higher limit or none.
 const MAX_BYTES: u64 = 64 * 1024 * 1024;
 
 /// What every snapshot has from the database it is of: the limits on what
@@ -213,15 +214,17 @@ fn opened(
 ///
 /// - `"dml_ddl"`, the default: read and write the tables of the database,
 ///   and create, alter and drop its tables, indexes, views and triggers.
+///   Virtual tables are read and written, and neither made nor dropped.
 /// - `"dml"`: read and write its tables.
-/// - `"read_only"`: read them.
+/// - `"read_only"`: read them, but for an R-tree.
 /// - `"trusted"`: anything. For SQL the program wrote itself.
 ///
 /// Under the first three a statement cannot reach a file, load an
 /// extension, attach a database, or change a setting of its connection.
 /// One that tries fails with `SqliteError`, whose message names the policy,
-/// save where a page quota may be what refused it. A `Fork` is under no
-/// policy.
+/// save where a page quota may be what refused it. A value of more than 64
+/// MiB is neither read nor written under them, whatever `max_bytes` is, and
+/// fails with `string or blob too big`. A `Fork` is under no policy.
 ///
 /// `max_rows` and `max_bytes` are the most one statement may return to
 /// Python from those methods; one that returns more fails with
@@ -234,8 +237,11 @@ fn opened(
 /// transaction from its `begin` to its end, the time Python takes between
 /// its statements included. A statement that is running when the time is
 /// up, or is run after it, fails with `SqliteError` and the code
-/// `SQLITE_INTERRUPT`. It stops a statement that runs long, not a call made
-/// of short ones, and a commit is never what is stopped. `Snapshot.diff`
+/// `SQLITE_INTERRUPT` when SQLite next asks the time. It asks between the
+/// steps of a statement and not within one, and a sort or a function on a
+/// long text can be one step of seconds. It stops a statement that runs long,
+/// not a call made of short ones, and a commit is never what is stopped. A
+/// statement that ends before it is asked gives its answer. `Snapshot.diff`
 /// has as many seconds for the whole of it. `None` is no
 /// deadline, and a `Fork` has none. A number of 2^64 nanoseconds or more,
 /// some 584 years, is refused with `ValueError`: the library does not
