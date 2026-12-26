@@ -311,6 +311,7 @@ mod tests {
         "forklite/tests/smoke.rs",
         "forklite/tests/sqlite_version.rs",
         "forklite/tests/stress.rs",
+        "forklite/tests/two_copies.rs",
     ];
 
     /// The files under `dir`, however deep, each as `prefix` and its path

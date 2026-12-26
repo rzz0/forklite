@@ -22,9 +22,6 @@ use rusqlite::ffi;
 
 use crate::page_table::{PAGE_SIZE, PageTable};
 
-/// Name the VFS is registered under.
-pub(crate) const VFS_NAME: &str = "forklite";
-const VFS_NAME_C: &CStr = c"forklite";
 const FILE_PREFIX: &str = "forklite-";
 const MAX_PATHNAME: c_int = 512;
 /// The page size, as the sector size SQLite asks for.
@@ -318,7 +315,35 @@ pub(crate) fn unpublish(id: u64) {
     registry().lock().remove(&id);
 }
 
-/// Registers the VFS with SQLite once per process. Not the default VFS.
+/// The name the VFS is registered under, which no other copy of this crate
+/// in the process has.
+///
+/// A program can hold several: two versions of the crate, or one version from
+/// two places. Those that link one SQLite share its list of VFSes, where a
+/// name finds the VFS that was registered under it last. The files are not
+/// shared: each copy has a `registry` and counts its ids from 1. So under one
+/// name a copy would look for its file among those of another, and find none,
+/// or the one of another database that has the same id at that moment.
+///
+/// What no other copy has is the address of `NEXT_ID`. Every copy has a
+/// static of its own, two of one version too, and a static that is written
+/// to shares its place with nothing. The version is there for whoever reads
+/// the name. A copy of 0.1 is registered as `forklite` alone.
+///
+/// The name lives in a static that is set once, so SQLite can keep a pointer
+/// to it.
+pub(crate) fn name() -> &'static CStr {
+    static NAME: OnceLock<CString> = OnceLock::new();
+    NAME.get_or_init(|| {
+        let version = env!("CARGO_PKG_VERSION");
+        // Neither a version nor an address has a NUL in it, which is all
+        // that `new` refuses.
+        CString::new(format!("forklite-{version}-{:p}", &raw const NEXT_ID)).unwrap_or_default()
+    })
+}
+
+/// Registers the VFS with SQLite, once for this copy of the crate. Not the
+/// default VFS.
 pub(crate) fn register() -> Result<(), c_int> {
     static ONCE: Once = Once::new();
     static RESULT: OnceLock<c_int> = OnceLock::new();
@@ -332,11 +357,12 @@ pub(crate) fn register() -> Result<(), c_int> {
         )]
         let rc = match forklite_vfs(default_vfs) {
             Some(mut vfs) => {
-                vfs.zName = VFS_NAME_C.as_ptr();
+                vfs.zName = name().as_ptr();
                 vfs.xOpen = Some(x_open);
                 // SAFETY: the struct is fully initialised and is leaked,
                 // because SQLite keeps the pointer for the life of the
-                // process. `zName` points to a static string.
+                // process. `zName` points to a string in a static that is
+                // set once.
                 unsafe { ffi::sqlite3_vfs_register(Box::leak(Box::new(vfs)), 0) }
             }
             None => ffi::SQLITE_ERROR,
@@ -446,9 +472,10 @@ impl Slot {
             return Ok(Slot(free));
         }
         register()?;
-        // SAFETY: the name is a NUL-terminated static string. SQLite
-        // returns null or the VFS `register` leaked, which is never freed.
-        let main = unsafe { ffi::sqlite3_vfs_find(VFS_NAME_C.as_ptr()) };
+        // SAFETY: the name is a NUL-terminated string that is never freed.
+        // SQLite returns null or the VFS `register` leaked, which is never
+        // freed either: nobody else registers one under this name.
+        let main = unsafe { ffi::sqlite3_vfs_find(name().as_ptr()) };
         if main.is_null() {
             return Err(ffi::SQLITE_ERROR);
         }
@@ -462,7 +489,7 @@ impl Slot {
             return Err(ffi::SQLITE_ERROR);
         };
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        let Ok(name) = CString::new(format!("{VFS_NAME}-budget-{id}")) else {
+        let Ok(name) = CString::new(format!("{}-budget-{id}", name().to_string_lossy())) else {
             return Err(ffi::SQLITE_ERROR);
         };
         // The bytes of a `CString` do not move when the `CString` does.
@@ -489,9 +516,8 @@ impl Slot {
     }
 
     /// The name to open the connection with.
-    pub(crate) fn vfs_name(&self) -> &str {
-        // Made by `format!`, so it is UTF-8.
-        self.0.name.to_str().unwrap_or(VFS_NAME)
+    pub(crate) fn vfs_name(&self) -> &CStr {
+        &self.0.name
     }
 
     /// What the files of the connection charge to.
@@ -1467,7 +1493,9 @@ mod tests {
         assert_ne!(one.vfs_name(), other.vfs_name());
         assert!(!Arc::ptr_eq(one.budget(), other.budget()));
         for slot in [&one, &other] {
-            let name = CString::new(slot.vfs_name()).unwrap();
+            let name = slot.vfs_name();
+            // The part no other copy of the crate has is in it.
+            assert!(name.to_bytes().starts_with(super::name().to_bytes()), "{name:?}");
             // SAFETY: the name is a NUL-terminated string.
             let found = unsafe { ffi::sqlite3_vfs_find(name.as_ptr()) };
             assert_eq!(found, slot.0.as_sqlite());
@@ -1478,11 +1506,11 @@ mod tests {
             assert!(vfs.xOpen.is_some_and(|open| ptr::fn_addr_eq(open, x_open_budgeted as XOpen)));
             assert!(vfs.xRandomness.is_some() && !vfs.pAppData.is_null());
             // SAFETY: `zName` points into the name the struct holds.
-            assert_eq!(unsafe { CStr::from_ptr(vfs.zName) }, name.as_c_str());
+            assert_eq!(unsafe { CStr::from_ptr(vfs.zName) }, name);
         }
         // The forklite VFS itself opens without a budget.
-        // SAFETY: the name is a NUL-terminated static string.
-        let main = unsafe { ffi::sqlite3_vfs_find(VFS_NAME_C.as_ptr()) };
+        // SAFETY: the name is a NUL-terminated string.
+        let main = unsafe { ffi::sqlite3_vfs_find(name().as_ptr()) };
         // SAFETY: `register` leaked the struct, which is never freed.
         let open = unsafe { (*main).xOpen };
         assert!(open.is_some_and(|open| ptr::fn_addr_eq(open, x_open as XOpen)));
@@ -1772,14 +1800,17 @@ mod tests {
     fn registering_twice_registers_one_vfs_of_the_right_size() {
         assert_eq!(register(), Ok(()));
         assert_eq!(register(), Ok(()));
-        // SAFETY: the name is a NUL-terminated static string.
-        let found = unsafe { ffi::sqlite3_vfs_find(VFS_NAME_C.as_ptr()) };
+        // SAFETY: the name is a NUL-terminated string.
+        let found = unsafe { ffi::sqlite3_vfs_find(name().as_ptr()) };
         assert!(!found.is_null());
         // SAFETY: SQLite returned the struct `register` leaked, which is
         // never freed.
         let vfs = unsafe { &*found };
         assert_eq!(usize::try_from(vfs.szOsFile).unwrap(), size_of::<CowFile>());
         assert_eq!(vfs.mxPathname, MAX_PATHNAME);
+        // Two copies of one version have names that differ in this alone.
+        let address = format!("{:p}", &raw const NEXT_ID);
+        assert!(name().to_str().unwrap().ends_with(&address), "{:?}", name());
         assert!(!vfs.pAppData.is_null(), "the platform's VFS is where the callbacks expect it");
         // It is not the default: plain connections stay on the platform's.
         // SAFETY: a null name asks for the default VFS.
