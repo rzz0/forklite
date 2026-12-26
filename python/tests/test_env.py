@@ -15,7 +15,9 @@ import gc
 import inspect
 import queue
 import sqlite3
+import subprocess
 import sys
+import textwrap
 import threading
 import time
 
@@ -999,6 +1001,147 @@ def test_an_error_of_a_call_is_raised_and_the_calls_not_begun_are_not_made():
     assert sorted(ended) == [0, 1, 2]
     # The environment is not the worse for it.
     assert env.run(lambda episode: episode.sql("SELECT count(*) FROM t0"), 2) == [[(ROWS,)]] * 2
+
+
+def test_an_interrupt_of_the_calling_thread_stops_the_calls_and_waits_for_those_begun():
+    # The interrupts go to the main thread, so `run` is called there, in a
+    # process of its own that is ended if it does not end.
+    body = """
+    import _thread, itertools, sqlite3, threading
+    from forklite.env import Environment
+
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE t(a)")
+    env = Environment.loads(conn.serialize())
+    begun = threading.Barrier(2, timeout=5)
+    never = threading.Event()
+    numbers = itertools.count()
+    calls, ended = [], []
+
+    def task(episode):
+        number = next(numbers)
+        calls.append(number)
+        if number < 2:
+            begun.wait()
+            # One after the other, the second when the first call is over.
+            never.wait(0.2 + 0.3 * number)
+            _thread.interrupt_main()
+            never.wait(0.2)
+        else:
+            never.wait(0.05)
+        ended.append(number)
+
+    try:
+        env.run(task, 100, 2)
+    except KeyboardInterrupt:
+        assert sorted(ended) == sorted(calls), (calls, ended)
+        assert {0, 1} <= set(ended), ended
+        assert len(calls) < 100, "every call was made"
+        print("interrupted")
+    """
+    done = subprocess.run(
+        [sys.executable, "-c", textwrap.dedent(body)],
+        capture_output=True,
+        text=True,
+        timeout=3 * WAIT,
+    )
+    assert (done.returncode, done.stdout) == (0, "interrupted\n"), done.stdout + done.stderr
+
+
+@pytest.mark.parametrize("kind", [RuntimeError, KeyboardInterrupt])
+def test_an_error_while_the_episodes_are_made_stops_the_calls(kind, monkeypatch):
+    begun, failed, waited_for = threading.Event(), threading.Event(), threading.Event()
+    made, calls, ended = [], [], []
+
+    class Failing(Environment):
+        def episode(self):
+            if len(made) == 4:
+                assert begun.wait(WAIT)
+                failed.set()
+                raise kind("the fifth")
+            made.append(None)
+            return super().episode()
+
+    class Waits(queue.SimpleQueue):
+        """Tells when `run` waits for the calls, the error put away."""
+
+        def get(self, *args, **options):
+            if failed.is_set():
+                waited_for.set()
+            return super().get(*args, **options)
+
+    def task(_episode):
+        calls.append(None)
+        if len(calls) == 1:
+            begun.set()
+            # Under way until the error has stopped the calls.
+            waited_for.wait(WAIT)
+        ended.append(None)
+
+    monkeypatch.setattr("forklite.env.SimpleQueue", Waits)
+    with pytest.raises(kind, match="the fifth"):
+        Failing.loads(IMAGE).run(task, 10, workers=1)
+    assert (len(made), len(calls), len(ended)) == (4, 1, 1)
+
+
+@pytest.mark.parametrize(
+    "told, interrupted, raised",
+    [(False, False, "Sent"), (True, False, "Sent"), (True, True, "KeyboardInterrupt")],
+    ids=["as it is entered", "as it is told", "as it is told, and an interrupt"],
+)
+def test_an_exception_sent_as_a_call_begins_leaves_nothing_to_wait_for(told, interrupted, raised):
+    # A profile hook raises it in a thread of the pool, at the step where
+    # Python would raise one that another thread sent. In a process of its
+    # own, which ends itself if `run` does not end.
+    body = f"""
+    import _thread, faulthandler, sqlite3, sys, threading
+    from forklite.env import Environment
+
+    faulthandler.dump_traceback_later({WAIT}, exit=True)
+    told, interrupted = {told}, {interrupted}
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE t(a)")
+    env = Environment.loads(conn.serialize())
+    sent = threading.Event()
+    entered, calls = set(), []
+
+    class Sent(Exception):
+        pass
+
+    def hook(frame, event, arg):
+        if frame.f_code.co_qualname != "Environment.run.<locals>.call":
+            return
+        one = threading.get_ident()
+        if event == "call":
+            entered.add(one)
+        elif event == "c_return" and arg.__name__ == "append" and one in entered:
+            entered.remove(one)  # the first `append` of the call
+        else:
+            return
+        # With an interrupt, while another call is under way to send it.
+        if told == (event == "c_return") and not sent.is_set() and (calls or not interrupted):
+            sent.set()
+            raise Sent
+
+    def task(episode):
+        calls.append(None)
+        if interrupted and len(calls) == 1:
+            sent.wait()
+            _thread.interrupt_main()
+
+    threading.setprofile(hook)
+    try:
+        env.run(task, 10, 2 if interrupted else 1)
+    except (Sent, KeyboardInterrupt) as error:
+        print(type(error).__name__)
+    """
+    done = subprocess.run(
+        [sys.executable, "-c", textwrap.dedent(body)],
+        capture_output=True,
+        text=True,
+        timeout=3 * WAIT,
+    )
+    assert (done.returncode, done.stdout) == (0, raised + "\n"), done.stdout + done.stderr
 
 
 def test_the_counts_of_a_run_are_counts():

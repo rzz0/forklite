@@ -122,7 +122,7 @@ for _late in (
     except ImportError:
         pass
 
-# How long the thread that called `map` waits before it looks up, in seconds:
+# How long the thread that called `run` or `map` waits before it looks up, in seconds:
 # before Python 3.14 it takes no interrupt on Windows while it waits.
 _MOMENT = 0.05
 
@@ -291,6 +291,15 @@ class Environment:
         connections, `pool_size`, and one when it keeps none. If a call
         raises, no call begins after it, those that had begun are waited
         for, and the error of the earliest episode that failed is raised.
+
+        What stops the calls in the same way and is raised when those that had
+        begun are over: an error of `self.episode()`, which is called on the
+        thread that called `run`, and an interrupt. Another interrupt that
+        follows does not cut the wait short, unless it comes in the few steps
+        in which `run` puts an interrupt away: then the next one may, with
+        calls still under way. None begins after the first. If a call failed
+        as well, the interrupt or the error of `self.episode()` is raised, and
+        not the error of the call.
         """
         count = operator.index(episodes)
         if count < 0:
@@ -303,19 +312,72 @@ class Environment:
                 raise ValueError(f"workers is a count, one or more, or None, not {workers}")
         if count == 0:
             return []
-        failed = threading.Event()
+        calls = []
+        begun, ended = [], []  # one item for each call, made or passed over
+        over = SimpleQueue()  # a token when the last has ended
+        stopped = False
 
         def call(episode):
-            if failed.is_set():
-                return None
+            nonlocal stopped
             try:
+                # Told before it looks, so that a call which finds `stopped`
+                # not set is among those the calling thread then waits for.
+                # And told in here: an exception that another thread sends can
+                # come as `append` returns, and `ended` is to have the call.
+                begun.append(None)
+                if stopped:
+                    return None
                 return task(episode)
             except BaseException:
-                failed.set()
+                stopped = True
                 raise
+            finally:
+                ended.append(None)
+                if len(ended) == count:
+                    over.put(None)
+
+        def came():
+            """Waits for the token, for a moment, and returns whether it came."""
+            try:
+                _get(over, _MOMENT)
+            except Empty:
+                return False
+            return True
+
+        def make(pool):
+            for _ in range(count):
+                calls.append(pool.submit(call, self.episode()))
+            # A call that is sent an exception as it is entered is in neither
+            # list, and there is no token. Its future has the exception, so
+            # the futures are asked too, the last first: while that one is not
+            # done the others need not be.
+            left = calls[:]
+            while left and not came():
+                while left and left[-1].done():
+                    left.pop()
+
+        def wait():
+            """Waits until the calls that had begun are over."""
+            # In this order: what has ended by now had begun by then.
+            while len(ended) < len(begun):
+                came()
 
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            calls = [pool.submit(call, self.episode()) for _ in range(count)]
+            # Waited for here and not by the pool, which on Windows takes an
+            # interrupt when every call is made, and elsewhere leaves at once.
+            # The loops are in functions: Python 3.12 can take an interrupt as
+            # a loop goes round and pass over the `except` it is directly in.
+            try:
+                make(pool)
+            except BaseException:
+                stopped = True
+                while True:
+                    try:
+                        wait()
+                        break
+                    except BaseException:
+                        pass
+                raise
         # Every call is over here, or was not made. After a failure the
         # first error in the order of the episodes is raised: a call that
         # was not made has none, and is passed over on the way to it.
