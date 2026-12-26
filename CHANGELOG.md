@@ -61,6 +61,25 @@ compiling or from working is marked **Breaking**.
 
   Then take the snapshot, and replace what you exported. What a program wrote
   from a wrong answer stays as it is.
+- **Breaking:** `apply` could return `Ok` with a snapshot that lacked some of
+  what its closure wrote, in 0.1.0 and 0.1.1. SQLite rolls back the whole
+  transaction, and not one statement, for `INSERT OR ROLLBACK`, a trigger with
+  `RAISE(ROLLBACK)`, a write that is interrupted, and at times a value that is
+  too long or a lack of room or memory. If the closure passed over that error
+  and then ran a `SAVEPOINT` or a `BEGIN`, the call succeeded without what was
+  written before the error. It now fails with `SQLITE_ABORT_ROLLBACK` and keeps
+  nothing. So does a closure that runs `ROLLBACK; BEGIN` once a statement that
+  writes has begun, which used to work: return an error from the closure and
+  call `apply` again. A closure that commits its own writes goes on as before.
+  The rollback is still not seen under `PRAGMA locking_mode=EXCLUSIVE`, which
+  `Options::on_connect` can set, nor, if the closure then runs a `BEGIN`, with
+  `Options::quota_pages` and no policy.
+- Two copies of `forklite` in one program, such as 0.1.1 and this version
+  through two dependencies, no longer disturb each other. Both would have
+  registered their SQLite VFS as `forklite`, and the copy used first could then
+  open no new connection, or in a race opened a database of the other. Each
+  copy now has a name of its own, which may differ from one run to the next.
+  0.1.1 does not have to change.
 - With a virtual table of any module in the schema, a pooled connection now
   goes from a snapshot only to the child it made, and a `read` that wrote
   closes its connection. Many calls on siblings of one base therefore open a
@@ -108,10 +127,10 @@ compiling or from working is marked **Breaking**.
   table of the database: a hook that passes that error on fails every call. A
   fork, and a database with no policy, read and write both as before.
 - With `Options::quota_pages` set, a write of a pooled call that needs a
-  page more than the quota fails with SQLite's `SQLITE_FULL` and the call
-  keeps nothing. The pooled connections of such a database keep what is
-  temporary in files of the library (`temp_store=FILE`), where it is
-  counted, and refuse `SAVEPOINT`. `Options::on_connect` runs within the
+  page more than the quota fails with SQLite's `SQLITE_FULL`, and a call that
+  ends in that error keeps nothing. The pooled connections of such a database
+  keep what is temporary in files of the library (`temp_store=FILE`), where it
+  is counted, and refuse `SAVEPOINT`. `Options::on_connect` runs within the
   quota of the call a connection is opened for, and a hook that changes
   `temp_store` fails that call with `SQLITE_MISUSE`. `Stats` has three
   hidden fields that say what the calls did with their quota:
