@@ -2620,6 +2620,13 @@ impl OpenTransaction {
         self.lease.as_ref().map(|lease| &lease.conn)
     }
 
+    /// Whether the transaction was rolled back once a statement that writes
+    /// had begun in it, for one that failed or by a `ROLLBACK`, so that a
+    /// commit can only fail.
+    pub fn was_rolled_back(&self) -> bool {
+        self.lease.as_ref().is_some_and(|lease| lease.lost_writes(self.shared.opts.policy))
+    }
+
     /// Commits, and returns what the copy holds as a snapshot. The
     /// transaction has ended whatever the answer, and nothing is kept when
     /// the answer is an error. Committing a transaction that has ended is

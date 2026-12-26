@@ -1,7 +1,10 @@
 """A transaction that stays open between calls."""
 
+import contextlib
 import gc
 import sqlite3
+import threading
+import time
 
 import pytest
 
@@ -212,3 +215,191 @@ def test_a_transaction_says_where_it_is(db):
     assert repr(tx) == "<forklite.Transaction, rolled back>"
     with pytest.raises(TypeError):
         forklite.Transaction()
+
+
+ONES = """
+CREATE TABLE ones(a UNIQUE);
+INSERT INTO ones VALUES (1);
+CREATE TRIGGER no BEFORE INSERT ON ones WHEN new.a = -1
+BEGIN SELECT raise(ROLLBACK, 'no'); END;
+CREATE TABLE plain(a);
+"""
+VALUES = "SELECT a FROM ones ORDER BY a"
+CONFLICT = "INSERT OR ROLLBACK INTO ones VALUES (1)"
+LOST = "a statement that failed rolled the transaction back"
+# Finds no row, for far longer than the deadline.
+ENDLESS = (
+    "INSERT INTO ones WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c "
+    "LIMIT 1000000000) SELECT x FROM c WHERE x < 0"
+)
+
+
+def ones(**options):
+    with forklite.Database().fork() as fork:
+        fork.executescript(ONES)
+        return forklite.loads(fork.snapshot().to_bytes(), **options).head
+
+
+@pytest.mark.parametrize("policy", ["dml", "trusted"])
+@pytest.mark.parametrize(
+    ("fails", "options"),
+    [
+        (lambda tx: tx.execute(CONFLICT), {}),
+        (lambda tx: tx.query(CONFLICT + " RETURNING a"), {}),
+        (lambda tx: tx.executemany("INSERT OR ROLLBACK INTO ones VALUES (?)", [(5,), (1,)]), {}),
+        (lambda tx: tx.executescript(f"SAVEPOINT s; {CONFLICT}; SELECT 1"), {}),
+        (lambda tx: tx.execute("INSERT INTO ones VALUES (-1)"), {}),
+        # One byte more than SQLite takes in a value.
+        (lambda tx: tx.execute("INSERT INTO plain VALUES (zeroblob(1000000001))"), {}),
+        (lambda tx: tx.execute(ENDLESS), {"deadline": 0.1}),
+    ],
+    ids=["conflict", "query", "many", "script", "trigger", "length", "deadline"],
+)
+def test_a_statement_that_fails_can_end_the_transaction(policy, fails, options):
+    base = ones(policy=policy, **options)
+    with pytest.raises(forklite.ClosedError, match=LOST):
+        with base.begin() as tx:
+            tx.execute("INSERT INTO ones VALUES (2)")
+            with pytest.raises(forklite.SqliteError) as raised:
+                fails(tx)
+            assert not isinstance(raised.value, forklite.ClosedError)
+            assert not tx.is_open
+            # A savepoint would begin a transaction without the row 2.
+            for call in (
+                lambda: tx.execute("SAVEPOINT s"),
+                lambda: tx.query(VALUES),
+                lambda: tx.executescript("SELECT 1"),
+            ):
+                with pytest.raises(forklite.ClosedError, match=LOST):
+                    call()
+    assert repr(tx) == "<forklite.Transaction, rolled back>"
+    with pytest.raises(forklite.Error, match="rolled back"):
+        tx.snapshot
+    # The connection serves the next call as if nothing had been.
+    assert base.execute("INSERT INTO ones VALUES (3)").query(VALUES) == [(1,), (3,)]
+
+
+def test_a_block_that_lost_its_transaction_lets_its_own_error_through():
+    with pytest.raises(ZeroDivisionError):
+        with ones().begin() as tx:
+            with pytest.raises(forklite.SqliteError):
+                tx.execute(CONFLICT)
+            raise ZeroDivisionError
+    assert not tx.is_open
+    with pytest.raises(forklite.SqliteError, match="UNIQUE"):
+        with ones().begin() as tx:
+            tx.execute(CONFLICT)
+
+
+@pytest.mark.parametrize("end", ["commit", "rollback"])
+def test_a_lost_transaction_is_told_to_whoever_ends_it(end):
+    # And the block does not say it again.
+    with ones().begin() as tx:
+        with pytest.raises(forklite.SqliteError):
+            tx.execute(CONFLICT)
+        with pytest.raises(forklite.ClosedError, match=LOST):
+            getattr(tx, end)()
+        with pytest.raises(forklite.ClosedError, match="has ended"):
+            getattr(tx, end)()
+    assert repr(tx) == "<forklite.Transaction, rolled back>"
+
+
+def test_a_write_over_the_quota_can_end_the_transaction():
+    base = ones(quota_pages=40, cache_pages=5)
+    with pytest.raises(forklite.ClosedError, match=LOST):
+        with base.begin() as tx:
+            tx.execute("INSERT INTO ones VALUES (2)")
+            with pytest.raises(forklite.SqliteError, match="full"):
+                tx.execute("INSERT INTO ones VALUES (zeroblob(1000000))")
+            assert not tx.is_open
+    assert base.query(VALUES) == [(1,)]
+
+
+def test_a_rollback_under_a_quota_with_no_policy_is_told_by_the_commit():
+    # A script may go on there after a `COMMIT` the quota refused, which looks
+    # the same (test_fork.py), so the transaction is not closed.
+    base = ones(policy="trusted", quota_pages=40, cache_pages=5)
+    with pytest.raises(forklite.SqliteError, match="no transaction is active"):
+        with base.begin() as tx:
+            tx.execute("INSERT INTO ones VALUES (2)")
+            with pytest.raises(forklite.SqliteError, match="full"):
+                tx.execute("INSERT INTO ones VALUES (zeroblob(1000000))")
+            with pytest.raises(forklite.SqliteError, match="not authorized"):
+                tx.execute("SAVEPOINT s")
+            tx.execute("INSERT INTO ones VALUES (3)")
+    assert not tx.is_open
+    assert base.query(VALUES) == [(1,)]
+
+
+def test_a_statement_that_fails_alone_leaves_the_transaction_open():
+    with ones().begin() as tx:
+        tx.execute("INSERT INTO ones VALUES (2)")
+        with pytest.raises(forklite.SqliteError, match="UNIQUE"):
+            tx.execute("INSERT INTO ones VALUES (1)")
+        assert tx.is_open
+        tx.executescript("SAVEPOINT s; INSERT INTO ones VALUES (3)")
+    assert tx.snapshot.query(VALUES) == [(1,), (2,), (3,)]
+
+
+def test_a_trusted_script_can_commit_and_begin_again():
+    with ones(policy="trusted").begin() as tx:
+        tx.executescript("INSERT INTO ones VALUES (2); COMMIT; BEGIN")
+        with pytest.raises(forklite.SqliteError, match="UNIQUE"):
+            tx.executescript("COMMIT; BEGIN; INSERT INTO ones VALUES (3), (1)")
+        assert tx.is_open
+        tx.execute("INSERT INTO ones VALUES (4)")
+    assert tx.snapshot.query(VALUES) == [(1,), (2,), (4,)]
+
+
+def test_what_fails_after_a_trusted_script_committed_leaves_it_open():
+    with ones(policy="trusted").begin() as tx:
+        with pytest.raises(forklite.SqliteError, match="UNIQUE"):
+            tx.executescript("INSERT INTO ones VALUES (2); COMMIT; INSERT INTO ones VALUES (1)")
+        assert tx.is_open
+        tx.executescript("BEGIN; INSERT INTO ones VALUES (3)")
+    assert tx.snapshot.query(VALUES) == [(1,), (2,), (3,)]
+
+
+def test_a_block_that_ends_quietly_has_committed():
+    # Another thread loses the transaction while the block ends. When that
+    # happens is chance, so there are many rounds, and each must hold.
+    base = ones()
+    slow = (
+        "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c LIMIT 20000) "
+        "SELECT count(*) FROM c"
+    )
+
+    def call(sql, wait, tx):
+        time.sleep(wait)
+        with contextlib.suppress(forklite.Error):
+            tx.query(sql)
+
+    for _ in range(200):
+        tx = base.begin()
+        threads = [
+            threading.Thread(target=call, args=(slow, 0, tx)),
+            threading.Thread(target=call, args=(CONFLICT, 0.0004, tx)),
+        ]
+        try:
+            with tx:
+                tx.execute("INSERT INTO ones VALUES (2)")
+                for thread in threads:
+                    thread.start()
+        except forklite.ClosedError as error:
+            assert LOST in str(error)
+            assert repr(tx) == "<forklite.Transaction, rolled back>"
+        else:
+            assert tx.snapshot.query(VALUES) == [(1,), (2,)]
+        for thread in threads:
+            thread.join()
+
+
+@pytest.mark.parametrize("begin", ["SAVEPOINT s", "BEGIN"])
+def test_what_a_script_rolled_back_is_not_left_out_of_a_commit(begin):
+    # The call does not fail, so it is the commit that does.
+    tx = ones(policy="trusted").begin()
+    tx.executescript(f"INSERT INTO ones VALUES (2); ROLLBACK; {begin}")
+    tx.execute("INSERT INTO ones VALUES (3)")
+    with pytest.raises(forklite.SqliteError, match="rolled back during the call"):
+        tx.commit()
+    assert not tx.is_open
