@@ -31,18 +31,22 @@
 //! and say what is inserted, deleted and updated one row at a time: values
 //! that differ in type alone or in the eyes of a collation, a key that
 //! changed its case, names that need quoting, a column called `rowid`, two
-//! text encodings.
+//! text encodings, an object with the name SQLite has for a pragma.
 
 mod common;
 mod seeds;
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use common::{Rng, create_table, deep_copy, dump, integrity, run, script};
 use forklite::rusqlite::backup::Backup;
 use forklite::rusqlite::types::Value;
 use forklite::rusqlite::{Connection, params_from_iter};
-use forklite::{Db, Diff, DiffRow, Error, Options, Snapshot, TableDiff};
+use forklite::{
+    ConnectHook, Db, Diff, DiffRow, Error, Options, PreviewLimits, Snapshot, TableDiff,
+};
 
 fn quoted(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
@@ -1084,6 +1088,105 @@ fn names_that_need_quotes_are_quoted() {
     assert_eq!(
         pairs(&diff.tables[1].inserted),
         [(vec![text("f"), text("g2")], vec![text("g2"), text("f")])]
+    );
+}
+
+/// SQLite has a table for each pragma, `pragma_table_list` for one, and an
+/// object of the database that has the name comes before it. What a diff asks
+/// of a schema is nothing an object there can answer: with one of such a name
+/// all four calls say what they do of the same database with it under
+/// another, and no view is run.
+#[test]
+fn an_object_with_the_name_of_a_pragma_has_no_say_in_a_diff() {
+    /// Comes where the names of the pragmas do among the tables.
+    const OTHER: &str = "pragma_of_no_name";
+    let run = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&run);
+    let on_connect: ConnectHook = Arc::new(move |conn| {
+        let seen = Arc::clone(&seen);
+        conn.create_collation("counted", move |a, b| {
+            seen.fetch_add(1, Ordering::Relaxed);
+            a.cmp(b)
+        })
+    });
+    let db = Db::new(Options { on_connect: Some(on_connect), ..Options::default() }).unwrap();
+    let (_, start) = db
+        .head()
+        .apply(|tx| {
+            tx.execute_batch(
+                r#"CREATE TABLE r(v); INSERT INTO r VALUES (1), (2);
+                   CREATE TABLE k(a COLLATE NOCASE, b, v, PRIMARY KEY (b DESC, a COLLATE BINARY))
+                       WITHOUT ROWID;
+                   INSERT INTO k VALUES ('x', 1, 1), ('X', 1, 2);
+                   CREATE TABLE g(v, rowid INT AS (7), w AS (v) STORED);
+                   INSERT INTO g VALUES (1);
+                   CREATE TABLE "q""('x') é"("a""b" PRIMARY KEY, v) WITHOUT ROWID;
+                   INSERT INTO "q""('x') é" VALUES (1, 1);
+                   CREATE TABLE ""(v); INSERT INTO "" VALUES (1);
+                   CREATE TABLE main(v); INSERT INTO main VALUES (1);
+                   CREATE TABLE cased(v); INSERT INTO cased VALUES (1);
+                   CREATE VIRTUAL TABLE f USING fts5(v); INSERT INTO f VALUES ('one');"#,
+            )
+        })
+        .unwrap();
+    let change = r#"UPDATE r SET v = 3 WHERE v = 2;
+                    UPDATE k SET v = 3 WHERE v = 2;
+                    UPDATE g SET v = 2;
+                    UPDATE "q""('x') é" SET v = 2;
+                    UPDATE "" SET v = 2;
+                    UPDATE main SET v = 2;
+                    ALTER TABLE cased RENAME TO other; ALTER TABLE other RENAME TO Cased;
+                    INSERT INTO f VALUES ('two');"#;
+    // What each says is that `r` is a virtual table, which no diff compares,
+    // and that there is no other.
+    let says = "SELECT 'main' AS schema, 'r' AS name, 'virtual' AS type, 0 AS wr \
+                UNION ALL SELECT 'forklite_second', 'r', 'virtual', 0";
+    let objects = [
+        ("VIEW", format!("AS {says}")),
+        ("VIEW", format!("AS SELECT * FROM ({says}) WHERE 'a' < 'b' COLLATE counted")),
+        ("TABLE", format!("AS {says}")),
+        ("VIRTUAL TABLE", "USING fts5(schema, name, type, wr)".to_owned()),
+    ];
+    let answers = |name: &str, (kind, says): &(&str, String), first: bool, second: bool| {
+        let make = format!("CREATE {kind} {name} {says};");
+        let kind = kind.trim_start_matches("VIRTUAL ");
+        let (before, after) = match (first, second) {
+            (true, true) => (make, String::new()),
+            (true, false) => (make, format!("DROP {kind} {name};")),
+            _ => (String::new(), make),
+        };
+        let (_, base) = start.apply(|tx| tx.execute_batch(&before)).unwrap();
+        let (_, changed) = base.apply(|tx| tx.execute_batch(&format!("{after} {change}"))).unwrap();
+        let diff = base.diff(&changed);
+        if name == OTHER {
+            let tables = diff.as_ref().unwrap().tables.iter().map(|table| table.name.as_str());
+            let own = tables.filter(|table| !table.starts_with("f_") && !table.starts_with(OTHER));
+            assert_eq!(own.collect::<Vec<_>>(), ["", "Cased", "g", "k", "main", "q\"('x') é", "r"]);
+        }
+        let limits = PreviewLimits::default();
+        format!(
+            "{diff:?}\n{:?}\n{:?}\n{:?}",
+            base.diff_summary(&changed),
+            base.diff_preview(&changed, &limits),
+            base.diff_coverage(&changed),
+        )
+    };
+    let mut wrong = Vec::new();
+    for object in &objects {
+        for (first, second) in [(true, true), (true, false), (false, true)] {
+            let expected = answers(OTHER, object, first, second);
+            for pragma in ["table_list", "table_info", "table_xinfo", "index_list", "index_xinfo"] {
+                let name = format!("pragma_{pragma}");
+                if answers(&name, object, first, second) != expected.replace(OTHER, &name) {
+                    wrong.push(format!("{} {name}, in {first} {second}", object.0));
+                }
+            }
+        }
+    }
+    let run = run.load(Ordering::Relaxed);
+    assert!(
+        wrong.is_empty() && run == 0,
+        "a view was run {run} times, and another answer with {wrong:#?}"
     );
 }
 

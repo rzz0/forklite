@@ -2319,8 +2319,8 @@ impl Snapshot {
         conn.execute_batch("PRAGMA query_only=ON")?;
         let answer = ask(conn);
         // After the last row, or where there was none to ask before. Also
-        // after a refusal: a pragma that is asked as a table runs a statement
-        // of its own, and one that was stopped there comes as SQLITE_ERROR.
+        // after a refusal: the module of a virtual table can run a statement
+        // of its own, and give one that was stopped there as SQLITE_ERROR.
         if answer.as_ref().err().is_none_or(diff::refuses) {
             running.next()?;
             clock.check()?;
@@ -3139,9 +3139,9 @@ mod tests {
         assert!(unlisted("CREATE TABLE new(v)").is_err());
     }
 
-    /// An authorizer that answers `Ignore` has what it is asked about read as
-    /// NULL, and so hides the tables from the list a diff goes by. No diff
-    /// then says that nothing differs.
+    /// SQLite passes over a pragma for which an authorizer answers `Ignore`,
+    /// and the list a diff goes by then has no table. No diff then says that
+    /// nothing differs.
     #[test]
     #[cfg_attr(miri, ignore = "calls into SQLite, which Miri cannot run")]
     fn a_diff_does_not_pass_over_tables_that_an_authorizer_hides_from_their_list() {
@@ -3149,23 +3149,17 @@ mod tests {
             snapshot_of("CREATE TABLE t(v); INSERT INTO t VALUES (1)"),
             snapshot_of("CREATE TABLE t(v); INSERT INTO t VALUES (2)"),
         );
-        for hidden in ["schema", "name", "type"] {
-            let hides = |conn: &mut Connection| {
-                conn.authorizer(Some(move |asked: AuthContext<'_>| match asked.action {
-                    AuthAction::Read { table_name: "pragma_table_list", column_name }
-                        if column_name == hidden =>
-                    {
-                        Authorization::Ignore
-                    }
-                    _ => Authorization::Allow,
-                }))
-            };
-            let failed = diff_after(&both, hides).unwrap_err().to_string();
-            assert!(failed.contains("table t cannot be compared"), "{hidden}: {failed}");
-            let ask = |conn: &Connection| diff::cover(conn, &Clock::started(None), true);
-            let coverage = asked_after(&both, hides, ask).unwrap();
-            assert_eq!(coverage.tables[0].not_compared, Some(diff::NotCompared::Unknown));
-        }
+        let hides = |conn: &mut Connection| {
+            conn.authorizer(Some(|asked: AuthContext<'_>| match asked.action {
+                AuthAction::Pragma { pragma_name: "table_list", .. } => Authorization::Ignore,
+                _ => Authorization::Allow,
+            }))
+        };
+        let failed = diff_after(&both, hides).unwrap_err().to_string();
+        assert!(failed.contains("table t cannot be compared"), "{failed}");
+        let ask = |conn: &Connection| diff::cover(conn, &Clock::started(None), true);
+        let coverage = asked_after(&both, hides, ask).unwrap();
+        assert_eq!(coverage.tables[0].not_compared, Some(diff::NotCompared::Unknown));
     }
 
     /// SQLite asks the authorizer while it compiles, where most often no
@@ -3481,8 +3475,8 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "calls into SQLite, which Miri cannot run")]
     fn an_authorizer_that_on_connect_leaves_has_its_say_in_a_diff() {
-        /// The pragmas a diff cannot do without. The last five are the
-        /// tables it reads the columns and the keys of a table from.
+        /// The pragmas a diff cannot do without. The last five say which
+        /// tables there are, and the columns and the keys of each.
         const NEEDED: [&str; 6] =
             ["query_only", "table_list", "index_list", "index_xinfo", "table_info", "table_xinfo"];
         fn no_other_pragma(asked: &AuthAction<'_>) -> Authorization {
