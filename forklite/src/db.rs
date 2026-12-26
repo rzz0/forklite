@@ -1100,7 +1100,7 @@ fn open_connection(
         OpenFlags::SQLITE_OPEN_READ_WRITE
             | OpenFlags::SQLITE_OPEN_CREATE
             | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        slot.map_or(vfs::VFS_NAME, vfs::Slot::vfs_name),
+        slot.map_or(vfs::name(), vfs::Slot::vfs_name),
     );
     vfs::unpublish(id);
     let mut conn = opened?;

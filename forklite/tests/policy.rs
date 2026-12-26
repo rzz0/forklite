@@ -19,6 +19,7 @@ const UNSAFE_UNDER: &[&str] = &["src/ffi/"];
 const UNSAFE_IN: &[(&str, &str)] = &[
     ("forklite/tests/leak.rs", "asks SQLite how much memory it holds"),
     ("forklite/tests/escape.rs", "puts a recorder in the place of every VFS of the platform"),
+    ("forklite/tests/two_copies.rs", "registers the VFSes of another copy of the crate"),
     ("bench/src/lib.rs", "a counting global allocator and SQLite's memory statistics"),
 ];
 
