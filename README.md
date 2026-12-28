@@ -43,11 +43,11 @@ some of them. How far each use has been taken:
 
 | Use | What there is for it |
 |---|---|
-| A planner or solver that tries many next moves from one state, scores each with a query and continues from the best few (beam search, Monte Carlo tree search, best-first search) | Released. The [`beam`](https://github.com/rzz0/forklite/blob/main/forklite/examples/beam.rs) and [`mcts`](https://github.com/rzz0/forklite/blob/main/forklite/examples/mcts.rs) examples, and the two shapes the [benchmarks](https://github.com/rzz0/forklite/blob/main/docs/benchmarks.md) measure |
 | A tool with several candidate changes for a database, such as migrations or data repairs, that runs each against the real data and keeps the one that passes its checks | Released. The [`candidates`](https://github.com/rzz0/forklite/blob/main/forklite/examples/candidates.rs) example and its tests |
 | Tests that all start from one preloaded database, commit freely and run in parallel | Released. The [`fixtures`](https://github.com/rzz0/forklite/blob/main/forklite/examples/fixtures.rs) example. The crate has no integration with a test framework: the tests call the library. The [Python package](#python-alpha), which is alpha, has a plugin for pytest |
-| A simulation that branches at every decision and compares the outcomes | Released API. No example or measurement of its own; it has the shape of the search |
 | Evaluating a program that writes SQL, an agent for one: each attempt on its own line of versions, with a way back and a record of what it changed | Released, alpha: the episodes of the [Python package](#python-alpha), over the experimental policy and limits. Not measured with a model in the loop, and where each step waits for a model the speed of a branch does not show ([When not to use it](#when-not-to-use-it)) |
+| A planner or solver that tries many next moves from one state, scores each with a query and continues from the best few (beam search, Monte Carlo tree search, best-first search), where the rules are already SQL or the state does not fit simple data structures ([When not to use it](#when-not-to-use-it)) | Released. The [`beam`](https://github.com/rzz0/forklite/blob/main/forklite/examples/beam.rs) and [`mcts`](https://github.com/rzz0/forklite/blob/main/forklite/examples/mcts.rs) examples, and the two shapes the [benchmarks](https://github.com/rzz0/forklite/blob/main/docs/benchmarks.md) measure |
+| A simulation that branches at every decision and compares the outcomes, under the same condition | Released API. No example or measurement of its own; it has the shape of the search |
 
 With stock SQLite the choices are to copy the database for every branch,
 which is slow and takes memory in proportion to its size, or to use
@@ -180,7 +180,7 @@ Complete programs in [forklite/examples](https://github.com/rzz0/forklite/tree/m
 |---|---|
 | [`candidates`](https://github.com/rzz0/forklite/blob/main/forklite/examples/candidates.rs) | One change request, five candidate migrations. Each runs against the whole database on its own branch and thread, the same checks judge every result, and the one that passes becomes the head. |
 | [`fixtures`](https://github.com/rzz0/forklite/blob/main/forklite/examples/fixtures.rs) | A test suite for code that commits its own transactions, so a rollback cannot undo it. The database is loaded once and every test gets a private copy. |
-| [`beam`](https://github.com/rzz0/forklite/blob/main/forklite/examples/beam.rs), [`mcts`](https://github.com/rzz0/forklite/blob/main/forklite/examples/mcts.rs) | The two search shapes the benchmarks measure, on small textbook problems: every state of the search is a snapshot. |
+| [`beam`](https://github.com/rzz0/forklite/blob/main/forklite/examples/beam.rs), [`mcts`](https://github.com/rzz0/forklite/blob/main/forklite/examples/mcts.rs) | The two search shapes the benchmarks measure, on small textbook problems: every state of the search is a snapshot. They show how to use the library, not when: problems this small need no database. |
 
 `candidates` turns a price column from dollars in a `REAL` into cents in an
 `INTEGER`, with nothing else changed. Four checks judge a result: the table
@@ -353,6 +353,10 @@ of a step goes, what was not measured, and how to reproduce it.
 
 Stock SQLite, or something simpler, is enough when:
 
+- **The state fits in simple data structures and its rules are easy to
+  write in code.** Load what the decision needs and solve it in memory: a
+  step there runs no SQL, and an exact method, such as dynamic programming,
+  may make the search unnecessary.
 - **Each step calls an LLM or a network service, and you keep few
   versions.** Against seconds per step, microseconds do not show: already at
   10 ms per step the connection pool is worth about 1%. What remains is the
