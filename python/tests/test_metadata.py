@@ -180,7 +180,10 @@ def test_what_a_crate_asks_for(licence, files, enough, tmp_path):
     assert has_what_it_asks(licence, tmp_path, ["apache", "mit"]) is enough
 
 
-def test_the_address_of_the_repository_is_that_of_the_crate():
+def test_the_addresses_of_the_site_and_the_repository_are_those_of_the_crate():
     crate = tomllib.loads((PROJECT / "Cargo.toml").read_text("utf-8"))["package"]
     urls = metadata.metadata("forklite").get_all("Project-URL", [])
-    assert urls == [f"Repository, {crate['repository']}"]
+    assert sorted(urls) == [
+        f"Homepage, {crate['homepage']}",
+        f"Repository, {crate['repository']}",
+    ]

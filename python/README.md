@@ -1,9 +1,12 @@
+<picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/rzz0/forklite/main/docs/logo/lockup-dark.svg"><img src="https://raw.githubusercontent.com/rzz0/forklite/main/docs/logo/lockup.svg" alt="forklite" width="300"></picture>
+
 # forklite for Python
 
 Forkable in-memory SQLite databases with copy-on-write snapshots. This package
 is a binding to the Rust crate in the same repository, with SQLite compiled
 in. See the [repository README](https://github.com/rzz0/forklite#readme) for
-what the library is and where it is not the right tool.
+what the library is and where it is not the right tool, and
+[forklite.org](https://forklite.org) for the documentation of both as a site.
 
 **Status: released, alpha.** The names below may still change in any 0.x
 version. `forklite.testing`, `forklite.pytest_plugin` and `forklite.catalog`
