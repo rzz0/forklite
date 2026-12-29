@@ -1,5 +1,6 @@
-# forklite
+# <picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/rzz0/forklite/main/docs/logo/lockup-dark.svg"><img src="https://raw.githubusercontent.com/rzz0/forklite/main/docs/logo/lockup.svg" alt="forklite" width="300"></picture>
 
+[![website](https://img.shields.io/badge/website-forklite.org-E8590C)](https://forklite.org)
 [![crates.io](https://img.shields.io/crates/v/forklite.svg)](https://crates.io/crates/forklite)
 [![docs.rs](https://docs.rs/forklite/badge.svg)](https://docs.rs/forklite)
 [![ci](https://github.com/rzz0/forklite/actions/workflows/ci.yml/badge.svg)](https://github.com/rzz0/forklite/actions/workflows/ci.yml)
@@ -552,6 +553,8 @@ on disk, with merge, or over object storage; none of them was measured here.
 
 ## Documentation
 
+- [forklite.org](https://forklite.org): the documentation of the library and of
+  the Python package as a site, with a search.
 - [docs/architecture.md](https://github.com/rzz0/forklite/blob/main/docs/architecture.md): page tree, virtual file
   system, connection pool, policy, tests.
 - [docs/benchmarks.md](https://github.com/rzz0/forklite/blob/main/docs/benchmarks.md): what it costs and why, on

@@ -24,6 +24,7 @@ classifiers = [
 dynamic = ["version"]
 
 [project.urls]
+Homepage = "https://forklite.org"
 Repository = "https://github.com/rzz0/forklite"
 
 [project.optional-dependencies]

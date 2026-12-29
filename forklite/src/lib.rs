@@ -28,6 +28,10 @@
 //! # Ok::<(), forklite::Error>(())
 //! ```
 
+#![doc(
+    html_logo_url = "https://raw.githubusercontent.com/rzz0/forklite/main/docs/logo/favicon.svg",
+    html_favicon_url = "https://raw.githubusercontent.com/rzz0/forklite/main/docs/logo/favicon.svg"
+)]
 #![warn(missing_docs)]
 // `unsafe` is written in the `ffi` module and nowhere else: that module
 // lifts this lint, and `tests/policy.rs` holds every other file to it.

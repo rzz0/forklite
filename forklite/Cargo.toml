@@ -11,6 +11,7 @@ keywords = [
 ]
 categories = ["database-implementations"]
 readme = "../README.md"
+homepage = "https://forklite.org"
 
 edition.workspace = true
 license.workspace = true
