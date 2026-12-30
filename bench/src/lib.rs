@@ -1,6 +1,8 @@
 //! Shared helpers for the forklite benchmark binary: deterministic data,
 //! the node-expansion workload, timing statistics and memory accounting.
 
+pub mod apply;
+
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
