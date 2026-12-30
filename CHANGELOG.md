@@ -11,6 +11,10 @@ field of `Options` does not: write `Options { pool_size: 4,
 - A new field of `Options` is no longer announced as a breaking change, as the
   three of 0.2.0 were. The documentation of `Options` says so. Nothing changes
   for a literal that ends in `..Options::default()`.
+- `Snapshot::size_bytes`, `Snapshot::sqlite_page_size` and
+  `Snapshot::pages_not_shared_with` are part of the stable API and in the
+  documentation. They were in 0.2.0, hidden, and are as they were.
+  `Snapshot::mark` stays hidden: it is there for the Python package.
 
 ## 0.2.0 (2026-12-28)
 
