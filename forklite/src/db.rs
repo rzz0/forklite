@@ -2293,6 +2293,9 @@ impl Snapshot {
     ///   passes, as `SQLITE_LIMIT_LENGTH`: a diff fails and this answers;
     /// - an authorizer the hook left that hides a column of the table in
     ///   one of the two databases: a diff lists every row of it;
+    /// - a collation the hook put in the place of the one a key of the table
+    ///   is stored by, of another order: a diff then looks rows up where
+    ///   they are not, and lists rows of a table that did not change;
     /// - the time. A table that is not read takes none, and the question
     ///   which pages are whose takes some, so a deadline can end one of the
     ///   two calls and not the other.
@@ -2303,8 +2306,8 @@ impl Snapshot {
     /// snapshots share nothing or do not read a page in one way, where the
     /// database has an object named `dbstat`, where SQLite does not say
     /// which pages are whose, and where [`Options::on_connect`] wrote to the
-    /// database or left a transaction open: what it wrote is in the answer,
-    /// as in that of a diff.
+    /// database or left a transaction open or a statement running: what it
+    /// wrote is in the answer, as in that of a diff.
     ///
     /// Not part of the stable API.
     #[doc(hidden)]
@@ -2527,7 +2530,8 @@ impl Snapshot {
     /// [`Snapshot::beside`] for a question that is also told whether the
     /// first database of the connection is this snapshot as it was: the
     /// caller's `on_connect` wrote nothing to it and left no transaction
-    /// open, in which what it wrote would be in the cache alone.
+    /// open and no statement running, in which what it wrote would be in
+    /// the cache alone.
     fn beside_as_opened<T>(
         &self,
         other: &Snapshot,
@@ -2546,7 +2550,10 @@ impl Snapshot {
             None,
             Some(clock),
         )?;
-        let as_it_was = conn.is_autocommit() && {
+        // The three things `Lease::is_reusable` asks of a connection: a
+        // statement the hook left running is no transaction, and has what it
+        // wrote in the cache as well.
+        let as_it_was = conn.is_autocommit() && !conn.is_busy() && first.is_unlocked() && {
             let opened = first.table.lock();
             opened.size() == self.table.size() && opened.shares_every_page(&self.table)
         };

@@ -550,14 +550,25 @@ fn every_table_is_read_where_the_hook_wrote_to_the_first() {
     for (what, written) in [
         ("committed", "UPDATE t1 SET a = 99 WHERE k = 5"),
         ("in a transaction left open", "BEGIN; UPDATE t1 SET a = 99 WHERE k = 5"),
+        // No transaction: the statement has given a row and is not over.
+        ("by a statement left running", "UPDATE t1 SET a = 99 WHERE k = 5 RETURNING k"),
     ] {
         let image = two(FIVE, "SELECT 1").0.export_bytes();
         let writes = Arc::new(AtomicBool::new(false));
         let asked = Arc::clone(&writes);
         let hook: ConnectHook = Arc::new(move |conn| {
-            if asked.load(Ordering::Relaxed) {
-                conn.execute_batch(written)?;
+            if !asked.load(Ordering::Relaxed) {
+                return Ok(());
             }
+            if !written.contains("RETURNING") {
+                return conn.execute_batch(written);
+            }
+            // The statement stays in the cache of the connection, and its
+            // rows are never asked for again.
+            let mut stmt = conn.prepare_cached(written)?;
+            let mut rows = stmt.query([])?;
+            rows.next()?;
+            std::mem::forget(rows);
             Ok(())
         });
         let opts = Options { on_connect: Some(hook), pool_size: 0, ..Options::default() };
