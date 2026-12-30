@@ -12,6 +12,8 @@ was not cut short. The parts:
     stateful      a state machine of Hypothesis, examples a second      stateful.txt
     expectations  what forklite.testing adds to a diff                  expectations.txt
     kept          what keeping the database of a failure costs          kept.txt
+    branches      groups of rollouts, and the shapes of BranchBench     branches.txt
+    branches-memory  what their states hold, in processes of their own  branches-memory.txt
 
     --only PART    one of them, or `checker` for the checks alone, which come
                    before every run
@@ -30,6 +32,7 @@ from pathlib import Path
 from typing import Callable, NamedTuple
 
 import bases
+import branches
 import chain
 import expectations
 import kept
@@ -53,6 +56,8 @@ PARTS = {
     "stateful": stateful,
     "expectations": expectations,
     "kept": kept,
+    "branches": Part(branches.time_cells, branches.notes),
+    "branches-memory": Part(branches.memory_cells, branches.memory_notes),
 }
 
 
@@ -64,6 +69,8 @@ def checks(base, work):
         yield f"a state machine, {way.name}", stateful.check(way, base, work)
     yield from expectations.checks(base)
     yield "keeping a failure", kept.check(base, work)
+    for way in branches.ALL:
+        yield f"many states, {way.name}", branches.check(way, base)
 
 
 def check(work, say):
