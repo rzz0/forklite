@@ -106,6 +106,7 @@ def test_every_module_of_the_package_has_a_stub():
     # But those that are private, which no program is to import.
     modules.remove("_drawing.py")
     modules.remove("_record.py")
+    modules.remove("_stdlib.py")
     modules.remove("_writer.py")
     assert modules == {"__init__.py", "env.py", "testing.py"}
     assert {name + "i" for name in modules} <= files

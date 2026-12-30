@@ -21,7 +21,10 @@ use crate::page_table::{self, PAGE_SIZE, PageTable};
 use crate::policy::{Own, Policy};
 use crate::probe::{self, Phase};
 
+mod host;
 mod replace;
+
+pub use host::HostFork;
 
 const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 /// Header value at bytes 18 and 19 that marks a WAL-mode database.
@@ -1048,6 +1051,11 @@ fn with_last_page_whole(table: &PageTable) -> Option<PageTable> {
 /// before the transaction, as it wrote them, or in part.
 fn frozen(file: &ForkFile, part: Option<&PartImage>) -> Result<PageTable, Error> {
     let table = file.table.lock().clone();
+    sound(table, part)
+}
+
+/// What [`frozen`] does with what the file held.
+fn sound(table: PageTable, part: Option<&PartImage>) -> Result<PageTable, Error> {
     // Nothing was written yet, so there is no header to look at.
     if table.size() == 0 {
         return Ok(table);

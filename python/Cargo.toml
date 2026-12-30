@@ -19,7 +19,7 @@ name = "_forklite"
 crate-type = ["cdylib"]
 
 [dependencies]
-forklite = { path = "../forklite" }
+forklite = { path = "../forklite", features = ["host-sqlite"] }
 # One wheel per platform serves every Python from 3.11 on.
 pyo3 = { version = "0.30", features = ["abi3-py311"] }
 
