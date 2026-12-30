@@ -2,7 +2,15 @@
 
 Versions follow [semantic versioning](https://semver.org). Before 1.0, a
 minor version may break the API. `rusqlite` types appear in the API, so
-moving to a new major version of `rusqlite` counts as a breaking change.
+moving to a new major version of `rusqlite` counts as a breaking change. A new
+field of `Options` does not: write `Options { pool_size: 4,
+..Options::default() }`, which keeps compiling when a field is added.
+
+## Unreleased
+
+- A new field of `Options` is no longer announced as a breaking change, as the
+  three of 0.2.0 were. The documentation of `Options` says so. Nothing changes
+  for a literal that ends in `..Options::default()`.
 
 ## 0.2.0 (2026-12-28)
 

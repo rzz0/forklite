@@ -434,8 +434,10 @@ pub type ConnectHook = Arc<dyn Fn(&Connection) -> rusqlite::Result<()> + Send + 
 
 /// Settings applied to every connection a database opens.
 ///
-/// Start from the default and name the fields to change. A release may add
-/// a field, and a literal that names every field then stops compiling:
+/// Start from the default and name the fields to change. Any release may add
+/// a field, and that is not counted as a breaking change: a literal that ends
+/// in `..Options::default()` goes on compiling, and one that names every field
+/// does not.
 ///
 /// ```
 /// use forklite::{Db, Options};
