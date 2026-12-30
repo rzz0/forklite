@@ -1,0 +1,37 @@
+[build-system]
+requires = ["flit_core>=4.2,<5"]
+build-backend = "flit_core.buildapi"
+
+[project]
+name = "forklite-mcp"
+description = "An MCP server that lets a model work on copies, in memory, of SQLite databases"
+requires-python = ">=3.11"
+license = "MIT OR Apache-2.0"
+# Copies of the two at the root, since a pattern may not lead out of this
+# directory. tests/test_package.py holds them equal to the originals.
+license-files = ["LICENSE-APACHE", "LICENSE-MIT"]
+keywords = ["sqlite", "database", "mcp", "snapshot"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Programming Language :: Python :: 3",
+    "Topic :: Database",
+]
+dynamic = ["version"]
+# A new minor version of forklite may break its API, before 1.0.
+dependencies = ["forklite>=0.2,<0.3", "mcp>=2.4,<3"]
+
+[project.scripts]
+forklite-mcp = "forklite_mcp.server:main"
+
+[project.urls]
+Homepage = "https://forklite.org"
+Repository = "https://github.com/rzz0/forklite"
+
+[project.optional-dependencies]
+test = ["pytest>=8"]
+
+[tool.flit.module]
+name = "forklite_mcp"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
