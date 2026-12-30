@@ -2285,8 +2285,12 @@ impl Snapshot {
     /// the call took a quarter of the time of a diff, and where nothing
     /// could be left alone a tenth more.
     ///
-    /// The answer is that of [`Snapshot::diff`] but where only the reading
-    /// of a row of a table that is left alone would meet something:
+    /// The rows of a table that is left alone are not read, so nothing that
+    /// only the reading of them does is done. With a sound database and a
+    /// hook that leaves SQLite's own code and limits on the connection, the
+    /// answer is that of [`Snapshot::diff`]. It is not where the reading of
+    /// such a row would meet something, of which these were found, and the
+    /// list is not closed:
     ///
     /// - an error in a database that is damaged;
     /// - a limit that [`Options::on_connect`] set and a value of the table
@@ -2296,9 +2300,18 @@ impl Snapshot {
     /// - a collation the hook put in the place of the one a key of the table
     ///   is stored by, of another order: a diff then looks rows up where
     ///   they are not, and lists rows of a table that did not change;
+    /// - the collation `BINARY` or the function `typeof` replaced by the
+    ///   hook with one that calls equal values unequal: a diff lists every
+    ///   row of every table;
+    /// - memory, under a `PRAGMA hard_heap_limit` of the hook that the
+    ///   reading of every table passes;
     /// - the time. A table that is not read takes none, and the question
     ///   which pages are whose takes some, so a deadline can end one of the
     ///   two calls and not the other.
+    ///
+    /// The call trusts the module `dbstat` of the connection. A hook that
+    /// puts another in its place through the raw handle can make it leave
+    /// alone a table that changed, and miss the change, which no diff does.
     ///
     /// A table that is left alone is asked what a diff asks any table before
     /// its first row, and fails the call where that fails: one of more than
