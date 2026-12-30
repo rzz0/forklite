@@ -66,11 +66,15 @@ required-features = ["internal-test-variants"]
 name = "cost"
 required-features = ["internal-test-variants", "probe"]
 
-# These two examples carry their own tests, which `cargo test` runs.
+# These examples carry their own tests, which `cargo test` runs.
 [[example]]
 name = "candidates"
 test = true
 
 [[example]]
 name = "fixtures"
+test = true
+
+[[example]]
+name = "game"
 test = true
