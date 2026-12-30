@@ -36,8 +36,6 @@
 //! them are ([`preview`]), and which tables a diff compares ([`cover`]).
 //! What a diff asks of a table, or why it asks nothing, is said once, by
 //! [`asked`], and all four go by it.
-//!
-//! Not part of the stable API.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
@@ -310,8 +308,18 @@ impl DiffSummary {
 
 /// How much a [`DiffPreview`] may hold. A row that was deleted, inserted or
 /// updated is a row, and so is one of the schema.
+///
+/// Start from the default and name the limits to change, as with
+/// [`Options`](crate::Options). A release may add a limit, and that is not
+/// counted as a breaking change:
+///
+/// ```
+/// use forklite::PreviewLimits;
+///
+/// let few = PreviewLimits { max_rows: 10, ..PreviewLimits::default() };
+/// assert_eq!(few.max_rows_per_table, 20);
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
 pub struct PreviewLimits {
     /// The most rows of the whole preview: 100 unless told.
     pub max_rows: u64,
@@ -338,11 +346,37 @@ impl Default for PreviewLimits {
 /// of SQL is `Some(Value::Null)`.
 type Cells = Vec<Option<Value>>;
 
+/// A row of `sqlite_schema` in a [`DiffPreview`], as a [`SchemaRow`] is one in
+/// a [`Diff`]. Each field is a value and not a text, because it can be missing:
+/// it is `None` where the text was cut.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct PreviewSchemaRow {
+    /// `table`, `index`, `view` or `trigger`.
+    pub kind: Option<Value>,
+    /// The name of the object.
+    pub name: Option<Value>,
+    /// The table the object belongs to. For a table or a view, its own name.
+    pub table: Option<Value>,
+    /// The statement that made the object. `Some(Value::Null)` for an index
+    /// SQLite made on its own for a `UNIQUE` or a `PRIMARY KEY`.
+    pub sql: Option<Value>,
+}
+
+/// A row of a table in a [`TablePreview`], as a [`DiffRow`] is one in a
+/// [`TableDiff`]. A value can be missing: it is `None` where a text or a blob
+/// was cut, and `Some(Value::Null)` where the database has NULL.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct PreviewRow {
+    /// The values of [`TablePreview::key`], in its order.
+    pub key: Vec<Option<Value>>,
+    /// The values of [`TablePreview::columns`], in its order, in the second
+    /// snapshot.
+    pub values: Vec<Option<Value>>,
+}
+
 /// The first rows of one table that differ, in a [`DiffPreview`].
-///
-/// The rows are values and not [`DiffRow`]s, because a value can be missing:
-/// it is `None` where a text or a blob was cut, and `Some(Value::Null)` where
-/// the database has NULL.
 #[derive(Clone, Debug, Default, PartialEq)]
 #[non_exhaustive]
 pub struct TablePreview {
@@ -352,14 +386,14 @@ pub struct TablePreview {
     pub key: Vec<String>,
     /// As [`TableDiff::columns`]. Empty when no row is given.
     pub columns: Vec<String>,
-    /// The keys of rows only the first snapshot has.
-    pub deleted: Vec<Cells>,
-    /// Rows whose keys only the second snapshot has: the values of the key,
-    /// and those of the columns.
-    pub inserted: Vec<(Cells, Cells)>,
+    /// The keys of rows only the first snapshot has. A value is `None` where
+    /// it was cut, as in a [`PreviewRow`].
+    pub deleted: Vec<Vec<Option<Value>>>,
+    /// Rows whose keys only the second snapshot has.
+    pub inserted: Vec<PreviewRow>,
     /// Rows whose keys both have and whose values differ, as the second has
-    /// them: the values of the key, and those of the columns.
-    pub updated: Vec<(Cells, Cells)>,
+    /// them.
+    pub updated: Vec<PreviewRow>,
     /// The table was compared to its end, and every row that differs is here
     /// with all its values. False when a limit was reached, also when nothing
     /// was left to find, because nobody looked; when a value was cut; and when
@@ -386,11 +420,10 @@ pub struct DiffPreview {
     /// The two are of one size and share every page, so they are one image
     /// byte for byte. No table is listed then, and the preview is finished.
     pub same_image: bool,
-    /// Rows of `sqlite_schema` only the first snapshot has: the type, the
-    /// name, the table and the statement of each, as in [`SchemaRow`].
-    pub schema_removed: Vec<Cells>,
+    /// Rows of `sqlite_schema` only the first snapshot has.
+    pub schema_removed: Vec<PreviewSchemaRow>,
     /// Rows of `sqlite_schema` only the second snapshot has.
-    pub schema_added: Vec<Cells>,
+    pub schema_added: Vec<PreviewSchemaRow>,
     /// Every table of either snapshot, by name, as in
     /// [`DiffSummary::tables`]: also those with no row that differs, those
     /// that were not compared, and those no room was left for.
@@ -1801,7 +1834,7 @@ fn first_of_schemas(
     conn: &Connection,
     schemas: &Matched,
     room: &mut Room,
-) -> rusqlite::Result<[Vec<Cells>; 2]> {
+) -> rusqlite::Result<[Vec<PreviewSchemaRow>; 2]> {
     let (was, is) = schemas.copied.as_ref().map(|(was, is)| (was, is)).unzip();
     let sides = [
         ("main", &schemas.before, &schemas.in_first, was),
@@ -1822,7 +1855,11 @@ fn first_of_schemas(
                 None => conn.query_row(&sql, [object.rowid], |row| room.take(&values(row)?))?,
             };
             let Some(row) = taken else { break };
-            out.push(row);
+            // Both ways give four values.
+            let mut row = row.into_iter();
+            let mut next = || row.next().flatten();
+            let [kind, name, table, sql] = [next(), next(), next(), next()];
+            out.push(PreviewSchemaRow { kind, name, table, sql });
         }
     }
     Ok(out)
@@ -1877,15 +1914,15 @@ fn first_rows(
     wanted: u64,
     keys: usize,
     room: &mut Room,
-) -> rusqlite::Result<Vec<(Cells, Cells)>> {
+) -> rusqlite::Result<Vec<PreviewRow>> {
     let mut out = Vec::new();
     let Some(mut query) = query else { return Ok(out) };
     let mut rows = query.query([])?;
     while number(out.len()) < wanted && room.of_table > 0 {
         let Some(row) = rows.next()? else { break };
         let Some(mut key) = room.take(&values(row)?)? else { break };
-        let columns = key.split_off(keys.min(key.len()));
-        out.push((key, columns));
+        let values = key.split_off(keys.min(key.len()));
+        out.push(PreviewRow { key, values });
     }
     Ok(out)
 }
@@ -1915,7 +1952,7 @@ pub(crate) fn preview(
                     sought(conn, clock, asked, room.of_table)?;
                 let Shape { key, columns, .. } = &asked.shape;
                 let mut rows = |query, wanted| first_rows(query, wanted, key.len(), &mut room);
-                told.deleted = rows(deleted, of_deleted)?.into_iter().map(|(key, _)| key).collect();
+                told.deleted = rows(deleted, of_deleted)?.into_iter().map(|row| row.key).collect();
                 told.inserted = rows(inserted, of_inserted)?;
                 told.updated = rows(updated, of_updated)?;
                 told.finished = room.finished();
@@ -2253,8 +2290,10 @@ mod tests {
             };
             let given = first(Clock::new()).unwrap();
             assert_eq!([given[0].len(), given[1].len()], [2, 2]);
-            let gone = ["table", "gone", "gone", "CREATE TABLE gone(x)"];
-            assert_eq!(given[0][0], gone.map(|text| Some(Value::Text(text.to_owned()))));
+            let text = |text: &str| Some(Value::Text(text.to_owned()));
+            let (kind, name, table) = (text("table"), text("gone"), text("gone"));
+            let sql = text("CREATE TABLE gone(x)");
+            assert_eq!(given[0][0], PreviewSchemaRow { kind, name, table, sql });
             assert!(first(Clock::started(Some(Duration::ZERO))).is_err());
         }
     }

@@ -5,7 +5,6 @@
 //! lock is held again. The objects have the names and the fields of the
 //! library's, and none of them changes: every list is a tuple.
 
-use forklite::rusqlite::types::Value;
 use pyo3::PyTypeInfo;
 use pyo3::prelude::*;
 use pyo3::types::PyTuple;
@@ -351,9 +350,6 @@ impl DiffSummary {
     }
 }
 
-/// The values of a row of a preview, as the library has them.
-type Cells = Vec<Option<Value>>;
-
 /// The first rows of one table that differ, in a `DiffPreview`. A row is a
 /// tuple of values and not a `DiffRow`, because a value can be missing: `...`
 /// stands where a text or a blob was cut, and `None` is NULL.
@@ -392,10 +388,10 @@ pub(crate) struct TablePreview {
 
 impl TablePreview {
     fn new(py: Python<'_>, table: forklite::TablePreview) -> PyResult<Py<Self>> {
-        let rows = |rows: Vec<(Cells, Cells)>| {
+        let rows = |rows: Vec<forklite::PreviewRow>| {
             let rows = rows
                 .into_iter()
-                .map(|(key, values)| Ok((cells(py, key)?, cells(py, values)?)))
+                .map(|row| Ok((cells(py, row.key)?, cells(py, row.values)?)))
                 .collect::<PyResult<Vec<_>>>()?;
             Ok::<_, PyErr>(PyTuple::new(py, rows)?.unbind())
         };
@@ -471,6 +467,10 @@ impl DiffPreview {
     /// The answer of the library, copied into Python objects.
     pub(crate) fn new(py: Python<'_>, preview: forklite::DiffPreview) -> PyResult<Self> {
         let is_empty = preview.is_empty();
+        let schema = |rows: Vec<forklite::PreviewSchemaRow>| {
+            let rows = rows.into_iter().map(|row| vec![row.kind, row.name, row.table, row.sql]);
+            tuple_of_cells(py, rows.collect())
+        };
         let tables = preview
             .tables
             .into_iter()
@@ -478,8 +478,8 @@ impl DiffPreview {
             .collect::<PyResult<Vec<_>>>()?;
         Ok(DiffPreview {
             same_image: preview.same_image,
-            schema_removed: tuple_of_cells(py, preview.schema_removed)?,
-            schema_added: tuple_of_cells(py, preview.schema_added)?,
+            schema_removed: schema(preview.schema_removed)?,
+            schema_added: schema(preview.schema_added)?,
             tables: tuple_of(py, tables)?,
             finished: preview.finished,
             is_empty,

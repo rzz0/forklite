@@ -28,14 +28,13 @@ in the [changelog](https://github.com/rzz0/forklite/blob/main/CHANGELOG.md).
 
 ## What is released, and what is not
 
-This page describes four things that are not equally ready, and says which
+This page describes three things that are not equally ready, and says which
 one it is talking about.
 
 | | Where it is | What it is |
 |---|---|---|
 | **Released** | `forklite` 0.2.0 on crates.io | `Db`, `Snapshot` and `Fork`; `apply`, `read`, `fork`, `promote`, `compare_and_promote`; import and export of a database image. Everything on this page is about this, unless it says otherwise. 0.2.0 has changes that break code written for 0.1, and [CHANGELOG.md](https://github.com/rzz0/forklite/blob/main/CHANGELOG.md) lists them |
-| **In the next release** | On `main`. In 0.2.0 it is there, hidden from the documentation and not part of the stable API | The exact length of a snapshot in bytes and the page size SQLite gave it (`Snapshot::size_bytes`, `Snapshot::sqlite_page_size`), and how many pages one snapshot does not share with another (`Snapshot::pages_not_shared_with`). Transactions that are handed out (`Snapshot::begin`), which a commit now consumes. Three options that hold SQL the program did not write: `Options::policy`, `Options::deadline` and `Options::quota_pages`, with the counters of the quota in `Stats` |
-| **Experimental** | In the crate 0.2.0, hidden from the documentation and not part of the stable API | A row-by-row comparison of two snapshots (`Snapshot::diff`), its counts, its first rows and what it covers (`Snapshot::diff_summary`, `Snapshot::diff_preview`, `Snapshot::diff_coverage`). They change without notice |
+| **In the next release** | On `main`. In 0.2.0 it is there, hidden from the documentation and not part of the stable API | The exact length of a snapshot in bytes and the page size SQLite gave it (`Snapshot::size_bytes`, `Snapshot::sqlite_page_size`), and how many pages one snapshot does not share with another (`Snapshot::pages_not_shared_with`). Transactions that are handed out (`Snapshot::begin`), which a commit now consumes. Three options that hold SQL the program did not write: `Options::policy`, `Options::deadline` and `Options::quota_pages`, with the counters of the quota in `Stats`. A row-by-row comparison of two snapshots (`Snapshot::diff`), its counts, its first rows and what it covers (`Snapshot::diff_summary`, `Snapshot::diff_preview`, `Snapshot::diff_coverage`) |
 | **Released, alpha** | `forklite` 0.2.0 on PyPI, [python/](https://github.com/rzz0/forklite/blob/main/python/README.md) | A Python package over the same engine, with episodes for evaluating a program that writes SQL, a plugin for pytest and checks of what a test changed. Its names may still change in any 0.x version |
 
 ## What it is for
@@ -123,9 +122,9 @@ flowchart LR
     b -.->|promote| head(["head of db"])
 ```
 
-Comparing two versions, in the stable API, is what the program does
-there: it runs the same query on each. A comparison row by row,
-`Snapshot::diff`, is in the crate and is experimental.
+Comparing two versions is what the program does there: it runs the same query
+on each. `Snapshot::diff` compares them row by row. In 0.2.0 it is not part of
+the stable API; from the next release on it is.
 
 ## Files: import and export
 
@@ -296,7 +295,7 @@ what its cost follows:
 | Running SQL | SQLite runs it, reading pages from the tree through the virtual file system | SQLite itself. The layer cost about 10% on point reads and was within noise on writes and scans |
 | Dropping a snapshot | The pages no other snapshot holds are freed, one by one | The pages it alone held: up to about 0.4 µs each |
 | Import and export | An import reads the whole image into memory. `export_bytes` builds it there, and `export_file` writes it in pieces and syncs the file | The size of the database, and for `export_file` the disk. Not timed |
-| `Snapshot::diff` (experimental) | Two snapshots that share every page are found equal without reading a row. Any other two are read in full on a connection opened for the call, and the whole answer is held in memory | The size of the tables of both snapshots, not what changed between them. Timed [from Python](https://github.com/rzz0/forklite/blob/main/docs/benchmarks.md#a-diff) alone. The deadline of a database is the time of the whole call, and no useful bound on it where SQL may create views, which SQLite compiles without being stopped. The size of the answer is bounded in the Python package, by `max_rows` and `max_bytes`, and not in the crate |
+| `Snapshot::diff` | Two snapshots that share every page are found equal without reading a row. Any other two are read in full on a connection opened for the call, and the whole answer is held in memory | The size of the tables of both snapshots, not what changed between them. Timed [from Python](https://github.com/rzz0/forklite/blob/main/docs/benchmarks.md#a-diff) alone. The deadline of a database is the time of the whole call, and no useful bound on it where SQL may create views, which SQLite compiles without being stopped. The size of the answer is bounded in the Python package, by `max_rows` and `max_bytes`, and not in the crate |
 
 The figures are from the measurements of the next section and carry its
 conditions.
@@ -438,7 +437,8 @@ of the operating system ([Limits](#limits)) it can `ATTACH` any file the
 process can reach and write files with `VACUUM INTO`. That a plain path is
 refused protects nothing. There is a policy, which is off by default.
 Without it, and on a fork in any case, do not run SQL from an untrusted
-source, such as text produced by a model, without checking it first. What the policy does not stop is said below.
+source, such as text produced by a model, without checking it first. What the
+policy does not stop is said below.
 
 **The crate has that policy and two limits, off unless asked for.** Each is
 an option of the database. In 0.2.0 they are hidden from the documentation and
@@ -510,7 +510,7 @@ and macOS (arm64). Its own page, named below, says what it needs elsewhere.
 
 | Module | What it is for |
 |---|---|
-| `forklite` | Snapshots, transactions and forks, as the crate has them, with the policy (on by default there, and never on a fork), the deadline and the page quota, and what the crate keeps experimental: the comparison of two snapshots. It adds a bound on the rows and bytes one statement returns, and a call that gives the first rows of a longer result |
+| `forklite` | Snapshots, transactions and forks, as the crate has them, with the policy (on by default there, and never on a fork), the deadline, the page quota and the comparison of two snapshots. It adds a bound on the rows and bytes one statement returns, and a call that gives the first rows of a longer result |
 | [`forklite.env`](https://github.com/rzz0/forklite/blob/main/python/README.md#episodes-forkliteenv) | Evaluating a program that writes SQL: one base, and an *episode* for each attempt, a line of snapshots that no other episode sees. An episode goes back, branches, and can keep a record of what it did, as data or as the text of a drawing |
 | [`forklite.testing`](https://github.com/rzz0/forklite/blob/main/python/README.md#checking-what-changed-forklitetesting) | Tests that say which rows they expect to have changed, and that no other did |
 | [`forklite.pytest_plugin`](https://github.com/rzz0/forklite/blob/main/python/README.md#keeping-the-databases-of-the-tests-that-failed) | A fork of one base for each test, and the databases of the tests that failed, kept in files when asked for. It works with several processes, under pytest-xdist |

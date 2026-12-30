@@ -18,7 +18,7 @@ use forklite::rusqlite::types::Value;
 use forklite::rusqlite::{self, Connection};
 use forklite::{
     ConnectHook, Db, Diff, DiffCoverage, DiffPreview, DiffRow, Error, Fork, NotCompared, Options,
-    PreviewLimits, SchemaRow, Snapshot, TableClass, TableSummary,
+    PreviewLimits, PreviewRow, PreviewSchemaRow, SchemaRow, Snapshot, TableClass, TableSummary,
 };
 
 fn integrity_ok(conn: &Connection) -> rusqlite::Result<()> {
@@ -2774,15 +2774,21 @@ fn covered(coverage: &DiffCoverage) -> Vec<String> {
 type Cells = Vec<Option<Value>>;
 
 fn limited(max_rows: u64, max_rows_per_table: u64, max_bytes: u64) -> PreviewLimits {
-    let mut limits = PreviewLimits::default();
-    limits.max_rows = max_rows;
-    limits.max_rows_per_table = max_rows_per_table;
-    limits.max_bytes = max_bytes;
-    limits
+    PreviewLimits { max_rows, max_rows_per_table, max_bytes }
 }
 
-fn in_one((key, columns): &(Cells, Cells)) -> Cells {
-    key.iter().chain(columns).cloned().collect()
+fn in_one(row: &PreviewRow) -> Cells {
+    row.key.iter().chain(&row.values).cloned().collect()
+}
+
+fn pairs(rows: &[PreviewRow]) -> Vec<(Cells, Cells)> {
+    rows.iter().map(|row| (row.key.clone(), row.values.clone())).collect()
+}
+
+fn cells_of_schema(rows: &[PreviewSchemaRow]) -> Vec<Cells> {
+    let cells =
+        |row: &PreviewSchemaRow| [&row.kind, &row.name, &row.table, &row.sql].map(Clone::clone);
+    rows.iter().map(|row| cells(row).to_vec()).collect()
 }
 
 fn of_schema(rows: &[SchemaRow]) -> Vec<Vec<Value>> {
@@ -2864,7 +2870,8 @@ fn is_part(
     summary: &forklite::DiffSummary,
 ) {
     let mut used = Used { limits, rows: 0, bytes: 0 };
-    let schema = [preview.schema_removed.clone(), preview.schema_added.clone(), vec![]];
+    let schema =
+        [cells_of_schema(&preview.schema_removed), cells_of_schema(&preview.schema_added), vec![]];
     let whole = [of_schema(&diff.schema_removed), of_schema(&diff.schema_added), vec![]];
     let mut finished = used.part_of(schema, whole, true);
     assert_eq!(preview.tables.len(), summary.tables.len());
@@ -3454,23 +3461,23 @@ fn a_value_a_preview_has_no_room_for_is_cut_and_told() -> Result<(), Error> {
     // One byte less, and the last text is not there.
     let short = of(112 + 1000 + 3 + 1001 + 3)?;
     assert_eq!(short.tables[0], whole.tables[0]);
-    assert_eq!(short.tables[1].inserted, [(vec![int(1)], vec![None])]);
+    assert_eq!(pairs(&short.tables[1].inserted), [(vec![int(1)], vec![None])]);
     assert!(!short.finished && !short.tables[1].finished);
     // The two long values are over this limit, each by itself.
     let cut = of(999)?;
     assert_eq!(
-        cut.tables[0].inserted,
+        pairs(&cut.tables[0].inserted),
         [
             (vec![int(2)], vec![int(2), None, Some(Value::Null)]),
             (vec![int(3)], vec![int(3), text("abc"), text("")]),
         ]
     );
-    assert_eq!(cut.tables[0].updated, [(vec![int(1)], vec![int(1), None, int(1)])]);
+    assert_eq!(pairs(&cut.tables[0].updated), [(vec![int(1)], vec![int(1), None, int(1)])]);
     assert!(!cut.tables[0].finished && cut.tables[1].finished && !cut.finished);
     // No room for the values of one more row, and room for a shorter one.
     let narrow = of(32 + 16)?;
     assert_eq!(narrow.tables[0].inserted.len(), 1);
-    assert_eq!(narrow.tables[1].inserted, [(vec![int(1)], vec![None])]);
+    assert_eq!(pairs(&narrow.tables[1].inserted), [(vec![int(1)], vec![None])]);
 
     // A statement of the schema is cut in the same way.
     let (first, second) = two("", &format!("CREATE TABLE t(v); -- {}", "x".repeat(50)))?;
@@ -3480,7 +3487,7 @@ fn a_value_a_preview_has_no_room_for_is_cut_and_told() -> Result<(), Error> {
         let preview = first.diff_preview(&second, &limited(100, 20, max_bytes))?;
         assert_eq!(preview.finished, sql.is_some());
         assert!(preview.tables[0].finished);
-        assert_eq!(preview.schema_added, row(sql));
+        assert_eq!(cells_of_schema(&preview.schema_added), row(sql));
     }
     Ok(())
 }

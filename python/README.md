@@ -433,8 +433,7 @@ at most (`too many columns in result set`), and one that would have to read a
 table for which a schema written to by hand has two rows, or a name that is not
 written as SQLite lists it. Text that is not valid UTF-8, in
 a row or a key the answer has to hold, raises a `forklite.Error` and no part
-of the answer is given; `CAST(v AS BLOB)` in a query reads such bytes. The
-Rust crate does not count `diff` as part of its stable API yet.
+of the answer is given; `CAST(v AS BLOB)` in a query reads such bytes.
 
 A diff is held to the limits its database was opened with, and gives the
 whole answer or none of it:
@@ -546,8 +545,7 @@ compiles every view to list the tables and is not stopped, and a dozen views
 that each join the one before with itself took over a second. Neither call
 returns or keeps a row, so `max_rows` and `max_bytes` do not hold them. A
 coverage does not look into the rows, so it does not foresee a diff that
-raises for what is in one, such as text that is not UTF-8. The Rust crate
-counts neither as part of its stable API yet.
+raises for what is in one, such as text that is not UTF-8.
 
 ### The first rows that differ
 
@@ -603,8 +601,7 @@ key.
 
 Two snapshots of one size that share every page are one image, and the answer
 says so at once. Text that is not valid UTF-8 raises where the preview has to
-give it, as in a `diff`. The Rust crate does not count this call as part of its
-stable API yet.
+give it, as in a `diff`.
 
 ## Episodes: `forklite.env`
 
