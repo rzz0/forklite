@@ -235,9 +235,10 @@ compared by rowid and a table without one by its primary key, as SQLite's
 that is new or whose statement changed is given whole.
 
 `Snapshot::diff_narrow` is the same diff without the reading of the tables that
-cannot have changed. It is a call of its own, hidden like `diff`, because its
-answer is not that of `diff` in every case (below), and `diff` is as it was. A
-table is left alone when its row of the schema and
+cannot have changed. It is a call of its own, because its answer is not that of
+`diff` in every case (below), and `diff` is as it was. It is hidden from the
+documentation and not part of the stable API, which `diff` now is. A table is
+left alone when its row of the schema and
 its root page are the same in both snapshots and no page of its tree in the
 first, overflow pages included, lies in a granule the two do not share or past
 the end of the shorter file. The second snapshot then reads the same tree from
@@ -256,8 +257,14 @@ how many it left alone (`DiffReading`) ([benchmarks](benchmarks.md#a-diff)).
 A table that is left alone is still asked what every table is asked before its
 first row is read: its shape, and its queries compiled. So a diff fails for a
 table of more than 2000 values to a row whether the table changed or not, as it
-did. What is not met is what only the reading of its rows meets, and there the
-answer is not that of `diff`:
+did.
+
+The rule for where the answer is not that of `diff` is one: the rows of a
+table that is left alone are not read, so nothing that only the reading of
+them does is done. Where the image is sound and `on_connect` left SQLite's own
+code and limits on the connection, the rows are equal and the two answers are
+one. The list below is of what was found and tried, and is not closed: any
+code, limit or setting of the hook that acts as a row is read belongs to it.
 
 - an error in an image that is damaged and was accepted;
 - a limit that `on_connect` set and a row passes: with
@@ -270,9 +277,24 @@ answer is not that of `diff`:
 - a collation `on_connect` put in the place of the one a key is stored by, of
   another order: `diff` then looks rows up where they are not and lists rows of
   a table that did not change, and this call lists none;
+- the collation `BINARY` or the function `typeof`, which the comparison uses
+  and SQLite lets a hook replace: with one that calls equal values unequal,
+  `diff` lists every row of every table and this call those of the tables it
+  read;
+- memory: under a `PRAGMA hard_heap_limit` that the reading of all tables
+  passes, `diff` fails with `out of memory` and this call answers;
 - the time. A table that is not read takes none, so a deadline or an interrupt
   that would have ended the diff there does not; and `dbstat` takes some, so
   one can end a diff that had the time before.
+
+In all of these `diff` is the one that meets the hook, and this call gives what
+a hook that left nothing would have given for the tables it left alone. One
+thing goes the other way. This call trusts the module `dbstat` of the
+connection, and a hook can put another in its place through the raw handle:
+one that lists the root of every table and no other page makes this call leave
+alone a table that changed, and miss the change. `diff` asks no module. No
+call here can see that a module, a function or a collation was replaced: they
+are code.
 
 Every table is read, as before, wherever the question has no sure answer: the
 two headers differ in the page size, the reserved bytes, a version of the
@@ -280,8 +302,8 @@ format, the format of the schema or the text encoding; the two share no granule
 of the first, as two databases, two loads of one file and a snapshot after
 `VACUUM` do; the first snapshot has an object named `dbstat`, which is what the
 query would then read; `on_connect` wrote to the first database of the
-connection, or left a transaction open or a statement running on it, so that it is not the snapshot the
-pages were compared for; `dbstat` or the reading of the root pages fails or is
+connection, or left a transaction open or a statement running on it, so that
+it is not the snapshot the pages were compared for; `dbstat` or the reading of the root pages fails or is
 refused by an authorizer that `on_connect` left; a name or a root is not a text
 and an integer. A table is also read when the schema gives its name more than
 one root, when its root is not the same in the second snapshot, and when
