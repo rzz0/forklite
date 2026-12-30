@@ -1950,27 +1950,6 @@ container's disk, written with SQLite's default journal and `synchronous`.
   applying a diff has its place: onto another branch, or onto a file that
   moved on.
 
-SQLite's session extension answers the same question by recording the changes
-as they are written, so there is no diff. The same writes on a fork, with
-`rusqlite`'s feature `session` on, in a program that is not in this
-repository because the feature is a new dependency:
-
-| size | rows changed | writes, plain | writes, recorded | changeset | apply to a file |
-|---|---:|---:|---:|---:|---:|
-| 10 MiB | 1,000 | 9.39 | 11.78 | 402 KiB | 24.99 |
-| 10 MiB | 10,000 | 28.61 | 46.22 | 4,027 KiB | 61.78 |
-| 100 MiB | 1,000 | 59.10 | 60.20 | 402 KiB | 56.91 |
-| 100 MiB | 10,000 | 106.06 | 138.04 | 4,027 KiB | 261.15 |
-| 100 MiB | 100,000 | 381.34 | 625.78 | 40,273 KiB | 930.87 |
-
-Its apply takes what this one takes: the time is SQLite writing the rows.
-What it saves is the diff, for a third to two thirds more on the writes that
-change many rows. It carries the old values of each row, so it sees a row the
-target changed too, which a diff cannot. It records only tables that declare
-a primary key. The feature brings `bindgen` and `libclang` to every build: 41
-crates where there were 22, and a clean release build of 66 seconds where it
-was 53.
-
 ## A game that looks ahead
 
 What the example [`game`](../forklite/examples/game.rs) costs. A character
