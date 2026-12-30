@@ -229,6 +229,118 @@ def test_the_section_on_the_changes_writes_each_call_as_it_is():
             assert f"`{member}`" in section, member
 
 
+
+# Migrations that are wrong in one way each, and the check of the README that
+# rejects each. Each is made from the one that passes.
+def wrong_migrations(up):
+    after = up.replace("COMMIT;", "{}; COMMIT;")
+    index = "CREATE INDEX order_item_order ON order_item(order_id);"
+    key = "order_id INTEGER NOT NULL REFERENCES orders(id)"
+    price = "price_cents INTEGER NOT NULL CHECK (price_cents >= 0)"
+    cents = "CAST(round(price * 100) AS INTEGER)"
+    ignore = "PRAGMA ignore_check_constraints = ON; UPDATE order_item SET price_cents = -1"
+    cases = {
+        "keeps the old column": ("columns", after.format("ALTER TABLE order_item ADD price REAL")),
+        "drops the primary key": ("columns", up.replace("id INTEGER PRIMARY KEY", "id INTEGER")),
+        "lets the price be missing": ("columns", up.replace(price, "price_cents INTEGER")),
+        "gives a default": ("columns", up.replace(price, price + " DEFAULT 0")),
+        "drops the foreign key": ("foreign keys", up.replace(key, "order_id INTEGER NOT NULL")),
+        "loses the index": ("indexes", up.replace(index, "")),
+        "loses an order": ("orphans", after.format("DELETE FROM orders WHERE id = 2")),
+        "stores a negative price": ("integrity", after.format(ignore)),
+        "loses an item": ("rows", after.format("DELETE FROM order_item WHERE id = 3")),
+        "moves an item": ("rows", after.format("UPDATE order_item SET order_id = 2")),
+        "stores a fraction": (
+            "types",
+            after.format("UPDATE order_item SET price_cents = price_cents + 0.25 WHERE id = 1"),
+        ),
+        "cuts the fraction": ("amounts", up.replace(cents, "CAST(price * 100 AS INTEGER)")),
+        "forgets the check": ("negative price", up.replace(" CHECK (price_cents >= 0)", "")),
+        "changes another table": (
+            "other tables",
+            after.format("UPDATE orders SET placed_on = '2026-03-01' WHERE id = 1"),
+        ),
+        "makes a view": ("other schema", after.format("CREATE VIEW v AS SELECT 1")),
+        "refuses a sound row": (
+            "a sound row",
+            up.replace("price_cents >= 0", "price_cents >= 0 AND price_cents <> 500"),
+        ),
+        "takes a row of no order": (
+            "no order",
+            after.format(
+                "CREATE TRIGGER t BEFORE INSERT ON order_item WHEN new.order_id = 9"
+                " BEGIN SELECT RAISE(IGNORE); END"
+            ),
+        ),
+        "drops a row with no price": (
+            "no price",
+            up.replace(price, price.replace("NOT NULL", "NOT NULL ON CONFLICT IGNORE")),
+        ),
+    }
+    for name, (_, script) in cases.items():
+        assert script.replace("{}; ", "") != up, f"{name} is the migration that passes"
+    return cases
+
+
+def wrong_ways_down(down):
+    after = down.replace("COMMIT;", "{}; COMMIT;")
+    index = "CREATE INDEX order_item_order ON order_item(order_id);"
+    ignore = "PRAGMA ignore_check_constraints = ON; UPDATE order_item SET price = -1"
+    cases = {
+        "loses the index": ("structure", down.replace(index, "")),
+        "loses an order": ("orphans", after.format("DELETE FROM orders WHERE id = 2")),
+        "stores a negative price": ("integrity", after.format(ignore)),
+        "loses an item": ("rows", after.format("DELETE FROM order_item WHERE id = 3")),
+        "keeps the cents": ("prices", down.replace("price_cents / 100.0", "price_cents")),
+        "forgets the check": ("negative price", down.replace(" CHECK (price >= 0)", "")),
+        "changes another table": (
+            "other tables",
+            after.format("UPDATE orders SET placed_on = '2026-03-01' WHERE id = 1"),
+        ),
+        "makes a view": ("other schema", after.format("CREATE VIEW v AS SELECT 1")),
+    }
+    for name, (_, script) in cases.items():
+        assert script.replace("{}; ", "") != down, f"{name} is the way down that passes"
+    return cases
+
+
+def test_the_example_of_a_migration_runs(tmp_path, monkeypatch):
+    names = ran("migration", tmp_path, monkeypatch)
+    assert names["verdicts"] == {"round": "passed", "cut": "rejected: amounts"}
+    base, check, migrate, up = (names[name] for name in ("base", "check", "migrate", "UP"))
+    before = dump(base)
+    for name, (rejected_by, script) in wrong_migrations(up).items():
+        with pytest.raises(AssertionError) as failed:
+            check(base, migrate(base, script))
+        assert str(failed.value).partition("\n")[0] == rejected_by, name
+
+    # The same for the way down, from where the way up ended.
+    check_down, after_up = names["check_down"], migrate(base, up)
+    for name, (rejected_by, script) in wrong_ways_down(names["DOWN"]).items():
+        with pytest.raises(AssertionError) as failed:
+            check_down(base, migrate(after_up, script))
+        assert str(failed.value).partition("\n")[0] == rejected_by, name
+
+    # Statistics of ANALYZE that go with the old table are no change of the data.
+    with base.fork() as fork:
+        fork.execute("ANALYZE")
+        counted = fork.snapshot()
+    check(counted, migrate(counted, up))
+
+    # A table it made again loses its triggers, unless the script makes them again.
+    watched = base.execute(
+        "CREATE TRIGGER counted AFTER INSERT ON order_item BEGIN SELECT 1; END"
+    )
+    with pytest.raises(AssertionError, match="other schema"):
+        check(watched, migrate(watched, up))
+
+    # A script that does not run to its end gives no state.
+    with pytest.raises(forklite.SqliteError, match="no such table"):
+        migrate(base, "DELETE FROM order_item; DELETE FROM missing;")
+    with pytest.raises(forklite.TransactionOpenError):
+        migrate(base, "BEGIN; DELETE FROM order_item;")
+    assert dump(base) == before
+
 def test_the_example_of_the_episodes_runs(tmp_path, monkeypatch):
     names = ran("episodes", tmp_path, monkeypatch)
     env, episode = names["env"], names["episode"]
