@@ -2114,8 +2114,12 @@ impl Snapshot {
     /// - Tables are matched by name. A table that was renamed is one table
     ///   removed and another added.
     /// - A table with a rowid is compared by its rowid, also when it
-    ///   declares another primary key. `VACUUM` can give the rows of such a
-    ///   table new rowids, and they then all differ.
+    ///   declares another primary key: SQLite lets several rows have NULL in
+    ///   one that is not an integer, so that key does not always tell them
+    ///   apart. `VACUUM` can give the rows of such a table new rowids, and
+    ///   they then all differ. Two branches can give one rowid to two
+    ///   different rows, which counts for whoever writes the changes of one
+    ///   into the other.
     /// - A table that is new, or whose `CREATE TABLE` statement is not the
     ///   one it was, is given whole: every row it has is in `inserted`. A
     ///   table that is gone is in `schema_removed` alone.
@@ -2187,8 +2191,32 @@ impl Snapshot {
     /// with no time left, and also where any other diff of that database is
     /// refused for one of the reasons above.
     ///
-    /// Not part of the stable API.
-    #[doc(hidden)]
+    /// ```
+    /// use forklite::rusqlite::types::Value;
+    /// use forklite::{Db, Options};
+    ///
+    /// let db = Db::new(Options::default())?;
+    /// let (_, base) = db.head().apply(|tx| {
+    ///     tx.execute_batch(
+    ///         "CREATE TABLE item(id INTEGER PRIMARY KEY, name TEXT);
+    ///          INSERT INTO item VALUES (1, 'sword'), (2, 'rope'), (3, 'lamp');",
+    ///     )
+    /// })?;
+    /// let (_, next) = base.apply(|tx| {
+    ///     tx.execute_batch(
+    ///         "DELETE FROM item WHERE id = 1; UPDATE item SET name = 'oil' WHERE id = 3;",
+    ///     )
+    /// })?;
+    ///
+    /// let diff = base.diff(&next)?;
+    /// let [item] = &diff.tables[..] else { panic!("one table has rows that differ") };
+    /// assert_eq!((item.name.as_str(), item.key[0].as_str()), ("item", "rowid"));
+    /// assert_eq!(item.columns, ["id", "name"]);
+    /// assert_eq!(item.deleted, [[Value::Integer(1)]]);
+    /// assert!(item.inserted.is_empty());
+    /// assert_eq!(item.updated[0].values, [Value::Integer(3), Value::Text("oil".into())]);
+    /// # Ok::<(), forklite::Error>(())
+    /// ```
     pub fn diff(&self, other: &Snapshot) -> Result<Diff, Error> {
         self.held_diff(other, &self.clock_with(other), None)
     }
@@ -2205,7 +2233,7 @@ impl Snapshot {
     /// counted, and neither is what two snapshots that share every page
     /// have in common: `count` is then not called.
     ///
-    /// Not part of the stable API.
+    /// For the Python package. Not part of the stable API.
     ///
     /// [`SchemaRow`]: crate::SchemaRow
     #[doc(hidden)]
@@ -2265,8 +2293,22 @@ impl Snapshot {
     /// Two snapshots of one size that share every page are one image, and the
     /// answer says so at once, with nothing counted.
     ///
-    /// Not part of the stable API.
-    #[doc(hidden)]
+    /// ```
+    /// use forklite::{Db, NotCompared, Options};
+    ///
+    /// let db = Db::new(Options::default())?;
+    /// let make = "CREATE TABLE a(v); CREATE TABLE b(v); INSERT INTO a VALUES (1), (2);";
+    /// let (_, base) = db.head().apply(|tx| tx.execute_batch(make))?;
+    /// let change = "UPDATE a SET v = 3 WHERE v = 2; ALTER TABLE b ADD COLUMN w;";
+    /// let (_, next) = base.apply(|tx| tx.execute_batch(change))?;
+    ///
+    /// let summary = base.diff_summary(&next)?;
+    /// let [a, b] = &summary.tables[..] else { panic!("every table is listed") };
+    /// assert_eq!((a.deleted, a.inserted, a.updated), (Some(0), Some(0), Some(1)));
+    /// // What a table with other columns has is not counted, and it says so.
+    /// assert_eq!((b.updated, b.not_compared), (None, Some(NotCompared::Replaced)));
+    /// # Ok::<(), forklite::Error>(())
+    /// ```
     pub fn diff_summary(&self, other: &Snapshot) -> Result<DiffSummary, Error> {
         let clock = self.clock_with(other);
         let summary = self.beside(other, &clock, |conn| diff::summarize(conn, &clock))?;
@@ -2281,13 +2323,12 @@ impl Snapshot {
     /// limits in that order, after the rows of the schema. A table is given
     /// [`PreviewLimits::max_rows_per_table`] rows at the most, so that the
     /// first does not take all of [`PreviewLimits::max_rows`], within which
-    /// that limit is held. Rows and bytes are counted as
-    /// [`Snapshot::diff_counting`] tells them. A text or a blob that is longer
-    /// than what is left of [`PreviewLimits::max_bytes`] is cut: `None` stands
-    /// in its place and counts as eight bytes. A row for which there is no room
-    /// without its texts and blobs is left out, with those after it in its
-    /// list. Names are not counted, so the answer follows the number of tables
-    /// as well.
+    /// that limit is held. [`PreviewLimits`] says how rows and bytes are
+    /// counted. A text or a blob that is longer than what is left of
+    /// [`PreviewLimits::max_bytes`] is cut: `None` stands in its place and
+    /// counts as eight bytes. A row for which there is no room without its
+    /// texts and blobs is left out, with those after it in its list. Names are
+    /// not counted, so the answer follows the number of tables as well.
     ///
     /// A table is `finished` when it was compared to its end and nothing was
     /// cut, and the preview is when all of it is. Only then does no row mean
@@ -2317,8 +2358,23 @@ impl Snapshot {
     /// Two snapshots of one size that share every page are one image, and the
     /// answer says so at once.
     ///
-    /// Not part of the stable API.
-    #[doc(hidden)]
+    /// ```
+    /// use forklite::rusqlite::types::Value;
+    /// use forklite::{Db, Options, PreviewLimits};
+    ///
+    /// let db = Db::new(Options::default())?;
+    /// let (_, base) = db.head().apply(|tx| tx.execute_batch("CREATE TABLE t(v)"))?;
+    /// let many = "WITH c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 1000)
+    ///             INSERT INTO t SELECT x FROM c";
+    /// let (_, next) = base.apply(|tx| tx.execute_batch(many))?;
+    ///
+    /// let limits = PreviewLimits { max_rows: 3, ..PreviewLimits::default() };
+    /// let preview = base.diff_preview(&next, &limits)?;
+    /// let t = &preview.tables[0];
+    /// assert_eq!((t.inserted.len(), t.finished), (3, false));
+    /// assert_eq!(t.inserted[0].values, [Some(Value::Integer(1))]);
+    /// # Ok::<(), forklite::Error>(())
+    /// ```
     pub fn diff_preview(
         &self,
         other: &Snapshot,
@@ -2350,8 +2406,20 @@ impl Snapshot {
     /// answer says so at once and lists nothing: that is full coverage. In
     /// every answer is whether the two go by one [`Options::on_connect`].
     ///
-    /// Not part of the stable API.
-    #[doc(hidden)]
+    /// ```
+    /// use forklite::{Db, NotCompared, Options};
+    ///
+    /// let db = Db::new(Options::default())?;
+    /// let make = "CREATE TABLE t(v); CREATE VIRTUAL TABLE found USING fts5(words);";
+    /// let (_, base) = db.head().apply(|tx| tx.execute_batch(make))?;
+    /// let (_, next) = base.apply(|tx| tx.execute("INSERT INTO t VALUES (1)", []))?;
+    ///
+    /// let coverage = base.diff_coverage(&next)?;
+    /// let of = |name| coverage.tables.iter().find(|table| table.name == name);
+    /// assert_eq!(of("t").unwrap().not_compared, None);
+    /// assert_eq!(of("found").unwrap().not_compared, Some(NotCompared::Virtual));
+    /// # Ok::<(), forklite::Error>(())
+    /// ```
     pub fn diff_coverage(&self, other: &Snapshot) -> Result<DiffCoverage, Error> {
         let clock = self.clock_with(other);
         let same_on_connect = self.has_the_hook_of(other);

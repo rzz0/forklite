@@ -81,15 +81,13 @@ pub mod probe;
 #[cfg(feature = "internal-test-variants")]
 #[doc(hidden)]
 pub use db::{CacheReset, Experiment, Fault, SchemaIdentity};
-// What `Snapshot::diff` answers. Not part of the stable API.
 pub use db::{
     ConnectHook, Db, Error, Fork, ForkId, ForkStats, HeadMoved, OpenTransaction, Options, Snapshot,
     Stats,
 };
-#[doc(hidden)]
 pub use diff::{
-    Diff, DiffCoverage, DiffPreview, DiffRow, DiffSummary, NotCompared, PreviewLimits, SchemaRow,
-    TableClass, TableCoverage, TableDiff, TablePreview, TableSummary,
+    Diff, DiffCoverage, DiffPreview, DiffRow, DiffSummary, NotCompared, PreviewLimits, PreviewRow,
+    PreviewSchemaRow, SchemaRow, TableClass, TableCoverage, TableDiff, TablePreview, TableSummary,
 };
 pub use policy::Policy;
 pub use rusqlite;

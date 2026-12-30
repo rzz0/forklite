@@ -718,10 +718,11 @@ impl Snapshot {
         // defaults are to work in every database, and a preview says that it
         // was cut.
         let held = self.home.limits.least(other.home.limits);
-        let mut limits = PreviewLimits::default();
-        limits.max_rows = held.rows.unwrap_or(max_rows).min(max_rows);
-        limits.max_rows_per_table = max_rows_per_table;
-        limits.max_bytes = held.bytes.unwrap_or(max_bytes).min(max_bytes);
+        let limits = PreviewLimits {
+            max_rows: held.rows.unwrap_or(max_rows).min(max_rows),
+            max_rows_per_table,
+            max_bytes: held.bytes.unwrap_or(max_bytes).min(max_bytes),
+        };
         let (first, second) = (&self.snapshot, &other.snapshot);
         let preview = py.detach(|| first.diff_preview(second, &limits)).map_err(Fail::Lib)?;
         DiffPreview::new(py, preview)

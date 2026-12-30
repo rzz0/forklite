@@ -26,6 +26,17 @@ field of `Options` does not: write `Options { pool_size: 4,
   borrowed it, so to commit twice or to use one that has ended does not compile.
   `OpenTransaction::conn` gives the connection, where it gave an `Option`: take
   the `unwrap` out.
+- `Snapshot::diff`, `diff_summary`, `diff_preview` and `diff_coverage` are part
+  of the stable API and in the documentation, with the types they answer with.
+  A table with a rowid is compared by its rowid, also when it declares another
+  primary key, as in 0.2.0. `Snapshot::diff_counting` stays hidden: it is there
+  for the Python package.
+- The rows of a preview have names for their parts, which the hidden shape of
+  0.2.0 had not. A row of a table is a `PreviewRow` with `key` and `values`,
+  where it was a tuple, and one of the schema a `PreviewSchemaRow` with `kind`,
+  `name`, `table` and `sql`, where it was a list. `PreviewLimits` can be written
+  as `PreviewLimits { max_rows: 10, ..PreviewLimits::default() }`; as with
+  `Options`, a new field of it is not a breaking change.
 
 ## 0.2.0 (2026-12-28)
 

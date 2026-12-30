@@ -220,8 +220,7 @@ and the cost follows the size of the tables, whatever their statistics say
 (below). A table with a rowid is
 compared by rowid and a table without one by its primary key, as SQLite's
 `sqldiff` does unless told otherwise; tables are matched by name, and one
-that is new or whose statement changed is given whole. It is hidden from the
-documentation and not part of the stable API.
+that is new or whose statement changed is given whole.
 
 A diff has the `Options::deadline` of its database, the smaller one when the
 snapshots are of two databases, as the time of the whole call: it starts
