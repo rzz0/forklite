@@ -226,7 +226,7 @@ fn in_every_call(snapshot: &Snapshot, sql: &str) -> [Result<Rows, String>; 3] {
     [
         snapshot.read(|c| rows(c, sql)).map_err(words),
         snapshot.apply(|tx| rows(tx, sql)).map(|(rows, _)| rows).map_err(words),
-        rows(begun.conn().unwrap(), sql).map_err(|why| words(Error::Sqlite(why))),
+        rows(begun.conn(), sql).map_err(|why| words(Error::Sqlite(why))),
     ]
 }
 
@@ -256,7 +256,7 @@ fn a_promoted_snapshot_runs_on_the_connections_of_the_database_that_promoted() -
     let replaced = two.promote(&foreign);
     let of_two = two.head();
     let moved = two.compare_and_promote(&one.head(), &foreign).unwrap_err();
-    let mut open = two.head().begin()?;
+    let open = two.head().begin()?;
     let on_two = [
         ("the head", two.head()),
         ("the head it replaced", replaced),

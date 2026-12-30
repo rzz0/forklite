@@ -205,11 +205,9 @@ fn measure(opts: &Options, rows: i64) -> Result<Measured, String> {
     for n in 0..500 {
         let id = 1 + n % rows;
         for commit in [true, false] {
-            let mut tx = ok(base.begin(), "begin")?;
-            let Some(conn) = tx.conn() else {
-                return Err("begin handed out a transaction that has ended".to_owned());
-            };
-            let changed = conn
+            let tx = ok(base.begin(), "begin")?;
+            let changed = tx
+                .conn()
                 .execute("UPDATE t SET v = v + 1 WHERE id = ?1", [id])
                 .map_err(|e| format!("a one-row step in a transaction failed: {e}"))?;
             ensure!(changed == 1, "a one-row step in a transaction changed {changed} rows");

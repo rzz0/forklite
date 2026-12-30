@@ -38,7 +38,7 @@ fn no_published_name_can_be_attached() -> Result<(), Error> {
     // in a transaction, and those of two forks.
     let (first, second) = (base.fork()?, base.fork()?);
     let tx = base.begin()?;
-    let inside = tx.conn().expect("the transaction is open");
+    let inside = tx.conn();
     for conn in [first.conn(), second.conn(), inside] {
         for id in 0..NAMES {
             let name = format!("forklite-{id}");

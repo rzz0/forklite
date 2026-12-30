@@ -298,7 +298,7 @@ fn sql_under_a_policy_reaches_no_file_and_no_code() {
             let read = base.read(|conn| conn.execute_batch(sql));
             let applied = base.apply(|tx| tx.execute_batch(sql));
             let open = base.begin().unwrap();
-            let begun = open.conn().unwrap().execute_batch(sql).map_err(Error::Sqlite);
+            let begun = open.conn().execute_batch(sql).map_err(Error::Sqlite);
             drop(open);
             // Outside a transaction the policy is what refuses. Inside
             // one SQLite may refuse first, for a reason of its own.

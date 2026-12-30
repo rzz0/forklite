@@ -240,14 +240,14 @@ fn run(call: Call, snapshot: &Snapshot, twin: &Connection, sqls: &[String]) -> O
             Outcome { kept: None, refused: ran.contains(&false) }
         }
         Call::Commit | Call::Rollback => {
-            let mut tx = snapshot.begin().unwrap();
+            let tx = snapshot.begin().unwrap();
             twin.execute_batch("BEGIN").unwrap();
             // SQLite undoes a statement that fails, or the transaction when
             // it cannot undo less. The stock database follows whichever.
             let mut open = true;
             let mut refused = false;
             for sql in sqls {
-                let conn = tx.conn().unwrap();
+                let conn = tx.conn();
                 match conn.execute_batch(sql) {
                     Ok(()) if open => {
                         twin.execute_batch(sql).unwrap_or_else(|why| panic!("twin: {sql}: {why}"));
@@ -265,7 +265,7 @@ fn run(call: Call, snapshot: &Snapshot, twin: &Connection, sqls: &[String]) -> O
             }
             if open {
                 // What the transaction sees before it ends.
-                let seen = rows_of(tx.conn().unwrap(), SEEN).unwrap();
+                let seen = rows_of(tx.conn(), SEEN).unwrap();
                 assert_eq!(seen, rows_of(twin, SEEN).unwrap(), "inside the transaction");
             }
             let kept = if call == Call::Commit {
@@ -725,8 +725,8 @@ fn savepoints_are_refused_under_a_quota_and_only_there() {
         let (_db, head) = open(&image, options(None, 256, policy));
         head.apply(|tx| tx.execute_batch(NESTED)).unwrap();
         head.read(|conn| conn.execute_batch("SAVEPOINT a")).unwrap();
-        let mut tx = head.begin().unwrap();
-        tx.conn().unwrap().execute_batch(NESTED).unwrap();
+        let tx = head.begin().unwrap();
+        tx.conn().execute_batch(NESTED).unwrap();
         tx.commit().unwrap();
 
         let (db, head) = open(&image, options(Some(1_000), 256, policy));
@@ -738,12 +738,12 @@ fn savepoints_are_refused_under_a_quota_and_only_there() {
         for sql in ["SAVEPOINT a", "RELEASE a", "ROLLBACK TO a"] {
             assert!(is_denied(&head.read(|conn| conn.execute_batch(sql)).unwrap_err()), "{sql}");
         }
-        let mut tx = head.begin().unwrap();
-        let denied = tx.conn().unwrap().execute_batch(NESTED).unwrap_err();
+        let tx = head.begin().unwrap();
+        let denied = tx.conn().execute_batch(NESTED).unwrap_err();
         assert_eq!(denied.sqlite_error_code(), Some(ErrorCode::AuthorizationForStatementDenied));
         // The transaction is the library's and is not a savepoint: it
         // commits, and so does the one `apply` opens.
-        tx.conn().unwrap().execute_batch(ONE_ROW).unwrap();
+        tx.conn().execute_batch(ONE_ROW).unwrap();
         let kept = tx.commit().unwrap();
         let ((), applied) = head.apply(|tx| tx.execute_batch(ONE_ROW)).unwrap();
         assert_eq!(held_by(&kept), held_by(&applied));

@@ -20,6 +20,12 @@ field of `Options` does not: write `Options { pool_size: 4,
   the documentation, and do what they did in 0.2.0. Of a preset of `Policy` its
   name, its purpose and the order of the presets are stable. What it allows may
   grow in a minor release, and shrink in any release to close a hole.
+- `Snapshot::begin` and `OpenTransaction` are part of the stable API and in the
+  documentation, in another shape than the hidden one of 0.2.0.
+  `OpenTransaction::commit` and `rollback` take the transaction, where they
+  borrowed it, so to commit twice or to use one that has ended does not compile.
+  `OpenTransaction::conn` gives the connection, where it gave an `Option`: take
+  the `unwrap` out.
 
 ## 0.2.0 (2026-12-28)
 

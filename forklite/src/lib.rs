@@ -81,13 +81,10 @@ pub mod probe;
 #[cfg(feature = "internal-test-variants")]
 #[doc(hidden)]
 pub use db::{CacheReset, Experiment, Fault, SchemaIdentity};
-// For a caller that cannot give `Snapshot::apply` a closure. Not part of the
-// stable API.
-#[doc(hidden)]
-pub use db::OpenTransaction;
 // What `Snapshot::diff` answers. Not part of the stable API.
 pub use db::{
-    ConnectHook, Db, Error, Fork, ForkId, ForkStats, HeadMoved, Options, Snapshot, Stats,
+    ConnectHook, Db, Error, Fork, ForkId, ForkStats, HeadMoved, OpenTransaction, Options, Snapshot,
+    Stats,
 };
 #[doc(hidden)]
 pub use diff::{
