@@ -48,7 +48,7 @@ some of them. How far each use has been taken:
 | Tests that all start from one preloaded database, commit freely and run in parallel | Released. The [`fixtures`](https://github.com/rzz0/forklite/blob/main/forklite/examples/fixtures.rs) example. The crate has no integration with a test framework: the tests call the library. The [Python package](#python-alpha), which is alpha, has a plugin for pytest |
 | Evaluating a program that writes SQL, an agent for one: each attempt on its own line of versions, with a way back and a record of what it changed | Released, alpha: the episodes of the [Python package](#python-alpha), over the experimental policy and limits. Not measured with a model in the loop, and where each step waits for a model the speed of a branch does not show ([When not to use it](#when-not-to-use-it)) |
 | A planner or solver that tries many next moves from one state, scores each with a query and continues from the best few (beam search, Monte Carlo tree search, best-first search), where the rules are already SQL or the state does not fit simple data structures ([When not to use it](#when-not-to-use-it)) | Released. The [`beam`](https://github.com/rzz0/forklite/blob/main/forklite/examples/beam.rs) and [`mcts`](https://github.com/rzz0/forklite/blob/main/forklite/examples/mcts.rs) examples, and the two shapes the [benchmarks](https://github.com/rzz0/forklite/blob/main/docs/benchmarks.md) measure |
-| A simulation that branches at every decision and compares the outcomes, under the same condition | Released API. No example or measurement of its own; it has the shape of the search |
+| A simulation that branches at every decision and compares the outcomes, under the same condition | Released. The [`game`](https://github.com/rzz0/forklite/blob/main/forklite/examples/game.rs) example, its tests and [its times](https://github.com/rzz0/forklite/blob/main/docs/benchmarks.md#a-game-that-looks-ahead), next to those of a rollback |
 
 With stock SQLite the choices are to copy the database for every branch,
 which is slow and takes memory in proportion to its size, or to use
@@ -181,7 +181,55 @@ Complete programs in [forklite/examples](https://github.com/rzz0/forklite/tree/m
 |---|---|
 | [`candidates`](https://github.com/rzz0/forklite/blob/main/forklite/examples/candidates.rs) | One change request, five candidate migrations. Each runs against the whole database on its own branch and thread, the same checks judge every result, and the one that passes becomes the head. |
 | [`fixtures`](https://github.com/rzz0/forklite/blob/main/forklite/examples/fixtures.rs) | A test suite for code that commits its own transactions, so a rollback cannot undo it. The database is loaded once and every test gets a private copy. |
+| [`game`](https://github.com/rzz0/forklite/blob/main/forklite/examples/game.rs) | Characters of a text game who play out a hundred futures of the world, compare them and choose the one that happens, also when the world moved while they were thinking. It times them against rolling back on one connection. |
 | [`beam`](https://github.com/rzz0/forklite/blob/main/forklite/examples/beam.rs), [`mcts`](https://github.com/rzz0/forklite/blob/main/forklite/examples/mcts.rs) | The two search shapes the benchmarks measure, on small textbook problems: every state of the search is a snapshot. They show how to use the library, not when: problems this small need no database. |
+
+`game` has a character that plays each of the 100 turns open to it and takes
+the best, and a pet that walks 100 paths of 50 steps and is asked for the one
+with the most experience, the least damage or the most gold. A future is one
+`apply`: a branch, a transaction, a score by a query and a snapshot. What it
+prints, before its times:
+
+```text
+the world: 40000 rooms, 20020 monsters, 3.6 MiB
+
+the seer saw 100 turns, worth 156 to 292, and took cleave on monster 11 (AsSeen)
+
+the pet saw 100 paths of 50 steps; the futures hold 4.8 MiB:
+  Experience  path 91: 111 exp, 111 gold, 73 damage, 26 moves, ends in room 104 east, 99 south
+  Safety      path 67:  42 exp,  39 gold, 19 damage, 41 moves, ends in room 104 east, 98 south
+  Gold        path 95:  78 exp, 161 gold, 83 damage, 22 moves, ends in room 102 east, 99 south
+it took the path for gold (PlayedAgain: the world had moved)
+```
+
+It also plays the same futures on one connection of stock SQLite, which undoes
+each with a rollback. On one thread that was the faster way: 1.7 ms against
+2.2 ms for the 100 turns and 10.1 ms against 12.2 ms for the 100 paths, on a
+shared virtual machine that is not the computer of the other figures. It is
+enough for a character that only wants to know which turn to take. What the
+branches give for the difference:
+
+- **The futures are still there.** Three goals chose among the same hundred
+  paths without playing any again, and each future can be queried.
+- **The world is not taken.** Others read it and change it while the character
+  thinks.
+- **Several threads look ahead at once.** Four took about 0.6 of the time of
+  one for the paths. For the turns, of about 25 µs each, they took longer.
+
+[docs/benchmarks.md](https://github.com/rzz0/forklite/blob/main/docs/benchmarks.md#a-game-that-looks-ahead)
+has the times, also for a world 16 times as large, and what the futures hold.
+
+The chosen branch becomes the world through `compare_and_promote`. If the world
+moved in the meantime, the choice is played again on the new one with the same
+dice, because there is no merge. It may then turn out otherwise than it was
+seen, and no longer be the best. So that it can be played again at all, the
+dice come from the program, with one seed for each future, and not from SQLite's
+`random()`. A database outside forklite learns of any of it only if the program
+writes it there.
+
+The world of the example is made up. The tests hold each of the 200 futures, in
+what it returned and in the rows it left, to the same one played on stock
+SQLite.
 
 `candidates` turns a price column from dollars in a `REAL` into cents in an
 `INTEGER`, with nothing else changed. Four checks judge a result: the table
@@ -304,8 +352,9 @@ conditions.
 
 **Every figure on this page was recorded on 2026-12-20 with the library as
 of 0.1.1, the release before this one, and none was measured again with
-0.2.0.** 0.2.0 purges the page cache of a reused connection in another way
-(SQLite's `SQLITE_FCNTL_RESET_CACHE`), so they are figures of 0.1.1
+0.2.0**, but for those of the [`game`](#examples) example, which are
+of 0.2.0. That release purges the page cache of a reused connection in another
+way (SQLite's `SQLITE_FCNTL_RESET_CACHE`), so the others are figures of 0.1.1
 and not of 0.2.0; one table of [docs/benchmarks.md](https://github.com/rzz0/forklite/blob/main/docs/benchmarks.md)
 compares the two ways on one workload.
 
