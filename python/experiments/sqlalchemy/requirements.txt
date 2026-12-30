@@ -1,0 +1,9 @@
+# What the consumers were run with, beside the wheel of this package. The
+# package itself depends on none of it. Flask-SQLAlchemy 3.1.1 does not pass
+# its own tests on SQLAlchemy 2.1, so the two are run with 2.0.
+alembic==1.20.1
+dataset==2.0.0
+flask==3.1.3
+flask-sqlalchemy==3.1.1
+pytest==9.2.0
+sqlalchemy==2.0.59
