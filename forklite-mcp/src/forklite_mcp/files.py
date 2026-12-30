@@ -139,7 +139,9 @@ def copy_database(path, *, max_bytes, wait):
         address = address.replace("file://", "file:////", 1)
     try:
         with (
-            contextlib.closing(sqlite3.connect(f"{address}?mode=ro", uri=True, timeout=0)) as source,
+            contextlib.closing(
+                sqlite3.connect(f"{address}?mode=ro", uri=True, timeout=0)
+            ) as source,
             contextlib.closing(sqlite3.connect(":memory:")) as copy,
         ):
             # In one step, so that it is of one moment.
