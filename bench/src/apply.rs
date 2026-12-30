@@ -589,7 +589,8 @@ fn write(conn: &Connection, diff: &Diff, enforced: bool) -> Result<Applied, Refu
 /// and a foreign key that does not hold then refuses all of them.
 ///
 /// Inside a transaction of the caller the changes are left in it, and the
-/// transaction is as it was when the call is refused. Foreign keys are
+/// transaction is as it was when the call is refused, but for the lock a
+/// write took, which SQLite keeps until the transaction ends. Foreign keys are
 /// then looked at by the caller's `COMMIT`, which is the first moment
 /// SQLite looks: this call leaves them deferred until then, and a `COMMIT`
 /// that fails has to be followed by a `ROLLBACK`. Where SQLite itself ends

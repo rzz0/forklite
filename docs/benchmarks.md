@@ -1936,9 +1936,10 @@ container's disk, written with SQLite's default journal and `synchronous`.
 | 100 MiB | 10,000 | 471.95 | 298.60 | 96.97 | 76.08 |
 | 100 MiB | 100,000 | 459.99 | 918.64 | 477.85 | 72.91 |
 
-- **Applying follows the change.** Some 5 to 9 microseconds a row in memory,
-  and on disk a commit of a few milliseconds and then 9 to 30 microseconds a
-  row.
+- **Applying follows the change.** From a thousand rows on it is 4 to 16
+  microseconds a row in memory and 6 to 66 on disk. Below that a fixed cost
+  shows: a third of a millisecond in memory, and on disk a commit of some
+  5 milliseconds.
 - **The diff does not.** It reads the table that changed whole, and is most of
   the time until a tenth of the rows change. A diff that leaves alone the
   tables that cannot have changed does not help when the large table is the

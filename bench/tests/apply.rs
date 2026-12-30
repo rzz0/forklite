@@ -558,3 +558,15 @@ fn a_count_for_a_table_the_target_dropped_is_not_written() -> Result<(), Error> 
     assert_eq!(dump(&disk.conn)?["sqlite_sequence"], [r#"[Text("d"), Integer(1)]"#]);
     Ok(())
 }
+
+#[test]
+fn overlap_takes_two_numbers_sqlite_keeps_as_one_key_for_one_row() -> Result<(), Error> {
+    let schema = "CREATE TABLE k(id PRIMARY KEY, v) WITHOUT ROWID; INSERT INTO k VALUES (0, 'zero'), (7, 'seven');";
+    let ours = "UPDATE k SET v = 'mine'";
+    let theirs = "DELETE FROM k; INSERT INTO k VALUES (-0.0, 'yours'), (7.0, 'yours')";
+    let [base, a, b] = forked(schema, ours, theirs)?;
+    let found = overlap(&base.diff(&a)?, &base.diff(&b)?);
+    let keys: Vec<_> = found.iter().map(|o| &o.key[..]).collect();
+    assert_eq!(keys, [&[Value::Integer(0)][..], &[Value::Integer(7)][..]]);
+    Ok(())
+}
