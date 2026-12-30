@@ -13,6 +13,9 @@
 //! does for the wheel: it is built, installed in an environment of its own,
 //! which compiles it, and tested there.
 //!
+//! `cargo xtask mcp` builds the MCP server of `forklite-mcp/` and tests it
+//! with the wheel that `python` built.
+//!
 //! `cargo xtask python-tag` reads, from the name of a Linux wheel, which
 //! systems will install it.
 
@@ -31,6 +34,10 @@ pub const WHEELS: &str = "target/python/wheels";
 /// Where the source distribution is built, and the only place it is installed
 /// from.
 pub const SDISTS: &str = "target/python-sdist/dist";
+
+/// Where the wheel of the MCP server is built, and the only place it is
+/// installed from.
+pub const MCP_WHEELS: &str = "target/mcp/wheels";
 
 /// The oldest glibc a Linux wheel is for, named here and nowhere else. A
 /// test holds the texts that state it to this. A wheel that asks for a newer
@@ -51,6 +58,9 @@ pub enum Venv {
     /// The one of `python-sdist`, where the package is compiled from its
     /// source distribution.
     Sdist,
+    /// The one of `mcp`, where the MCP server is installed beside the wheel
+    /// of `python`.
+    Mcp,
 }
 
 impl Venv {
@@ -61,6 +71,7 @@ impl Venv {
             Venv::Built => "target/python",
             Venv::Oldest => "target/python-oldest",
             Venv::Sdist => "target/python-sdist",
+            Venv::Mcp => "target/mcp",
         }
     }
 
@@ -70,6 +81,7 @@ impl Venv {
             Venv::Built => "target/python/venv",
             Venv::Oldest => "target/python-oldest/venv",
             Venv::Sdist => "target/python-sdist/venv",
+            Venv::Mcp => "target/mcp/venv",
         }
     }
 }
@@ -273,7 +285,7 @@ mod tests {
     fn nothing_runs_in_an_environment_that_was_not_made() {
         let root = scratch::dir("python-no-venv");
         let mut log = File::create(root.join("log")).unwrap();
-        for venv in [Venv::Built, Venv::Oldest, Venv::Sdist] {
+        for venv in [Venv::Built, Venv::Oldest, Venv::Sdist, Venv::Mcp] {
             let exit = in_venv(&root, venv, &["--version"], &[], &mut log, Until::NEVER);
             assert!(matches!(&exit, Exit::NotRun(why) if why.contains("did not pass")), "{exit:?}");
             assert!(!exit.passed());
@@ -292,14 +304,15 @@ mod tests {
     #[test]
     fn the_environment_and_the_wheel_are_under_the_directory_that_is_cleared() {
         let under = |inside: &str, venv: Venv| inside.starts_with(&format!("{}/", venv.work()));
-        for venv in [Venv::Built, Venv::Oldest, Venv::Sdist] {
+        for venv in [Venv::Built, Venv::Oldest, Venv::Sdist, Venv::Mcp] {
             assert!(under(venv.dir(), venv), "{venv:?}");
         }
         assert!(under(WHEELS, Venv::Built));
         assert!(under(SDISTS, Venv::Sdist));
-        // The run on the oldest Python installs the wheel, and must not
-        // begin by removing it.
-        assert!(!under(WHEELS, Venv::Oldest));
+        assert!(under(MCP_WHEELS, Venv::Mcp));
+        // The run on the oldest Python installs the wheel, and so does that of
+        // the MCP server. Neither may begin by removing it.
+        assert!(!under(WHEELS, Venv::Oldest) && !under(WHEELS, Venv::Mcp));
     }
 
     #[test]

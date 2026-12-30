@@ -80,6 +80,22 @@ macro_rules! pytest_xdist {
     };
 }
 
+/// The version of flit_core that builds the package of the MCP server, named
+/// here and nowhere else.
+macro_rules! flit_core {
+    () => {
+        "flit_core==4.2.0"
+    };
+}
+
+/// The version of the MCP SDK its tests run on, named here and nowhere else.
+/// Whoever installs the server gets the newest that its manifest accepts.
+macro_rules! mcp_sdk {
+    () => {
+        "mcp==2.4.1"
+    };
+}
+
 /// How long `fuzz` runs a target, as libFuzzer takes it. Five minutes show
 /// that the target builds and find what is easy to find; a longer run is
 /// `cargo fuzz run <target>` by hand.
@@ -154,11 +170,16 @@ pub enum Mode {
     /// installed from in a new virtual environment, and tested there. It
     /// needs what `Python` needs.
     PythonSdist,
+    /// The MCP server of `forklite-mcp/`: its wheel built, installed in a new
+    /// virtual environment beside the wheel of forklite that `python` built,
+    /// and tested there. It needs a Python from 3.11 on, and the network for
+    /// the SDK and the tools.
+    Mcp,
 }
 
 impl Mode {
     #[cfg(test)]
-    pub const ALL: [Mode; 16] = [
+    pub const ALL: [Mode; 17] = [
         Mode::Fast,
         Mode::Full,
         Mode::Msrv,
@@ -175,6 +196,7 @@ impl Mode {
         Mode::PythonOldest,
         Mode::PythonTag,
         Mode::PythonSdist,
+        Mode::Mcp,
     ];
 
     pub fn name(self) -> &'static str {
@@ -195,6 +217,7 @@ impl Mode {
             Mode::PythonOldest => "python-oldest",
             Mode::PythonTag => "python-tag",
             Mode::PythonSdist => "python-sdist",
+            Mode::Mcp => "mcp",
         }
     }
 
@@ -1169,6 +1192,91 @@ pub fn all() -> Vec<Step> {
             // That of `python-test`, for the same reason.
             limit: minutes(15),
         },
+        Step {
+            name: "mcp-venv",
+            action: Action::NewVenv { venv: Venv::Mcp },
+            modes: &[Mode::Mcp],
+            limit: None,
+        },
+        Step {
+            name: "mcp-tools",
+            action: Action::InVenv {
+                venv: Venv::Mcp,
+                argv: &[
+                    "-m",
+                    "pip",
+                    "install",
+                    "--disable-pip-version-check",
+                    pytest!(),
+                    flit_core!(),
+                    mcp_sdk!(),
+                ],
+                env: &[],
+            },
+            modes: &[Mode::Mcp],
+            limit: None,
+        },
+        Step {
+            // The forklite of this commit, and not the published one: a change
+            // that breaks the server is found with the change.
+            name: "mcp-forklite",
+            action: Action::InVenv { venv: Venv::Mcp, argv: INSTALL_THE_WHEEL, env: &[] },
+            modes: &[Mode::Mcp],
+            limit: None,
+        },
+        Step {
+            name: "mcp-wheel",
+            action: Action::InVenv {
+                venv: Venv::Mcp,
+                argv: &[
+                    "-m",
+                    "pip",
+                    "wheel",
+                    "--disable-pip-version-check",
+                    "--no-deps",
+                    "--no-build-isolation",
+                    "--no-cache-dir",
+                    "--wheel-dir",
+                    crate::python::MCP_WHEELS,
+                    "./forklite-mcp",
+                ],
+                env: &[],
+            },
+            modes: &[Mode::Mcp],
+            limit: None,
+        },
+        Step {
+            // With no index: what the package says it needs has to be what the
+            // steps before installed.
+            name: "mcp-install",
+            action: Action::InVenv {
+                venv: Venv::Mcp,
+                argv: &[
+                    "-m",
+                    "pip",
+                    "install",
+                    "--disable-pip-version-check",
+                    "--no-index",
+                    "--find-links",
+                    crate::python::MCP_WHEELS,
+                    "forklite-mcp",
+                ],
+                env: &[],
+            },
+            modes: &[Mode::Mcp],
+            limit: None,
+        },
+        Step {
+            name: "mcp-test",
+            action: Action::InVenv {
+                venv: Venv::Mcp,
+                argv: &["-m", "pytest", "-p", "no:cacheprovider", "forklite-mcp/tests"],
+                env: &[],
+            },
+            modes: &[Mode::Mcp],
+            // Five seconds on Linux. No run in CI was seen when it was set.
+            limit: minutes(5),
+        },
     ]
 }
 
@@ -1333,6 +1441,35 @@ mod tests {
         );
     }
 
+    /// The server is tested as it is installed, with the forklite of the same
+    /// commit, and every tool the run installs is held to one version.
+    #[test]
+    fn the_mcp_server_is_tested_on_the_forklite_that_was_built() {
+        let steps = for_mode(Mode::Mcp);
+        let names: Vec<&str> = steps.iter().map(|step| step.name).collect();
+        let order =
+            ["mcp-venv", "mcp-tools", "mcp-forklite", "mcp-wheel", "mcp-install", "mcp-test"];
+        assert_eq!(names, order);
+        assert!(matches!(steps[0].action, Action::NewVenv { venv: Venv::Mcp }));
+        for step in &steps[1..] {
+            assert!(
+                matches!(step.action, Action::InVenv { venv: Venv::Mcp, .. }),
+                "{} does not run in the environment of the run",
+                step.name
+            );
+        }
+        let tools = argv(&steps[1]).unwrap();
+        for tool in tools.iter().filter(|word| !word.starts_with('-')).skip(2) {
+            assert!(tool.contains("=="), "{tool} is not held to a version");
+        }
+        assert_eq!(argv(&steps[2]).unwrap(), INSTALL_THE_WHEEL);
+        let wheels = crate::python::MCP_WHEELS;
+        assert!(argv(&steps[3]).unwrap().windows(2).any(|pair| pair == ["--wheel-dir", wheels]));
+        let install = argv(&steps[4]).unwrap();
+        assert!(install.windows(2).any(|pair| pair == ["--find-links", wheels]), "{install:?}");
+        assert!(install.contains(&"--no-index"), "{install:?}");
+    }
+
     #[test]
     fn msrv_is_the_rust_version_of_the_manifest() {
         let manifest = concat!(env!("CARGO_MANIFEST_DIR"), "/../Cargo.toml");
@@ -1379,6 +1516,7 @@ mod tests {
             Mode::Python,
             Mode::PythonOldest,
             Mode::PythonSdist,
+            Mode::Mcp,
         ] {
             assert!(mode.unsupported("windows", "x86_64").is_none(), "{}", mode.name());
         }

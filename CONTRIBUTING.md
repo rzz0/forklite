@@ -59,7 +59,12 @@ network: maturin and pytest are installed in that environment, each at the
 version `xtask/src/steps.rs` names. To work on the bindings by hand,
 `maturin develop` in `python/` builds the extension in place.
 
-The same command runs on Linux x86-64 and arm64, Windows x86-64 and macOS
+`just mcp` (`cargo xtask mcp`) builds the MCP server of `forklite-mcp/`,
+installs it beside the wheel that `just python` built, and tests it there,
+through the client of the MCP SDK. Run `just python` first. It runs in CI
+wherever that one does.
+
+The first of the two runs on Linux x86-64 and arm64, Windows x86-64 and macOS
 arm64 every week, and on the first three for a pull request that changes
 what a wheel is built from (`.github/workflows/wheels.yml`). One wheel serves
 every Python from 3.11 on, so each job then installs the wheel it built on
