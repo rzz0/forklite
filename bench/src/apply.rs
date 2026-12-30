@@ -22,9 +22,10 @@
 //!   foreign keys hold as the target connection enforces them. Every
 //!   statement is `OR ABORT`, so a constraint declared `ON CONFLICT
 //!   REPLACE` deletes no row. Foreign keys are deferred to the commit,
-//!   since the order of the changes is not the order they were made in. A change another change of the diff stands in the way of (a
-//!   `UNIQUE` value that moves from one row to the next) is tried again
-//!   after the others; two rows that swap such a value are refused.
+//!   since the order of the changes is not the order they were made in. A
+//!   change another change of the diff stands in the way of (a `UNIQUE`
+//!   value that moves from one row to the next) is tried again after the
+//!   others; two rows that swap such a value are refused.
 //! - **Nothing runs twice.** A diff already holds what a trigger or a
 //!   foreign key action did in the branch. A table of the diff that has a
 //!   trigger in the target is refused, and so is one that a foreign key
@@ -181,7 +182,7 @@ fn key_part(value: &Value) -> KeyPart {
             // conversion back loses nothing there.
             #[expect(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
             let whole = (*r as i64, *r as i64 as f64);
-            if r.abs() < 9_007_199_254_740_992.0 && whole.1.to_bits() == r.to_bits() {
+            if r.abs() < 9_007_199_254_740_992.0 && whole.1 == *r {
                 KeyPart::Integer(whole.0)
             } else {
                 KeyPart::Real(r.to_bits())
@@ -399,9 +400,7 @@ fn constraint(e: &rusqlite::Error) -> Option<String> {
 }
 
 fn run(writers: &mut [Writer<'_, '_>], op: &Op<'_>) -> Result<Outcome, Refused> {
-    let Some(writer) = writers.get_mut(op.writer) else {
-        return Ok(Outcome::Done);
-    };
+    let writer = &mut writers[op.writer];
     let table = || writer.table.name.clone();
     let written = match op.change {
         Change::Delete => writer.delete.execute(params_from_iter(op.key)),
@@ -469,9 +468,14 @@ fn pragma_is_on(conn: &Connection, name: &str) -> rusqlite::Result<bool> {
     conn.query_row(&format!("PRAGMA {name}"), [], |row| row.get(0))
 }
 
-/// Brings `sqlite_sequence` forward: each name the diff has a count for
-/// gets the larger of that count and its own.
-fn sequences(conn: &Connection, table: &TableDiff) -> Result<(), Refused> {
+/// Brings `sqlite_sequence` forward: each table of the target the diff has
+/// a count for gets the larger of that count and its own. A count for a
+/// table the target does not have is left out.
+fn sequences(
+    conn: &Connection,
+    table: &TableDiff,
+    listed: &BTreeMap<String, (String, bool)>,
+) -> Result<(), Refused> {
     if table.columns != ["name", "seq"] {
         return refuse(table, "its columns are not name and seq");
     }
@@ -479,6 +483,10 @@ fn sequences(conn: &Connection, table: &TableDiff) -> Result<(), Refused> {
         conn.prepare("UPDATE main.sqlite_sequence SET seq = max(seq, ?2) WHERE name = ?1")?;
     let mut add = conn.prepare("INSERT INTO main.sqlite_sequence (name, seq) VALUES (?1, ?2)")?;
     for row in table.inserted.iter().chain(&table.updated) {
+        let there = |name: &Value| matches!(name, Value::Text(name) if listed.contains_key(name));
+        if !row.values.first().is_some_and(there) {
+            continue;
+        }
         if raise.execute(params_from_iter(&row.values))? == 0 {
             add.execute(params_from_iter(&row.values))?;
         }
@@ -569,7 +577,7 @@ fn write(conn: &Connection, diff: &Diff, enforced: bool) -> Result<Applied, Refu
     }
     drop(writers);
     if let Some(table) = sequence {
-        sequences(conn, table)?;
+        sequences(conn, table, &listed)?;
     }
     Ok(applied)
 }
@@ -584,7 +592,9 @@ fn write(conn: &Connection, diff: &Diff, enforced: bool) -> Result<Applied, Refu
 /// transaction is as it was when the call is refused. Foreign keys are
 /// then looked at by the caller's `COMMIT`, which is the first moment
 /// SQLite looks: this call leaves them deferred until then, and a `COMMIT`
-/// that fails has to be followed by a `ROLLBACK`.
+/// that fails has to be followed by a `ROLLBACK`. Where SQLite itself ends
+/// the transaction, as it does when the disk is full, the caller's writes
+/// are gone with it and the call says what SQLite said.
 ///
 /// # Errors
 ///
@@ -597,6 +607,7 @@ pub fn apply(conn: &Connection, diff: &Diff) -> Result<Applied, Refused> {
     // Asked before the savepoint, which begins a transaction where there is
     // none. The pragma holds to the end of a transaction.
     let was_deferred = pragma_is_on(conn, "defer_foreign_keys")?;
+    let began = conn.is_autocommit();
     conn.execute_batch(&format!("SAVEPOINT {SAVEPOINT}"))?;
     let defer = if enforced { "PRAGMA defer_foreign_keys = ON" } else { "" };
     let written = conn.execute_batch(defer).map_err(Refused::Sqlite);
@@ -609,12 +620,17 @@ pub fn apply(conn: &Connection, diff: &Diff) -> Result<Applied, Refused> {
             Err(e) => Err(Refused::Sqlite(e)),
         }
     });
-    if released.is_err() {
-        // The first undoes what was written and the second closes the
-        // savepoint, and with it a transaction this call began.
-        conn.execute_batch(&format!("ROLLBACK TO {SAVEPOINT}; RELEASE {SAVEPOINT}"))?;
-        if enforced && !was_deferred && !conn.is_autocommit() {
-            conn.execute_batch("PRAGMA defer_foreign_keys = OFF")?;
+    if released.is_err() && !conn.is_autocommit() {
+        if began {
+            // The transaction is this call's, and it ends here whatever
+            // stopped it: a commit that another connection's lock refused
+            // leaves a savepoint that cannot be released either.
+            conn.execute_batch("ROLLBACK")?;
+        } else {
+            conn.execute_batch(&format!("ROLLBACK TO {SAVEPOINT}; RELEASE {SAVEPOINT}"))?;
+            if enforced && !was_deferred {
+                conn.execute_batch("PRAGMA defer_foreign_keys = OFF")?;
+            }
         }
     }
     released
