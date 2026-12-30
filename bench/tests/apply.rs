@@ -526,3 +526,35 @@ fn two_branches_that_gave_one_rowid_to_two_rows_are_told_apart_from_none() -> Re
     assert!(matches!(&why, Refused::Present { table, .. } if table == "log"), "{why}");
     Ok(())
 }
+
+#[test]
+fn a_commit_that_another_connection_locks_out_leaves_no_transaction_open() -> Result<(), Error> {
+    let [base, a, _] = forked(SMALL, "UPDATE a SET v = 0 WHERE id = 1", "")?;
+    let diff = base.diff(&a)?;
+    let disk = OnDisk::new(&base)?;
+    let before = dump(&disk.conn)?;
+    // A reader in a transaction keeps a writer from its commit.
+    let reader = Connection::open(&disk.path)?;
+    reader.execute_batch("BEGIN; SELECT count(*) FROM a")?;
+    let why = apply(&disk.conn, &diff).expect_err("applied");
+    assert!(matches!(&why, Refused::Sqlite(e) if e.to_string().contains("locked")), "{why}");
+    assert!(disk.conn.is_autocommit(), "the call left its transaction open");
+    assert_eq!(dump(&reader)?, before);
+    reader.execute_batch("COMMIT")?;
+    reader.execute_batch("UPDATE extra SET x = 1")?;
+    apply(&disk.conn, &diff).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(dump(&disk.conn)?, a.read(dump)?);
+    Ok(())
+}
+
+#[test]
+fn a_count_for_a_table_the_target_dropped_is_not_written() -> Result<(), Error> {
+    let schema = "CREATE TABLE c(id INTEGER PRIMARY KEY AUTOINCREMENT, v);
+                  CREATE TABLE d(id INTEGER PRIMARY KEY AUTOINCREMENT, v);";
+    let ours = "INSERT INTO c(v) VALUES (1), (2); DELETE FROM c; INSERT INTO d(v) VALUES (1); DELETE FROM d";
+    let [base, a, b] = forked(schema, ours, "DROP TABLE c")?;
+    let disk = OnDisk::new(&b)?;
+    apply(&disk.conn, &base.diff(&a)?).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(dump(&disk.conn)?["sqlite_sequence"], [r#"[Text("d"), Integer(1)]"#]);
+    Ok(())
+}
