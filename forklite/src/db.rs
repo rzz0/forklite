@@ -279,10 +279,6 @@ const HOOK_MOVED_TEMP: &str = "`Options::on_connect` changed `temp_store`, and w
     `Options::quota_pages` a pooled connection keeps what is temporary in files, where it is \
     counted";
 
-/// What `OpenTransaction::commit` says of a transaction that has ended.
-const TRANSACTION_ENDED: &str =
-    "the transaction has ended: it was committed or rolled back before this call";
-
 const ROLLED_BACK: &str =
     "the transaction was rolled back during the call, so nothing of the call is kept";
 
@@ -2026,10 +2022,27 @@ impl Snapshot {
     /// same rule holds: no change to connection settings. A transaction that
     /// is rolled back is treated as there too.
     ///
-    /// Not part of the stable API. Prefer [`Snapshot::apply`]: a transaction
-    /// that was handed out keeps a connection out of the pool for as long
-    /// as it is open.
-    #[doc(hidden)]
+    /// Prefer [`Snapshot::apply`]: a transaction that was handed out keeps a
+    /// connection out of the pool for as long as it is open.
+    ///
+    /// ```
+    /// use forklite::{Db, Options};
+    ///
+    /// let db = Db::new(Options::default())?;
+    /// let tx = db.head().begin()?;
+    /// tx.conn().execute_batch("CREATE TABLE t(v); INSERT INTO t VALUES (1), (2);")?;
+    /// // Nothing is in a snapshot before the commit.
+    /// let next = tx.commit()?;
+    ///
+    /// let abandoned = next.begin()?;
+    /// abandoned.conn().execute("DELETE FROM t", [])?;
+    /// abandoned.rollback();
+    /// let rows = |c: &rusqlite::Connection| {
+    ///     c.query_row("SELECT count(*) FROM t", [], |row| row.get::<_, i64>(0))
+    /// };
+    /// assert_eq!(next.read(rows)?, 2);
+    /// # Ok::<(), forklite::Error>(())
+    /// ```
     pub fn begin(&self) -> Result<OpenTransaction, Error> {
         let lease = self.shared.checkout(self)?;
         let begun = {
@@ -2675,11 +2688,21 @@ fn write_pieces(table: &PageTable, out: &mut impl Write) -> io::Result<()> {
 /// its connection went through the check every pooled connection goes
 /// through before it is used again.
 ///
-/// Not part of the stable API.
-#[doc(hidden)]
+/// Both take the transaction, so one that has ended cannot be used:
+///
+/// ```compile_fail,E0382
+/// use forklite::{Db, Options};
+///
+/// let db = Db::new(Options::default())?;
+/// let tx = db.head().begin()?;
+/// # let mut tx = tx; // so that the move is the one thing wrong here
+/// tx.commit()?;
+/// tx.commit()?;
+/// # Ok::<(), forklite::Error>(())
+/// ```
 pub struct OpenTransaction {
-    /// The connection the transaction is open on, until the transaction
-    /// ends.
+    /// The connection the transaction is open on. It is there until the
+    /// transaction is committed or dropped, and both end the value.
     lease: Option<Lease>,
     /// The schema id of the snapshot the transaction began on.
     base: SchemaId,
@@ -2687,29 +2710,33 @@ pub struct OpenTransaction {
 }
 
 impl OpenTransaction {
-    /// The connection the transaction is open on, or `None` once the
-    /// transaction has ended.
-    pub fn conn(&self) -> Option<&Connection> {
-        self.lease.as_ref().map(|lease| &lease.conn)
+    fn lease(&self) -> &Lease {
+        match &self.lease {
+            Some(lease) => lease,
+            None => unreachable!("only `commit` and `drop` take it, and nothing is called after"),
+        }
+    }
+
+    /// The connection the transaction is open on. SQL that ends the
+    /// transaction, `COMMIT` for one, leaves nothing for
+    /// [`OpenTransaction::commit`], which then fails.
+    pub fn conn(&self) -> &Connection {
+        &self.lease().conn
     }
 
     /// Whether the transaction was rolled back once a statement that writes
     /// had begun in it, for one that failed or by a `ROLLBACK`, so that a
     /// commit can only fail.
     pub fn was_rolled_back(&self) -> bool {
-        self.lease.as_ref().is_some_and(|lease| lease.lost_writes(self.shared.opts.policy))
+        self.lease().lost_writes(self.shared.opts.policy)
     }
 
     /// Commits, and returns what the copy holds as a snapshot. The
     /// transaction has ended whatever the answer, and nothing is kept when
-    /// the answer is an error. Committing a transaction that has ended is
-    /// an error.
-    pub fn commit(&mut self) -> Result<Snapshot, Error> {
+    /// the answer is an error.
+    pub fn commit(mut self) -> Result<Snapshot, Error> {
         let Some(mut lease) = self.lease.take() else {
-            return Err(Error::Sqlite(rusqlite::Error::SqliteFailure(
-                ffi::Error::new(ffi::SQLITE_MISUSE),
-                Some(TRANSACTION_ENDED.to_owned()),
-            )));
+            unreachable!("only this call and `drop` take it, and each comes once")
         };
         let committed = {
             let _probe = probe::span(Phase::Commit);
@@ -2724,24 +2751,21 @@ impl OpenTransaction {
         outcome
     }
 
-    /// Rolls back and keeps nothing. Does nothing to a transaction that
-    /// has ended.
-    pub fn rollback(&mut self) {
+    /// Rolls back and keeps nothing, as dropping the transaction does.
+    pub fn rollback(self) {}
+}
+
+impl Drop for OpenTransaction {
+    fn drop(&mut self) {
         if let Some(lease) = self.lease.take() {
             self.shared.release(lease);
         }
     }
 }
 
-impl Drop for OpenTransaction {
-    fn drop(&mut self) {
-        self.rollback();
-    }
-}
-
 impl fmt::Debug for OpenTransaction {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("OpenTransaction").field("open", &self.lease.is_some()).finish()
+        f.debug_struct("OpenTransaction").finish_non_exhaustive()
     }
 }
 

@@ -630,7 +630,7 @@ serve. Three things make that safe.
 
 `Snapshot::begin` takes a connection from the same pool for a caller that
 cannot put its work in a closure, and hands out the transaction it opened
-on it. It is hidden from the documentation and not part of the stable API.
+on it.
 The connection comes back when the transaction is committed, rolled back or
 dropped, through the same check as after `apply`.
 

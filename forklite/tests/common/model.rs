@@ -362,9 +362,7 @@ impl Model {
     /// inside a transaction where its twin is.
     fn verify_tx(&self, i: usize) -> Check {
         let pending = &self.txs[i];
-        let Some(conn) = pending.tx.conn() else {
-            return Err(format!("transaction {i} has no connection and was never ended"));
-        };
+        let conn = pending.tx.conn();
         ensure!(
             conn.is_autocommit() == pending.twin.is_autocommit(),
             "transaction {i}: autocommit is {}, the opposite in the model",
@@ -722,9 +720,7 @@ impl Model {
                 let tx = ok(self.versions[at].snapshot.begin(), "begin")?;
                 let twin = deep_copy(&self.versions[at].twin);
                 twin.execute_batch("BEGIN").unwrap();
-                let Some(conn) = tx.conn() else {
-                    return Err("begin handed out a transaction that has ended".to_owned());
-                };
+                let conn = tx.conn();
                 // The copy is new to the caller, whoever used the
                 // connection before.
                 let entry = ok(Entry::of(conn), "a look at the connection of a transaction")?;
@@ -736,9 +732,7 @@ impl Model {
             Op::TxRun { tx, seed, ddl, inside } => {
                 let Some(i) = self.open_tx(tx) else { return Ok(()) };
                 let pending = &self.txs[i];
-                let Some(conn) = pending.tx.conn() else {
-                    return Err(format!("transaction {i} has no connection and was never ended"));
-                };
+                let conn = pending.tx.conn();
                 let mut work = work(seed, ddl);
                 match inside {
                     Inside::Nothing => {}
@@ -757,16 +751,11 @@ impl Model {
             }
             Op::TxCommit { tx } => {
                 let Some(i) = self.open_tx(tx) else { return Ok(()) };
-                let mut pending = self.txs.remove(i);
+                let pending = self.txs.remove(i);
                 // Stock SQLite refuses when the scripts ended the
                 // transaction themselves, and then nothing is to be kept.
                 let model = pending.twin.execute_batch("COMMIT");
                 let ours = pending.tx.commit();
-                ensure!(pending.tx.conn().is_none(), "a transaction is still open after commit");
-                ensure!(
-                    matches!(pending.tx.commit(), Err(Error::Sqlite(_))),
-                    "a transaction that had ended was committed"
-                );
                 match (ours, model) {
                     (Ok(snapshot), Ok(())) => self.add(snapshot, deep_copy(&pending.twin)),
                     (Err(Error::Sqlite(_)), Err(_)) => Ok(()),
@@ -778,17 +767,9 @@ impl Model {
             }
             Op::TxAbandon { tx, rollback } => {
                 let Some(i) = self.open_tx(tx) else { return Ok(()) };
-                let mut pending = self.txs.remove(i);
+                let pending = self.txs.remove(i);
                 if rollback {
                     pending.tx.rollback();
-                    ensure!(
-                        pending.tx.conn().is_none(),
-                        "a transaction is still open after rollback"
-                    );
-                    ensure!(
-                        matches!(pending.tx.commit(), Err(Error::Sqlite(_))),
-                        "a transaction that was rolled back was committed"
-                    );
                 }
                 // What it wrote is in no snapshot: the checks that follow
                 // every operation compare each one with its twin.
@@ -805,9 +786,7 @@ impl Model {
                 }
                 // Both are open before either changes anything.
                 for (tx, twin, change) in &open {
-                    let Some(conn) = tx.conn() else {
-                        return Err("begin handed out a transaction that has ended".to_owned());
-                    };
+                    let conn = tx.conn();
                     let (ours, model) =
                         (conn.execute_batch(change).is_ok(), twin.execute_batch(change).is_ok());
                     ensure!(
@@ -816,7 +795,7 @@ impl Model {
                     );
                 }
                 let first = self.versions.len();
-                for (mut tx, twin, _) in open {
+                for (tx, twin, _) in open {
                     let snapshot = ok(tx.commit(), "commit")?;
                     twin.execute_batch("COMMIT").unwrap();
                     self.add(snapshot, twin)?;

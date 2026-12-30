@@ -523,12 +523,12 @@ fn the_library_opens_and_ends_its_transaction_under_every_preset() {
         assert_eq!(same.read(count).unwrap(), 2, "{policy:?}");
 
         // And so does a transaction that is handed out, committed or not.
-        let mut open = base.begin().unwrap();
-        let wrote = open.conn().unwrap().execute("DELETE FROM t WHERE id = 1", []);
+        let open = base.begin().unwrap();
+        let wrote = open.conn().execute("DELETE FROM t WHERE id = 1", []);
         assert_eq!(wrote.is_ok(), writes, "{policy:?}: {wrote:?}");
         let next = open.commit().unwrap();
         assert_eq!(next.read(count).unwrap(), if writes { 1 } else { 2 }, "{policy:?}");
-        let mut open = base.begin().unwrap();
+        let open = base.begin().unwrap();
         open.rollback();
         drop(base.begin().unwrap());
         assert_eq!(base.read(count).unwrap(), 2, "{policy:?}");
@@ -552,9 +552,9 @@ fn a_statement_cannot_end_the_transaction_it_runs_in() {
             .unwrap();
         assert_eq!(next.read(count).unwrap(), 2);
 
-        let mut open = base.begin().unwrap();
+        let open = base.begin().unwrap();
         for sql in ENDS {
-            let conn = open.conn().unwrap();
+            let conn = open.conn();
             let said = conn.execute_batch(sql).map_err(Error::Sqlite);
             assert!(said.as_ref().is_err_and(is_refusal), "{policy:?}: `{sql}`: {said:?}");
             assert!(!conn.is_autocommit(), "{policy:?}: `{sql}` ended the transaction");
@@ -565,8 +565,8 @@ fn a_statement_cannot_end_the_transaction_it_runs_in() {
     // refusals above are the policy's.
     let trusted = fixture(Options::default());
     let open = trusted.begin().unwrap();
-    open.conn().unwrap().execute_batch("COMMIT").unwrap();
-    assert!(open.conn().unwrap().is_autocommit());
+    open.conn().execute_batch("COMMIT").unwrap();
+    assert!(open.conn().is_autocommit());
 }
 
 #[test]
@@ -586,8 +586,8 @@ fn the_pool_stays_warm_under_a_policy() {
             assert!(head.apply(|tx| tx.execute_batch("ATTACH ':memory:' AS other")).is_err());
             assert!(head.apply(|tx| tx.execute_batch("SELECT * FROM missing")).is_err());
             drop(head.begin().unwrap());
-            let mut open = head.begin().unwrap();
-            let _ = open.conn().unwrap().execute("INSERT INTO t(v) VALUES ('p')", []);
+            let open = head.begin().unwrap();
+            let _ = open.conn().execute("INSERT INTO t(v) VALUES ('p')", []);
             head = open.commit().unwrap();
             calls += 6;
             // The schema changes under the widest preset, and the
@@ -801,19 +801,19 @@ fn a_statement_keeps_what_its_call_keeps_and_nothing_else() {
             unchanged(&format!("an apply of `{sql}`"), same_schema);
 
             for end in ["commit", "rollback", "drop"] {
-                let mut open = base.begin().unwrap();
+                let open = base.begin().unwrap();
                 let expected = copy_of(&twin);
                 // The statement in between may have dropped the table this
                 // one writes to. Then both fail.
                 let both = |more: &str| {
-                    let here = open.conn().unwrap().execute_batch(more).is_ok();
+                    let here = open.conn().execute_batch(more).is_ok();
                     let there = expected.execute_batch(more).is_ok();
                     assert_eq!(here, there, "{policy:?}: `{more}` with `{sql}`");
                 };
                 if writes {
                     both(BEFORE);
                 }
-                match open.conn().unwrap().execute_batch(sql) {
+                match open.conn().execute_batch(sql) {
                     Ok(()) => {
                         assert!(allowed, "{policy:?}: `{sql}` ran in a transaction");
                         expected.execute_batch(sql).unwrap();
@@ -823,7 +823,7 @@ fn a_statement_keeps_what_its_call_keeps_and_nothing_else() {
                         refused("in a transaction", sql, &Error::Sqlite(why));
                     }
                 }
-                assert!(!open.conn().unwrap().is_autocommit(), "{policy:?}: `{sql}` ended it");
+                assert!(!open.conn().is_autocommit(), "{policy:?}: `{sql}` ended it");
                 if writes {
                     both(AFTER);
                 }
@@ -929,19 +929,19 @@ fn a_statement_that_never_ends_stops_within_its_budget() {
         // from the moment it was handed out, and commits what it wrote
         // before the time was up: the commit is the library's.
         let handed_out = Instant::now();
-        let mut open = base.begin().unwrap();
+        let open = base.begin().unwrap();
         if writes {
-            open.conn().unwrap().execute("DELETE FROM t WHERE id = 1", []).unwrap();
+            open.conn().execute("DELETE FROM t WHERE id = 1", []).unwrap();
         }
         stopped_since(handed_out, "begin", || {
-            open.conn().unwrap().execute_batch(ENDLESS).map_err(Error::Sqlite)
+            open.conn().execute_batch(ENDLESS).map_err(Error::Sqlite)
         });
         let kept = open.commit().unwrap();
         assert_eq!(kept.read(count).unwrap(), if writes { 1 } else { 2 }, "{policy:?}");
         let handed_out = Instant::now();
         let open = base.begin().unwrap();
         stopped_since(handed_out, "begin, abandoned", || {
-            open.conn().unwrap().execute_batch(endless).map_err(Error::Sqlite)
+            open.conn().execute_batch(endless).map_err(Error::Sqlite)
         });
         drop(open);
 
@@ -973,8 +973,8 @@ fn the_statements_of_the_library_are_not_held_to_the_deadline() {
     for round in 0..2_000 {
         assert_eq!(head.read(count).unwrap(), 2 + round);
         let (_, next) = head.apply(|tx| tx.execute("INSERT INTO t(v) VALUES ('d')", [])).unwrap();
-        let mut open = next.begin().unwrap();
-        open.conn().unwrap().execute("DELETE FROM t WHERE id = 1", []).unwrap();
+        let open = next.begin().unwrap();
+        open.conn().execute("DELETE FROM t WHERE id = 1", []).unwrap();
         open.rollback();
         head = next;
     }
@@ -1455,7 +1455,7 @@ fn in_every_call(snapshot: &Snapshot, sql: &str) -> Vec<Result<(), Error>> {
         said.push(snapshot.apply(|tx| run(tx)).map(|((), _)| ()));
         let (one, two) = (snapshot.begin().unwrap(), snapshot.begin().unwrap());
         for open in [&one, &two] {
-            said.push(run(open.conn().unwrap()).map_err(Error::Sqlite));
+            said.push(run(open.conn()).map_err(Error::Sqlite));
         }
     }
     said

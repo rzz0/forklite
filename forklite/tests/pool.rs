@@ -712,8 +712,8 @@ fn with_a_virtual_table_a_connection_follows_one_line_of_versions() -> Result<()
     let mut last = base.clone();
     for _ in 0..5 {
         last = after(&last, "INSERT INTO ft VALUES ('ant', '');")?;
-        let mut tx = last.begin()?;
-        tx.conn().unwrap().execute_batch("DELETE FROM ft WHERE title = 'ant';")?;
+        let tx = last.begin()?;
+        tx.conn().execute_batch("DELETE FROM ft WHERE title = 'ant';")?;
         last = tx.commit()?;
         assert!(last.apply(|tx| tx.execute_batch("DELETE FROM ft; SELECT * FROM none")).is_err());
         assert_eq!(last.read(|c| text(c, CHECK))?, "ok");
@@ -846,15 +846,15 @@ fn siblings_with_virtual_tables_answer_as_on_connections_of_their_own() -> Resul
 /// The value of the row `id`, read on the connection of a transaction that
 /// is open.
 fn seen_inside(tx: &OpenTransaction, id: i64) -> i64 {
-    let conn = tx.conn().expect("the transaction is open");
+    let conn = tx.conn();
     conn.query_row("SELECT v FROM t WHERE id = ?1", [id], |r| r.get(0)).unwrap()
 }
 
 #[test]
 fn a_transaction_that_is_handed_out_commits_to_a_new_snapshot() -> Result<(), Error> {
     let (db, base) = db_with_pool(1)?;
-    let mut tx = base.begin()?;
-    let conn = tx.conn().expect("a transaction that was just begun is open");
+    let tx = base.begin()?;
+    let conn = tx.conn();
     assert!(!conn.is_autocommit());
     conn.execute("UPDATE t SET v = v + 5 WHERE id = 1", [])?;
     assert_eq!(seen_inside(&tx, 1), 15);
@@ -868,13 +868,6 @@ fn a_transaction_that_is_handed_out_commits_to_a_new_snapshot() -> Result<(), Er
     assert_eq!(sum(&base)?, 60);
     assert!(!next.ptr_eq(&base));
 
-    // It has ended: no connection, and nothing more to commit.
-    assert!(tx.conn().is_none());
-    let Err(again) = tx.commit() else { panic!("a transaction was committed twice") };
-    assert!(again.to_string().contains("the transaction has ended"), "{again}");
-    tx.rollback();
-    drop(tx);
-    assert_eq!(sum(&next)?, 65);
     Ok(())
 }
 
@@ -883,14 +876,13 @@ fn a_transaction_that_is_abandoned_keeps_nothing_and_returns_its_connection() ->
     let (db, base) = db_with_pool(1)?;
     assert_eq!(pool_counts(&db), (1, 0, 0));
     for n in 0..10 {
-        let mut tx = base.begin()?;
-        tx.conn().expect("open").execute("UPDATE t SET v = -1", [])?;
+        let tx = base.begin()?;
+        tx.conn().execute("UPDATE t SET v = -1", [])?;
         assert_eq!(seen_inside(&tx, 2), -1);
         if n % 2 == 0 {
             drop(tx);
         } else {
             tx.rollback();
-            assert!(tx.conn().is_none());
         }
         // The connection is back, and it was rolled back, not closed.
         assert_eq!(db.stats().pooled_connections, 1);
@@ -906,7 +898,7 @@ fn a_transaction_begins_on_a_connection_that_tells_nothing_of_its_last_user() ->
     let (db, base) = db_with_pool(1)?;
     base.apply(|tx| tx.execute("INSERT INTO t VALUES (99, 0)", []))?;
     let tx = base.begin()?;
-    let conn = tx.conn().expect("open");
+    let conn = tx.conn();
     assert_eq!(conn.last_insert_rowid(), 0);
     assert_eq!(seen_inside(&tx, 1), 10);
     // It is the connection that made the insert.
@@ -920,8 +912,8 @@ fn a_transaction_that_leaves_its_connection_unfit_costs_a_connection() -> Result
 
     // A temporary table lives in the connection, which is closed after the
     // commit that kept the table.
-    let mut tx = base.begin()?;
-    tx.conn().expect("open").execute_batch(
+    let tx = base.begin()?;
+    tx.conn().execute_batch(
         "CREATE TEMP TABLE scratch(x); INSERT INTO scratch VALUES (1); UPDATE t SET v = v + 1;",
     )?;
     let next = tx.commit()?;
@@ -933,7 +925,7 @@ fn a_transaction_that_leaves_its_connection_unfit_costs_a_connection() -> Result
     // A transaction that is abandoned takes its temporary table with it,
     // because the rollback undoes that too, and the connection is kept.
     let tx = base.begin()?;
-    tx.conn().expect("open").execute_batch("CREATE TEMP TABLE scratch(x)")?;
+    tx.conn().execute_batch("CREATE TEMP TABLE scratch(x)")?;
     drop(tx);
     assert_eq!(pool_counts(&db), (2, 3, 1));
     assert!(base.read(|c| c.prepare("SELECT * FROM scratch").map(|_| ())).is_err());
@@ -942,7 +934,7 @@ fn a_transaction_that_leaves_its_connection_unfit_costs_a_connection() -> Result
     // One made after the caller ended the transaction itself stays, and
     // the connection goes.
     let tx = base.begin()?;
-    tx.conn().expect("open").execute_batch("ROLLBACK; CREATE TEMP TABLE scratch(x);")?;
+    tx.conn().execute_batch("ROLLBACK; CREATE TEMP TABLE scratch(x);")?;
     drop(tx);
     assert_eq!(pool_counts(&db), (2, 5, 2));
     assert_eq!(sum(&base)?, 60);
@@ -953,10 +945,9 @@ fn a_transaction_that_leaves_its_connection_unfit_costs_a_connection() -> Result
 #[test]
 fn a_transaction_the_caller_ended_itself_commits_nothing() -> Result<(), Error> {
     let (db, base) = db_with_pool(1)?;
-    let mut tx = base.begin()?;
-    tx.conn().expect("open").execute_batch("UPDATE t SET v = 0; COMMIT; UPDATE t SET v = 1;")?;
+    let tx = base.begin()?;
+    tx.conn().execute_batch("UPDATE t SET v = 0; COMMIT; UPDATE t SET v = 1;")?;
     assert!(matches!(tx.commit(), Err(Error::Sqlite(_))));
-    assert!(tx.conn().is_none());
     assert_eq!(sum(&base)?, 60);
     // Nothing the caller did made the connection unfit: the transaction
     // and the read after it both used the one connection there is.
@@ -985,18 +976,17 @@ fn a_commit_that_sqlite_refuses_keeps_nothing_and_the_connection() -> Result<(),
 
     // The constraint is checked at the commit, which fails and leaves the
     // transaction open in SQLite.
-    let mut tx = base.begin()?;
-    tx.conn().expect("open").execute("INSERT INTO child VALUES (1, 999)", [])?;
+    let tx = base.begin()?;
+    tx.conn().execute("INSERT INTO child VALUES (1, 999)", [])?;
     let Err(refused) = tx.commit() else { panic!("a row without its parent was committed") };
     assert!(refused.to_string().contains("FOREIGN KEY"), "{refused}");
-    assert!(tx.conn().is_none());
     assert_eq!(children(&base)?, 0);
     // The transaction was rolled back, so the connection was kept.
     assert_eq!(pool_counts(&db), (1, 2, 0));
 
     // The same connection commits the next transaction.
-    let mut tx = base.begin()?;
-    tx.conn().expect("open").execute("INSERT INTO child VALUES (1, 1)", [])?;
+    let tx = base.begin()?;
+    tx.conn().execute("INSERT INTO child VALUES (1, 1)", [])?;
     let next = tx.commit()?;
     assert_eq!(children(&next)?, 1);
     assert_eq!(children(&base)?, 0);
@@ -1006,8 +996,8 @@ fn a_commit_that_sqlite_refuses_keeps_nothing_and_the_connection() -> Result<(),
 #[test]
 fn a_schema_changed_in_a_transaction_reaches_only_its_own_branch() -> Result<(), Error> {
     let (db, base) = db_with_pool(2)?;
-    let mut tx = base.begin()?;
-    tx.conn().expect("open").execute_batch(
+    let tx = base.begin()?;
+    tx.conn().execute_batch(
         "CREATE TABLE added(a); INSERT INTO added VALUES (7); ALTER TABLE t ADD COLUMN w;",
     )?;
     let altered = tx.commit()?;
@@ -1022,7 +1012,7 @@ fn a_schema_changed_in_a_transaction_reaches_only_its_own_branch() -> Result<(),
     // The same change, abandoned: the connection has parsed a schema that
     // no snapshot has, and must not serve the base with it.
     let tx = base.begin()?;
-    tx.conn().expect("open").execute_batch("CREATE TABLE never(a)")?;
+    tx.conn().execute_batch("CREATE TABLE never(a)")?;
     drop(tx);
     for _ in 0..3 {
         assert!(base.read(|c| c.prepare("SELECT * FROM never").map(|_| ())).is_err());
@@ -1035,10 +1025,10 @@ fn a_schema_changed_in_a_transaction_reaches_only_its_own_branch() -> Result<(),
 #[test]
 fn transactions_open_at_once_do_not_see_each_other() -> Result<(), Error> {
     let (db, base) = db_with_pool(2)?;
-    let mut first = base.begin()?;
-    let mut second = base.begin()?;
-    first.conn().expect("open").execute("UPDATE t SET v = 100 WHERE id = 1", [])?;
-    second.conn().expect("open").execute("UPDATE t SET v = 200 WHERE id = 1", [])?;
+    let first = base.begin()?;
+    let second = base.begin()?;
+    first.conn().execute("UPDATE t SET v = 100 WHERE id = 1", [])?;
+    second.conn().execute("UPDATE t SET v = 200 WHERE id = 1", [])?;
     assert_eq!(seen_inside(&first, 1), 100);
     assert_eq!(seen_inside(&second, 1), 200);
     let (a, b) = (first.commit()?, second.commit()?);
@@ -1046,9 +1036,9 @@ fn transactions_open_at_once_do_not_see_each_other() -> Result<(), Error> {
     assert_eq!(db.stats().pooled_connections, 2);
 
     // A transaction outlives the snapshot it began on and the database.
-    let mut tx = a.begin()?;
+    let tx = a.begin()?;
     drop((db, base, a, b));
-    tx.conn().expect("open").execute("UPDATE t SET v = v + 1 WHERE id = 1", [])?;
+    tx.conn().execute("UPDATE t SET v = v + 1 WHERE id = 1", [])?;
     assert_eq!(sum(&tx.commit()?)?, 151);
     Ok(())
 }
@@ -1106,8 +1096,8 @@ fn keeps_nothing(base: &Snapshot, fails: &str, after: &[&str], says: &str) {
         goes_on(tx, fails, after);
         Ok(())
     });
-    let mut open = base.begin().unwrap();
-    goes_on(open.conn().unwrap(), fails, after);
+    let open = base.begin().unwrap();
+    goes_on(open.conn(), fails, after);
     for made in [applied.map(|((), made)| made), open.commit()] {
         match made {
             Ok(made) => panic!("{what}: committed {}", ones(&made)),
@@ -1220,8 +1210,8 @@ fn a_transaction_the_caller_committed_or_kept_is_no_rollback() {
             run(tx);
             Ok(())
         });
-        let mut open = base.begin().unwrap();
-        run(open.conn().unwrap());
+        let open = base.begin().unwrap();
+        run(open.conn());
         for made in [applied.map(|((), made)| made), open.commit()] {
             let made = made.unwrap_or_else(|e| panic!("{script:?}: {e}"));
             assert_eq!(ones(&made), "1,2", "{script:?}");

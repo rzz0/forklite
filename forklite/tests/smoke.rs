@@ -1634,8 +1634,8 @@ fn an_image_that_ends_inside_its_last_page_is_whole_after_a_write() -> Result<()
                     if expected.is_err() {
                         continue;
                     }
-                    let mut begun = base.begin()?;
-                    begun.conn().expect("it is open").execute_batch(sql)?;
+                    let begun = base.begin()?;
+                    begun.conn().execute_batch(sql)?;
                     let from_fork = fork.snapshot()?;
                     assert!(from_fork.ptr_eq(&fork.snapshot()?), "{what}: {sql}: two versions");
                     let made =
@@ -2048,8 +2048,8 @@ fn a_call_that_leaves_what_nothing_could_open_gives_no_snapshot() -> Result<(), 
         let db = Db::new(opts)?;
         let base = db.head();
         assert!(no_snapshot(base.apply(|tx| tx.execute_batch(sql))).contains(says));
-        let mut transaction = base.begin()?;
-        transaction.conn().expect("it is open").execute_batch(sql)?;
+        let transaction = base.begin()?;
+        transaction.conn().execute_batch(sql)?;
         assert!(no_snapshot(transaction.commit()).contains(says));
 
         // The calls after it have the version they ask for.
@@ -2117,8 +2117,8 @@ fn a_commit_a_quota_refused_without_a_journal_gives_no_snapshot() -> Result<(), 
                 conn.execute_batch("BEGIN")?;
                 Ok(kept)
             };
-            let mut transaction = base.begin()?;
-            let kept = write(transaction.conn().expect("it is open"))?;
+            let transaction = base.begin()?;
+            let kept = write(transaction.conn())?;
             let what = format!("pages of {page_size}, quota of {quota}, {} bytes", image.len());
             for made in [transaction.commit(), base.apply(|tx| write(tx)).map(|(_, made)| made)] {
                 if kept {
@@ -2191,8 +2191,8 @@ fn a_wrong_count_that_a_savepoint_brought_back_gives_no_snapshot() -> Result<(),
         let ((), after) = base.apply(|tx| tx.execute_batch(&put_right))?;
         assert_eq!(after.read(sum_v)?, 7, "{what}");
         after.read(integrity_ok)?;
-        let mut transaction = base.begin()?;
-        transaction.conn().expect("it is open").execute_batch(&ended)?;
+        let transaction = base.begin()?;
+        transaction.conn().execute_batch(&ended)?;
         assert!(no_snapshot(transaction.commit()).contains("more pages than it has"), "{what}");
 
         // The connection of a `read` can do that to its own copy alone.

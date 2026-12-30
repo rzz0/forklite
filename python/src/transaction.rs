@@ -81,7 +81,7 @@ impl Transaction {
                 State::Lost => return Err(Fail::Closed(LOST)),
                 State::Committed(_) | State::RolledBack => return Err(Fail::Closed(ENDED)),
             };
-            let conn = tx.conn().ok_or(Fail::Closed(ENDED))?;
+            let conn = tx.conn();
             given.store(true, Ordering::Relaxed);
             let done = work(conn);
             // SQLite can roll back the transaction for a statement that fails.
@@ -117,7 +117,7 @@ impl State {
         if !matches!(self, State::Open(_)) {
             return Err(Fail::Closed(ENDED));
         }
-        let State::Open(mut tx) = std::mem::replace(self, State::RolledBack) else {
+        let State::Open(tx) = std::mem::replace(self, State::RolledBack) else {
             return Err(Fail::Closed(ENDED));
         };
         if commit {
