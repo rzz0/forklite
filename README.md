@@ -28,13 +28,14 @@ in the [changelog](https://github.com/rzz0/forklite/blob/main/CHANGELOG.md).
 
 ## What is released, and what is not
 
-This page describes three things that are not equally ready, and says which
+This page describes four things that are not equally ready, and says which
 one it is talking about.
 
 | | Where it is | What it is |
 |---|---|---|
 | **Released** | `forklite` 0.2.0 on crates.io | `Db`, `Snapshot` and `Fork`; `apply`, `read`, `fork`, `promote`, `compare_and_promote`; import and export of a database image. Everything on this page is about this, unless it says otherwise. 0.2.0 has changes that break code written for 0.1, and [CHANGELOG.md](https://github.com/rzz0/forklite/blob/main/CHANGELOG.md) lists them |
-| **Experimental** | In the crate 0.2.0, hidden from the documentation and not part of the stable API | Transactions that are handed out (`Snapshot::begin`), a row-by-row comparison of two snapshots (`Snapshot::diff`), its counts, its first rows and what it covers (`Snapshot::diff_summary`, `Snapshot::diff_preview`, `Snapshot::diff_coverage`), the exact length of a snapshot in bytes and the page size SQLite gave it (`Snapshot::size_bytes`, `Snapshot::sqlite_page_size`), and three options that hold SQL the program did not write: a policy, a deadline and a page quota. They change without notice |
+| **In the next release** | On `main`. In 0.2.0 it is there, hidden from the documentation and not part of the stable API | The exact length of a snapshot in bytes and the page size SQLite gave it (`Snapshot::size_bytes`, `Snapshot::sqlite_page_size`), and how many pages one snapshot does not share with another (`Snapshot::pages_not_shared_with`) |
+| **Experimental** | In the crate 0.2.0, hidden from the documentation and not part of the stable API | Transactions that are handed out (`Snapshot::begin`), a row-by-row comparison of two snapshots (`Snapshot::diff`), its counts, its first rows and what it covers (`Snapshot::diff_summary`, `Snapshot::diff_preview`, `Snapshot::diff_coverage`), and three options that hold SQL the program did not write: a policy, a deadline and a page quota. They change without notice |
 | **Released, alpha** | `forklite` 0.2.0 on PyPI, [python/](https://github.com/rzz0/forklite/blob/main/python/README.md) | A Python package over the same engine, with episodes for evaluating a program that writes SQL, a plugin for pytest and checks of what a test changed. Its names may still change in any 0.x version |
 
 ## What it is for

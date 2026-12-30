@@ -2387,7 +2387,7 @@ impl Snapshot {
     /// exactly where [`Snapshot::ptr_eq`] is true of the snapshots they were
     /// made of, and that stays so when those are gone. O(1).
     ///
-    /// Not part of the stable API.
+    /// For the Python package. Not part of the stable API.
     #[doc(hidden)]
     pub fn mark(&self) -> page_table::VersionMark {
         self.table.mark()
@@ -2409,8 +2409,20 @@ impl Snapshot {
     /// SQLite goes by. What counts here is the bytes there are. A snapshot of
     /// what was written to an image is a number of whole pages.
     ///
-    /// Not part of the stable API.
-    #[doc(hidden)]
+    /// ```
+    /// use forklite::{Db, Options};
+    ///
+    /// let empty = Db::new(Options::default())?.head();
+    /// assert_eq!((empty.size_bytes(), empty.sqlite_page_size()?), (0, None));
+    ///
+    /// // A page size other than that of the library, chosen before the first write.
+    /// let fork = empty.fork()?;
+    /// fork.conn().execute_batch("PRAGMA page_size = 1024; CREATE TABLE t(v)")?;
+    /// let small = fork.into_snapshot()?;
+    /// assert_eq!(small.sqlite_page_size()?, Some(1024));
+    /// assert_eq!(small.size_bytes(), small.export_bytes().len() as u64);
+    /// # Ok::<(), forklite::Error>(())
+    /// ```
     pub fn size_bytes(&self) -> u64 {
         self.table.size()
     }
@@ -2425,9 +2437,6 @@ impl Snapshot {
     /// Fails with [`Error::InvalidImage`] when the header gives a size that
     /// is none SQLite takes, and SQLite then reads nothing from the
     /// database. A damaged image that was imported can have such a header.
-    ///
-    /// Not part of the stable API.
-    #[doc(hidden)]
     pub fn sqlite_page_size(&self) -> Result<Option<u32>, Error> {
         if self.table.size() == 0 {
             return Ok(None);
@@ -2451,8 +2460,24 @@ impl Snapshot {
     /// the bytes it had can be counted. No page is read, and the cost
     /// follows what the two do not share, not the size of the database.
     ///
-    /// Not part of the stable API.
-    #[doc(hidden)]
+    /// ```
+    /// use forklite::{Db, Options};
+    ///
+    /// let db = Db::new(Options::default())?;
+    /// let (_, base) = db.head().apply(|tx| {
+    ///     tx.execute_batch(
+    ///         "CREATE TABLE t(id INTEGER PRIMARY KEY, v);
+    ///          WITH c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 10000)
+    ///          INSERT INTO t SELECT x, 'value' FROM c;",
+    ///     )
+    /// })?;
+    /// let (_, next) = base.apply(|tx| tx.execute("UPDATE t SET v = 'other' WHERE id = 7", []))?;
+    /// assert_eq!(base.pages_not_shared_with(&base), 0);
+    /// // The branch copied the page of the row and that of the header.
+    /// assert_eq!(next.pages_not_shared_with(&base), 2);
+    /// assert!(next.page_count() > 20);
+    /// # Ok::<(), forklite::Error>(())
+    /// ```
     pub fn pages_not_shared_with(&self, other: &Snapshot) -> u64 {
         self.table.count_pages_not_shared_with(&other.table)
     }

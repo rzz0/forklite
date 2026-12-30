@@ -96,8 +96,7 @@ a database nothing was written to, and raises `InvalidImageError` when the
 header gives a size SQLite does not take, as that of a damaged file that was
 loaded can. An old file that ends inside its last page is loaded as long as it
 is, and has that page whole after the first write, with zeros for what was
-missing. The Rust crate does not count the last two as part of its stable
-API yet.
+missing.
 
 A snapshot belongs to the database it came from: it runs its SQL on that
 database's connections, under the policy, the limits, the deadline and the
