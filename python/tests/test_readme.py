@@ -1094,6 +1094,39 @@ def test_every_node_of_a_search_is_what_its_path_makes(tmp_path, swept):
     assert ast.literal_eval(shortest.split("#")[1].strip()) == broken_paths(actions, 3)[0]
 
 
+def test_the_ends_of_a_group_are_what_their_steps_make(tmp_path, swept):
+    before = alive()
+    code, names = example("a-group-of-attempts"), {}
+    kept, last = code.split("del ends")
+    exec(kept, names)
+    told = kept.rstrip().splitlines()[-1]
+    assert names["rewards"] == ast.literal_eval(told.lstrip("# "))
+    # Every end is alive, and is what the same steps make of a stock copy.
+    start, ends = names["start"], names["ends"]
+    at_the_start = dump_of(start, tmp_path / "start.db")
+    assert list(ends) == list(names["attempts"]) and len(ends) == 3
+    for name, steps in names["attempts"].items():
+        with closing(sqlite3.connect(tmp_path / "start.db")) as conn:
+            for sql in steps:
+                conn.execute(sql)
+            assert dump_of(ends[name], tmp_path / "end.db") == list(conn.iterdump()), name
+            assert conn.execute(names["wanted"]).fetchone()[0] == names["rewards"][name], name
+            conn.rollback()
+    assert dump_of(start, tmp_path / "start.db") == at_the_start
+    assert ends["nothing"].same_as(start)
+    # An end holds the pages that were written, and they go with it.
+    with_the_ends, ends = alive(), None
+    exec("del ends" + last, names)
+    assert alive() < with_the_ends
+    # A statement that fails leaves the state it was given.
+    with pytest.raises(forklite.SqliteError):
+        names["attempt"](start, ["UPDATE stock SET held = 0", "DROP TABLE nothing"])
+    assert dump_of(start, tmp_path / "start.db") == at_the_start
+    start = None
+    names.clear()
+    assert alive() == before
+
+
 def test_a_search_on_episodes_finds_the_same(tmp_path, monkeypatch, swept):
     names, nodes = {}, []
     exec(example("a-search-on-forks"), names)

@@ -1607,6 +1607,55 @@ found_too = [path for done in walks for path in done.result()]
 - **On threads** the children of one node can be made at once, each on a fork of
   its own. An episode is for one thread at a time, so each has a `branch()`.
 
+### A group of attempts at one task
+
+To train or to compare agents, several attempts are made at one task from the
+same state, each of a few steps, and the end of each gets a reward. An attempt is
+a line of snapshots, and every end can be kept until the group is scored:
+
+<!-- example: a-group-of-attempts -->
+```python
+import forklite
+
+database = forklite.Database()
+start = database.head.executescript("""
+    CREATE TABLE stock(item TEXT PRIMARY KEY, held INT, promised INT);
+    INSERT INTO stock VALUES ('bolt', 5, 8), ('nut', 9, 4), ('gear', 2, 2);
+""")
+attempts = {                              # what each agent did, a statement a step
+    "buy": ["UPDATE stock SET held = held + 3 WHERE item = 'bolt'"],
+    "cancel": ["UPDATE stock SET promised = 0", "DELETE FROM stock WHERE held > 8"],
+    "nothing": [],
+}
+wanted = """
+    SELECT count(*) = 3 AND sum(held < promised) = 0 AND sum(promised) = 14 FROM stock
+"""
+
+def attempt(state, steps):
+    for sql in steps:                     # a model would choose it, from what it reads
+        state = state.execute(sql)        # or `with state.begin() as tx:`, for several
+    return state
+
+ends = {name: attempt(start, steps) for name, steps in attempts.items()}
+rewards = {name: end.query(wanted)[0][0] for name, end in ends.items()}
+# {"buy": 1, "cancel": 0, "nothing": 0}
+del ends                                  # and the pages only they had are gone
+```
+
+- **The time of a fork does not show here.** With a model in the loop, its answers
+  are the time. What shows is memory: an end holds the pages its steps wrote, where a
+  copy holds the whole database, so every end can be there at once, to be scored
+  together, read again or gone on from.
+- **A reward read by a query is cheap**: it costs what the query costs. For one that
+  asks what else changed there is `diff`, and it costs by the size of the tables and not
+  by what the attempt did, once for each end. Where the rows that matter are known, ask
+  for those.
+- **The SQL of an agent** is held here to the policy and the limits of the database, and
+  a statement that fails raises and leaves the state it was given as it was. To have
+  also a record of what an attempt did, make each an
+  [episode](#episodes-forklite-env) of one environment.
+- **One process.** Snapshots are not shared with another process.
+
 ### Code that opens its own `sqlite3` connection
 
 Such code can start from a forklite state and be compared with it afterwards.
