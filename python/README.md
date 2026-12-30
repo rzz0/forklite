@@ -1821,6 +1821,192 @@ name = 'by_name'` for an index, and `PRAGMA foreign_key_check`, which returns a
 row for each key that leads nowhere. `PRAGMA integrity_check` runs on a `Fork`:
 every policy but `"trusted"` refuses it.
 
+## Checking a migration
+
+A migration runs on a `Fork`, so the database it started from is still there
+to be compared with, and several scripts for one change can each be tried on
+the same data. Here `price`, in dollars as a `REAL`, is to become
+`price_cents`, an `INTEGER`, and nothing else is to change:
+
+<!-- example: migration -->
+```python
+import forklite
+from sqlite3 import (
+    SQLITE_CONSTRAINT_CHECK,
+    SQLITE_CONSTRAINT_FOREIGNKEY,
+    SQLITE_CONSTRAINT_NOTNULL,
+)
+
+db = forklite.Database()
+db.promote(db.head.executescript("""
+    CREATE TABLE orders(id INTEGER PRIMARY KEY, placed_on TEXT NOT NULL);
+    CREATE TABLE order_item(
+        id INTEGER PRIMARY KEY,
+        order_id INTEGER NOT NULL REFERENCES orders(id),
+        price REAL NOT NULL CHECK (price >= 0));
+    CREATE INDEX order_item_order ON order_item(order_id);
+    INSERT INTO orders VALUES (1, '2026-01-05'), (2, '2026-02-07');
+    INSERT INTO order_item VALUES (1, 1, 19.99), (2, 1, 0.29), (3, 2, 150.0);
+"""))
+base = db.head
+
+UP = """
+    BEGIN;
+    CREATE TABLE item_new(
+        id INTEGER PRIMARY KEY,
+        order_id INTEGER NOT NULL REFERENCES orders(id),
+        price_cents INTEGER NOT NULL CHECK (price_cents >= 0));
+    INSERT INTO item_new
+        SELECT id, order_id, CAST(round(price * 100) AS INTEGER) FROM order_item;
+    DROP TABLE order_item;
+    ALTER TABLE item_new RENAME TO order_item;
+    CREATE INDEX order_item_order ON order_item(order_id);
+    COMMIT;
+"""
+
+def migrate(state, script):
+    with state.fork() as fork:                     # a failed script leaves nothing
+        fork.execute("PRAGMA foreign_keys = OFF")  # as your migration runner does
+        fork.executescript(script)
+        return fork.snapshot()                     # raises if a transaction is open
+
+def structure(state):
+    """The columns, foreign keys and indexes of the table, from the pragmas."""
+    with state.fork() as fork:
+        return [fork.query(sql) for sql in (
+            """SELECT name, type, "notnull", dflt_value, pk, hidden
+               FROM pragma_table_xinfo('order_item') ORDER BY cid""",
+            """SELECT id, seq, "table", "from", "to", on_update, on_delete
+               FROM pragma_foreign_key_list('order_item') ORDER BY id, seq""",
+            """SELECT i.name, i."unique", i.partial, c.name, c."desc", c.coll
+               FROM pragma_index_list('order_item') AS i,
+                    pragma_index_xinfo(i.name) AS c
+               WHERE c."key" ORDER BY i.name, c.seqno""",
+        )]
+
+def refusal(state, sql):
+    """The code of the error `sql` meets on a fork thrown away, or None."""
+    with state.fork() as fork:
+        try:
+            fork.execute(sql)
+        except forklite.SqliteError as error:
+            return error.extended_code
+
+def sound(before, after):
+    """What holds for the way up and the way down."""
+    assert after.query("PRAGMA foreign_key_check") == [], "orphans"
+    with after.fork() as fork:                     # a policy refuses it elsewhere
+        assert fork.query("PRAGMA integrity_check") == [("ok",)], "integrity"
+    # The rows are those there were, by key, with what was to stay.
+    kept = "SELECT id, order_id FROM order_item ORDER BY id"
+    assert after.query(kept) == before.query(kept), "rows"
+
+def nothing_else(before, after):
+    """The rows of the other tables, by the diff, and the rest of the schema
+    with every trigger, by its text."""
+    for table in before.diff_summary(after).tables:
+        # Not the statistics of ANALYZE, which go with the table that is dropped.
+        if table.name != "order_item" and not table.name.startswith("sqlite_stat"):
+            counts = (table.deleted, table.inserted, table.updated)
+            assert counts == (0, 0, 0), "other tables"
+    rest = """SELECT type, name, tbl_name, sql FROM sqlite_schema
+              WHERE tbl_name <> 'order_item' OR type = 'trigger'
+              ORDER BY type, name"""
+    assert after.query(rest) == before.query(rest), "other schema"
+
+def check(before, after):
+    columns, keys, indexes = structure(after)
+    _, keys_before, indexes_before = structure(before)
+    assert columns == [
+        ("id", "INTEGER", 0, None, 1, 0),
+        ("order_id", "INTEGER", 1, None, 0, 0),
+        ("price_cents", "INTEGER", 1, None, 0, 0),
+    ], "columns"
+    assert keys == keys_before, "foreign keys"
+    assert indexes == indexes_before, "indexes"
+
+    sound(before, after)
+    types = "SELECT typeof(price_cents), count(*) FROM order_item GROUP BY 1"
+    (count,) = before.query("SELECT count(*) FROM order_item")[0]
+    assert after.query(types) == [("integer", count)], "types"
+    dollars = before.query("SELECT price FROM order_item ORDER BY id")
+    cents = after.query("SELECT price_cents FROM order_item ORDER BY id")
+    assert all(abs(c - d * 100) < 0.5 for (d,), (c,) in zip(dollars, cents)), "amounts"
+
+    # What must fail, and for which reason, and what must not.
+    insert = "INSERT INTO order_item(order_id, price_cents) VALUES "
+    assert refusal(after, insert + "(2, 500)") is None, "a sound row"
+    assert refusal(after, insert + "(9, 500)") == SQLITE_CONSTRAINT_FOREIGNKEY, "no order"
+    assert refusal(after, insert + "(2, -1)") == SQLITE_CONSTRAINT_CHECK, "negative price"
+    no_price = "INSERT INTO order_item(order_id) VALUES (2)"
+    assert refusal(after, no_price) == SQLITE_CONSTRAINT_NOTNULL, "no price"
+    nothing_else(before, after)
+
+# Two scripts for one change, each on the same base and judged against it.
+# The second cuts the fraction off: 0.29 dollars become 28 cents.
+verdicts = {}
+for name, script in {"round": UP, "cut": UP.replace("round(price * 100)", "price * 100")}.items():
+    try:
+        check(base, migrate(base, script))
+        verdicts[name] = "passed"
+    except AssertionError as failed:
+        verdicts[name] = f"rejected: {failed}"
+    except forklite.Error as error:
+        verdicts[name] = f"did not run: {error}"
+
+# The way down starts where the way up ended, and has to give the base again.
+DOWN = """
+    BEGIN;
+    CREATE TABLE item_old(
+        id INTEGER PRIMARY KEY,
+        order_id INTEGER NOT NULL REFERENCES orders(id),
+        price REAL NOT NULL CHECK (price >= 0));
+    INSERT INTO item_old SELECT id, order_id, price_cents / 100.0 FROM order_item;
+    DROP TABLE order_item;
+    ALTER TABLE item_old RENAME TO order_item;
+    CREATE INDEX order_item_order ON order_item(order_id);
+    COMMIT;
+"""
+def check_down(base, back):
+    assert structure(back) == structure(base), "structure"
+    sound(base, back)
+    everything = "SELECT * FROM order_item ORDER BY id"
+    assert back.query(everything) == base.query(everything), "prices"
+    negative = "UPDATE order_item SET price = -1"
+    assert refusal(back, negative) == SQLITE_CONSTRAINT_CHECK, "negative price"
+    nothing_else(base, back)
+
+check_down(base, migrate(migrate(base, UP), DOWN))
+```
+
+The checks are those of this change, so write your own for yours. They are
+`assert` statements, as in a test, which `python -O` drops.
+
+- **Foreign keys** are [on from the start](#foreign-keys-are-enforced) here.
+  SQLite's own
+  [procedure for changing a table](https://www.sqlite.org/lang_altertable.html#otheralter)
+  turns them off first, and with them on a `DROP TABLE` of a table that others
+  refer to deletes its rows first, which can cascade. Set on the fork what your
+  migration runner sets.
+- **Ask the pragmas for the structure**, not the text of `sqlite_schema`, which
+  differs for one structure written two ways. What these three queries do not
+  show includes the body of a `CHECK`, `AUTOINCREMENT`, what a constraint does
+  on a conflict, the collation of a column, the expression of a generated
+  column, the `WHERE` of a partial index, whether a foreign key is deferred,
+  and whether a table is `STRICT`. A statement that must
+  fail or must succeed asks for some of these.
+- **The diff does not compare the rows of the table that changed** with the old
+  ones: its `CREATE TABLE` statement differs, so it is
+  [new as far as a diff goes](#what-differs-between-two-snapshots). That is
+  what the queries on the two snapshots are for. They are held to `max_rows`
+  and `max_bytes` of the database.
+- **A table the diff does not compare**, such as a virtual one, has `None` for
+  its counts and fails the check above: compare it with a query. No diff
+  compares `user_version` or what else
+  [`diff_coverage` lists as outside](#how-much-differs-and-what-a-diff-looks-at).
+- **What none of this finds** is a change of meaning that you did not ask
+  about: a unit, a default, a column that is read in another way.
+
 ## A catalog of images: `forklite.catalog`
 
 A directory in which snapshots are saved under a name and found again, by this
