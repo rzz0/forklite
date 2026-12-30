@@ -94,9 +94,6 @@ pub use diff::{
     Diff, DiffCoverage, DiffPreview, DiffRow, DiffSummary, NotCompared, PreviewLimits, SchemaRow,
     TableClass, TableCoverage, TableDiff, TablePreview, TableSummary,
 };
-// What untrusted SQL may do on a pooled connection. Not part of the stable
-// API.
-#[doc(hidden)]
 pub use policy::Policy;
 pub use rusqlite;
 

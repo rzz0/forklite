@@ -53,14 +53,18 @@ use crate::ffi::conn as raw;
 ///
 /// Both work on a fork.
 ///
-/// Not part of the stable API.
+/// What is stable in a preset is its name, what it is for, and that each
+/// allows what the one before it does. The list of what is allowed is not: a
+/// minor release may allow more, and any release may refuse more to close a
+/// hole. The changelog says which. A preset is no boundary around SQLite
+/// itself: SQL from a source that means harm needs one of the operating system
+/// around the process.
 ///
 /// [`Snapshot::apply`]: crate::Snapshot::apply
 /// [`Snapshot::read`]: crate::Snapshot::read
 /// [`Snapshot::begin`]: crate::Snapshot::begin
 /// [`Snapshot::fork`]: crate::Snapshot::fork
 /// [`Db`]: crate::Db
-#[doc(hidden)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Policy {

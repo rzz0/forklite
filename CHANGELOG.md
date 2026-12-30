@@ -15,6 +15,11 @@ field of `Options` does not: write `Options { pool_size: 4,
   `Snapshot::pages_not_shared_with` are part of the stable API and in the
   documentation. They were in 0.2.0, hidden, and are as they were.
   `Snapshot::mark` stays hidden: it is there for the Python package.
+- `Options::policy` with `Policy`, `Options::deadline`, `Options::quota_pages`
+  and the three `quota_*` fields of `Stats` are part of the stable API and in
+  the documentation, and do what they did in 0.2.0. Of a preset of `Policy` its
+  name, its purpose and the order of the presets are stable. What it allows may
+  grow in a minor release, and shrink in any release to close a hole.
 
 ## 0.2.0 (2026-12-28)
 
