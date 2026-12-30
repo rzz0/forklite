@@ -26,6 +26,7 @@
 mod seeds;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use forklite::rusqlite::limits::Limit;
 use forklite::rusqlite::{Connection, Transaction, params};
@@ -538,6 +539,39 @@ fn a_table_that_fails_a_diff_fails_it_when_its_rows_are_not_read() {
     agree("a wide table", &first, &second, &mut tally);
     agree("a wide table, back", &second, &first, &mut tally);
     assert_eq!(tally.pairs, 0);
+}
+
+/// What `on_connect` writes is in the first database of the connection that
+/// compares, and in no snapshot: a diff has it in its answer. The pages the
+/// two snapshots share say nothing of it, so every table is read. Found by
+/// the second review of this file.
+#[test]
+fn every_table_is_read_where_the_hook_wrote_to_the_first() {
+    for (what, written) in [
+        ("committed", "UPDATE t1 SET a = 99 WHERE k = 5"),
+        ("in a transaction left open", "BEGIN; UPDATE t1 SET a = 99 WHERE k = 5"),
+    ] {
+        let image = two(FIVE, "SELECT 1").0.export_bytes();
+        let writes = Arc::new(AtomicBool::new(false));
+        let asked = Arc::clone(&writes);
+        let hook: ConnectHook = Arc::new(move |conn| {
+            if asked.load(Ordering::Relaxed) {
+                conn.execute_batch(written)?;
+            }
+            Ok(())
+        });
+        let opts = Options { on_connect: Some(hook), pool_size: 0, ..Options::default() };
+        let first = Db::import_bytes(&image, opts).unwrap().head();
+        let change = "UPDATE t0 SET a = a + 1 WHERE k = 200";
+        let second = first.apply(|tx| tx.execute_batch(change)).unwrap().1;
+        writes.store(true, Ordering::Relaxed);
+        let whole = first.diff(&second).unwrap();
+        let names: Vec<&str> = whole.tables.iter().map(|table| table.name.as_str()).collect();
+        assert_eq!(names, ["t0", "t1"], "{what}");
+        let (narrowed, reading) = first.diff_narrow(&second).unwrap();
+        assert_eq!(narrowed, whole, "{what}");
+        assert_eq!((reading.tables_read, reading.tables_left_alone), (5, 0), "{what}");
+    }
 }
 
 /// Where the two are not one answer. A limit on the length of a value that

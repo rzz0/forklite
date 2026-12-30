@@ -1132,8 +1132,9 @@ calls, of 9 at 100 MB:
 | Rows of 3,000 | 10.1 MiB | 9.164 ms | 4.514 ms | 2.0 | 2.537 ms | 1 | 9 |
 | Rows of 10,000, longer than a page | 11.1 MiB | 5.621 ms | 3.620 ms | 1.6 | 1.944 ms | 1 | 9 |
 
-- **Where one table of ten changed it is 4 to 6 times faster than a diff**, and 2 times
-  with rows of 1,000 characters and more, which are fewer rows to compare.
+- **Where one table of ten changed it is 4 to 6 times faster than a diff** at
+  10 and 100 MiB with short rows, and about 2 times at 1 MiB and with rows of
+  1,000 characters and more, which are fewer rows to compare.
 - **It still follows the size of the base.** About half of what is left at the
   middle pair is `dbstat`, which reads every page of the first snapshot. Only a
   map kept with a snapshot would take that away.

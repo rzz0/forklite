@@ -2301,8 +2301,10 @@ impl Snapshot {
     /// its first row, and fails the call where that fails: one of more than
     /// 2000 values to a row does. Every table is read where the two
     /// snapshots share nothing or do not read a page in one way, where the
-    /// database has an object named `dbstat`, and where SQLite does not say
-    /// which pages are whose.
+    /// database has an object named `dbstat`, where SQLite does not say
+    /// which pages are whose, and where [`Options::on_connect`] wrote to the
+    /// database or left a transaction open: what it wrote is in the answer,
+    /// as in that of a diff.
     ///
     /// Not part of the stable API.
     #[doc(hidden)]
@@ -2321,12 +2323,18 @@ impl Snapshot {
         // stopped, and its time counts in `beside`.
         let changed =
             if every_table { None } else { diff::Changed::between(&self.table, &other.table) };
-        let mut narrow = diff::Narrow::by(changed.as_ref());
-        let compare = |conn: &Connection| {
-            diff::compare(conn, &mut Held { clock: clock.clone(), count }, &mut narrow)
+        let mut reading = DiffReading::default();
+        let compare = |conn: &Connection, as_it_was: bool| {
+            // What `on_connect` wrote is in the first database of the
+            // connection and in neither page table: no page of it is known
+            // to be shared then.
+            let mut narrow = diff::Narrow::by(changed.as_ref().filter(|_| as_it_was));
+            let diff = diff::compare(conn, &mut Held { clock: clock.clone(), count }, &mut narrow);
+            reading = narrow.reading;
+            diff
         };
-        let diff = self.beside(other, clock, compare)?.unwrap_or_default();
-        Ok((diff, narrow.reading))
+        let diff = self.beside_as_opened(other, clock, compare)?.unwrap_or_default();
+        Ok((diff, reading))
     }
 
     /// How much differs between this snapshot and `other`: for each table how
@@ -2513,19 +2521,36 @@ impl Snapshot {
         clock: &Clock,
         ask: impl FnOnce(&Connection) -> rusqlite::Result<T>,
     ) -> Result<Option<T>, Error> {
+        self.beside_as_opened(other, clock, |conn, _| ask(conn))
+    }
+
+    /// [`Snapshot::beside`] for a question that is also told whether the
+    /// first database of the connection is this snapshot as it was: the
+    /// caller's `on_connect` wrote nothing to it and left no transaction
+    /// open, in which what it wrote would be in the cache alone.
+    fn beside_as_opened<T>(
+        &self,
+        other: &Snapshot,
+        clock: &Clock,
+        ask: impl FnOnce(&Connection, bool) -> rusqlite::Result<T>,
+    ) -> Result<Option<T>, Error> {
         if self.table.size() == other.table.size() && self.table.shares_every_page(&other.table) {
             return Ok(None);
         }
         // The walk of the two trees is not stopped, and its time counts.
         clock.check()?;
-        let (conn, _first, _) = open_connection(
+        let (conn, first, _) = open_connection(
             self.table.clone(),
             &self.shared.opts,
             Policy::Trusted,
             None,
             Some(clock),
         )?;
-        other.compared_on(&conn, clock, ask).map(Some)
+        let as_it_was = conn.is_autocommit() && {
+            let opened = first.table.lock();
+            opened.size() == self.table.size() && opened.shares_every_page(&self.table)
+        };
+        other.compared_on(&conn, clock, |conn| ask(conn, as_it_was)).map(Some)
     }
 
     /// The part of a diff that comes after the caller's `on_connect`, on
