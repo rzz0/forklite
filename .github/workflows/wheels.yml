@@ -68,6 +68,7 @@ on:
   pull_request:
     paths:
       - python/**
+      - forklite-mcp/**
       - forklite/src/**
       - forklite/Cargo.toml
       - Cargo.toml
@@ -152,11 +153,14 @@ jobs:
         with:
           python-version: "3.11"
       - run: cargo xtask python-oldest
+      # The MCP server with that wheel, on the oldest Python too. It is one
+      # wheel for every platform, and is not kept.
+      - run: cargo xtask mcp
       - name: Show the evidence files, the wheel and its Pythons on the run's page
         if: always()
         shell: bash
         run: |
-          for run in python python-tag python-sdist python-oldest; do
+          for run in python python-tag python-sdist python-oldest mcp; do
             if [ -s "target/verify/$run/evidence.md" ]; then
               cat "target/verify/$run/evidence.md" >> "$GITHUB_STEP_SUMMARY"
             fi

@@ -119,6 +119,9 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - run: rustup toolchain install
       - run: cargo xtask python
+      # `just mcp`: the MCP server of forklite-mcp/, installed beside the
+      # wheel the step before built, and tested there.
+      - run: cargo xtask mcp
 
   gate:
     # The check of this workflow that the ruleset of `main` requires. It

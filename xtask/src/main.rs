@@ -59,6 +59,8 @@ usage: cargo xtask <command>
   python-sdist    the source distribution of the Python package: built, compiled
                   in a new virtual environment and tested there (needs what
                   `python` needs)
+  mcp             the MCP server of forklite-mcp/: built, installed beside the
+                  wheel `python` built and tested there (needs the network)
   guard-bash      the hook that reads a shell command before an agent runs it
   stop-hook       the hook that verifies a changed tree when an agent ends its turn
   guard-pr        the protected paths a branch touches, and whose its commits are
@@ -95,6 +97,7 @@ fn parse(args: &[&str]) -> Option<(Mode, bool)> {
         ["python-oldest"] => Some((Mode::PythonOldest, false)),
         ["python-tag"] => Some((Mode::PythonTag, false)),
         ["python-sdist"] => Some((Mode::PythonSdist, false)),
+        ["mcp"] => Some((Mode::Mcp, false)),
         _ => None,
     }
 }
@@ -459,7 +462,7 @@ mod tests {
 
     #[test]
     fn every_mode_has_a_command_and_nothing_else_parses() {
-        let commands: [&[&str]; 17] = [
+        let commands: [&[&str]; 18] = [
             &["verify"],
             &["verify", "--full"],
             &["evidence"],
@@ -477,6 +480,7 @@ mod tests {
             &["python-oldest"],
             &["python-tag"],
             &["python-sdist"],
+            &["mcp"],
         ];
         let reached: Vec<Mode> = commands.iter().map(|args| parse(args).unwrap().0).collect();
         for mode in Mode::ALL {

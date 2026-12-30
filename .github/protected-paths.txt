@@ -34,6 +34,7 @@ deny.toml
 **/Cargo.toml
 **/Cargo.lock
 python/pyproject.toml
+forklite-mcp/pyproject.toml
 
 # The lint levels of the library and its public surface.
 forklite/src/lib.rs

@@ -107,6 +107,12 @@ python-sdist:
 python-oldest:
     cargo xtask python-oldest
 
+# The MCP server of forklite-mcp/, built and installed in a new virtual
+# environment beside the wheel that `just python` built, and tested there. Run
+# `just python` first. Needs the network. A step of ci.yml and wheels.yml.
+mcp:
+    cargo xtask mcp
+
 # The timing claims as ratios measured in one run, each against its threshold
 # in bench/gate.toml. Builds the benchmarks in release mode and generates two
 # datasets under data/ the first time. Not part of verify: a shared machine
