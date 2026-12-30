@@ -1,11 +1,14 @@
 """What the package says of itself, and what it needs."""
 
 import ast
+import asyncio
+import re
 from pathlib import Path
 
 import pytest
 
 import forklite_mcp
+from forklite_mcp import server
 
 PROJECT = Path(__file__).resolve().parent.parent
 
@@ -28,3 +31,18 @@ def test_only_the_server_knows_of_the_protocol():
             if any(name.split(".")[0] in ("mcp", "pydantic") for name in names):
                 needs.add(path.name)
     assert needs == {"server.py"}
+
+
+def test_the_readme_has_every_option_and_tool_with_what_it_is(capsys):
+    readme = (PROJECT / "README.md").read_text(encoding="utf-8")
+    rows = dict(re.findall(r"^\| `(--[a-z-]+)` \| `?([\w.]+)`? \|", readme, re.MULTILINE))
+    with pytest.raises(SystemExit):
+        server.parse(["--help"])
+    said = " ".join(capsys.readouterr().out.split())
+    options = dict(re.findall(r"(--[a-z-]+) (?:N|\{[^}]*\}) [^()]*\(default: ([\w.]+)\)", said))
+    assert len(options) == 7
+    assert rows == options
+
+    tools = asyncio.run(server.build(server.parse([str(PROJECT)])).list_tools())
+    described = re.findall(r"^\| `(\w+)` \|", readme, re.MULTILINE)
+    assert described == [tool.name for tool in tools]

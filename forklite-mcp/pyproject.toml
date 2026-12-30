@@ -5,6 +5,7 @@ build-backend = "flit_core.buildapi"
 [project]
 name = "forklite-mcp"
 description = "An MCP server that lets a model work on copies, in memory, of SQLite databases"
+readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT OR Apache-2.0"
 # Copies of the two at the root, since a pattern may not lead out of this
