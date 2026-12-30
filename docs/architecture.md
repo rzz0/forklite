@@ -776,10 +776,9 @@ lists them.
 ## Policy
 
 A program that runs SQL it did not write can give its database a policy:
-`Options::policy`, hidden and not part of the stable API, with the presets
-`ReadOnly`, `Dml` and `DmlDdl`. The default asks nothing. A policy is about
-the text of SQL statements on the pooled connections of `apply`, `read` and
-`begin`. It is not a defence against the Rust code that calls the library,
+`Options::policy`, with the presets `ReadOnly`, `Dml` and `DmlDdl`. The
+default asks nothing. A policy is about the text of SQL statements on the
+pooled connections of `apply`, `read` and `begin`. It is not a defence against the Rust code that calls the library,
 which holds the connection, and a `Fork` carries none: the fork is where a
 program does what its own SQL needs and a policy refuses.
 
@@ -866,7 +865,7 @@ the call fails with `SQLITE_MISUSE` and the connection is closed. A fork
 carries no policy and is opened as the hook leaves it.
 
 A policy does not bound how long a statement runs. `Options::deadline`,
-hidden as well and independent of the policy, does: the time one `apply` or
+which is independent of the policy, does: the time one `apply` or
 `read` has for its SQL, and a transaction from `begin`, on the clock and from
 the moment the connection is handed out. A progress handler reads a clock
 that is set then, and SQLite stops the statement that is running when the
@@ -888,8 +887,8 @@ seconds. If the statement ends before SQLite asks again, it gives its answer.
 The clock runs while the caller's own code does: that code is not stopped, and
 the time it takes between two statements counts against the SQL that follows.
 
-Neither bounds what a call writes. `Options::quota_pages`, hidden as well
-and independent of both, does: how many 4 KiB pages the files of one
+Neither bounds what a call writes. `Options::quota_pages`, which is
+independent of both, does: how many 4 KiB pages the files of one
 `apply`, one `read` or one transaction from `begin` may hold at one time
 beyond the pages of its snapshot. A write that needs a page more fails with
 `SQLITE_FULL`. The next section says what that counts.

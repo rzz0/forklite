@@ -498,8 +498,23 @@ pub struct Options {
     /// replaced too; any other stays. An authorizer the hook set is replaced
     /// by that of the policy, for a connection has one.
     ///
-    /// Not part of the stable API.
-    #[doc(hidden)]
+    /// ```
+    /// use forklite::rusqlite::ErrorCode;
+    /// use forklite::{Db, Error, Options, Policy};
+    ///
+    /// let db = Db::new(Options { policy: Policy::Dml, ..Options::default() })?;
+    /// // The schema is the program's own, and a fork carries no policy.
+    /// let fork = db.fork()?;
+    /// fork.conn().execute_batch("CREATE TABLE t(v); INSERT INTO t VALUES (1);")?;
+    /// let base = fork.into_snapshot()?;
+    ///
+    /// base.apply(|tx| tx.execute_batch("UPDATE t SET v = 2"))?;
+    /// let Err(Error::Sqlite(refused)) = base.apply(|tx| tx.execute_batch("DROP TABLE t")) else {
+    ///     panic!("the policy lets no table be dropped");
+    /// };
+    /// assert_eq!(refused.sqlite_error_code(), Some(ErrorCode::AuthorizationForStatementDenied));
+    /// # Ok::<(), Error>(())
+    /// ```
     pub policy: Policy,
     /// How long one [`Snapshot::apply`] or [`Snapshot::read`] has for its
     /// SQL, and one transaction from [`Snapshot::begin`], on the clock and
@@ -539,8 +554,25 @@ pub struct Options {
     /// is counted in nanoseconds in 64 bits, so a deadline of 2^64
     /// nanoseconds or more, some 584 years, is no deadline either.
     ///
-    /// Not part of the stable API.
-    #[doc(hidden)]
+    /// The error is [`Error::Sqlite`], and no variant of its own: an interrupt
+    /// of the program's, through a handle of the connection, has the same code,
+    /// and the closure meets SQLite's error first.
+    ///
+    /// ```
+    /// use std::time::Duration;
+    ///
+    /// use forklite::rusqlite::ErrorCode;
+    /// use forklite::{Db, Error, Options};
+    ///
+    /// let deadline = Some(Duration::from_millis(20));
+    /// let db = Db::new(Options { deadline, ..Options::default() })?;
+    /// let endless = "WITH c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) SELECT max(x) FROM c";
+    /// let Err(Error::Sqlite(stopped)) = db.head().read(|conn| conn.execute_batch(endless)) else {
+    ///     panic!("the statement has no end of its own");
+    /// };
+    /// assert_eq!(stopped.sqlite_error_code(), Some(ErrorCode::OperationInterrupted));
+    /// # Ok::<(), Error>(())
+    /// ```
     pub deadline: Option<Duration>,
     /// How many 4 KiB pages the files of one [`Snapshot::apply`], one
     /// [`Snapshot::read`] or one transaction from [`Snapshot::begin`] may
@@ -587,8 +619,25 @@ pub struct Options {
     /// the count for the rest of that call; its connection is closed and
     /// serves no other.
     ///
-    /// Not part of the stable API.
-    #[doc(hidden)]
+    /// For SQL the program did not write, 16,384 pages (64 MiB) are a place to
+    /// start. The error is [`Error::Sqlite`] with SQLite's code, which a
+    /// database of the maximum size gives too.
+    ///
+    /// ```
+    /// use forklite::rusqlite::ErrorCode;
+    /// use forklite::{Db, Error, Options};
+    ///
+    /// let db = Db::new(Options { quota_pages: Some(16), ..Options::default() })?;
+    /// let (_, base) = db.head().apply(|tx| tx.execute_batch("CREATE TABLE t(v)"))?;
+    /// let much = "INSERT INTO t VALUES (zeroblob(1000000))";
+    /// let Err(Error::Sqlite(refused)) = base.apply(|tx| tx.execute_batch(much)) else {
+    ///     panic!("sixteen pages hold 64 KiB");
+    /// };
+    /// assert_eq!(refused.sqlite_error_code(), Some(ErrorCode::DiskFull));
+    /// assert_eq!(db.stats().quota_refused, 1);
+    /// assert!(db.stats().quota_peak_pages <= 16);
+    /// # Ok::<(), Error>(())
+    /// ```
     pub quota_pages: Option<u64>,
     /// Experiment switches; leave at the default. Present only with the
     /// cargo feature `internal-test-variants`.
@@ -733,20 +782,17 @@ pub struct Stats {
     pub pool_discarded: u64,
     /// The most pages the files of one pooled call on this database held at
     /// one time beyond its snapshot, over every call so far. Counted only
-    /// with a page quota (`Options::quota_pages`), which it never passes
+    /// with a page quota ([`Options::quota_pages`]), which it never passes
     /// but as that option says.
-    #[doc(hidden)]
     pub quota_peak_pages: u64,
     /// Pages the pooled calls on this database wrote to their files, a page
     /// counted each time it was written, by a rollback too. A write that
     /// was refused counts the pages it wrote before the one there was no
     /// room for, and no other. Counted only with a page quota. It says how
     /// much a workload writes; the quota does not look at it.
-    #[doc(hidden)]
     pub quota_written_pages: u64,
     /// Pooled calls on this database in which a write was refused because
     /// it needed a page more than the quota.
-    #[doc(hidden)]
     pub quota_refused: u64,
 }
 
