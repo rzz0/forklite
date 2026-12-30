@@ -67,6 +67,10 @@
 )]
 
 mod db;
+// A fork for a connection of a SQLite the program brings, as Python's module
+// `sqlite3` does. For the Python binding, and not part of the stable API.
+#[doc(hidden)]
+pub use db::HostFork;
 mod deadline;
 mod diff;
 mod ffi;

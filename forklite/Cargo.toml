@@ -27,6 +27,11 @@ probe = []
 # purpose, which give wrong answers, and switch off the check of the SQLite
 # version. Off by default, and any release may change it.
 internal-test-variants = []
+# Gives the library the entry point of a SQLite extension, by which another
+# SQLite in the program can open a fork. For the Python binding and nobody
+# else: two copies of this crate with it do not link into one program. Off by
+# default, and any release may change it.
+host-sqlite = []
 
 [dependencies]
 rusqlite = { workspace = true }

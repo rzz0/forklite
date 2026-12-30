@@ -49,6 +49,7 @@ mod counts;
 mod diff;
 mod fail;
 mod fork;
+mod host;
 mod mark;
 mod policy;
 mod preview;
@@ -72,6 +73,7 @@ use crate::diff::{
 };
 use crate::fail::{Fail, back, through};
 use crate::fork::Fork;
+use crate::host::HostFork;
 use crate::mark::Mark;
 use crate::policy::Policy;
 use crate::preview::QueryPreview;
@@ -815,6 +817,12 @@ impl Snapshot {
         py.detach(|| snapshot.pages_not_shared_with(other))
     }
 
+    /// For `forklite._stdlib`, and no part of the API: a branch for a
+    /// connection of the module `sqlite3`.
+    fn _host_fork(&self) -> HostFork {
+        HostFork::new(self.snapshot.host_fork(), self.home.clone())
+    }
+
     /// For `forklite.env`, and no part of the API: a mark of the version this
     /// is, which does not keep it. Two are equal where `same_as` is true.
     fn _mark(&self) -> Mark {
@@ -835,6 +843,7 @@ fn _forklite(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<counts::Counts>()?;
     m.add_class::<counts::Tally>()?;
     m.add_class::<Mark>()?;
+    m.add_class::<HostFork>()?;
     m.add_class::<Diff>()?;
     m.add_class::<TableDiff>()?;
     m.add_class::<DiffRow>()?;

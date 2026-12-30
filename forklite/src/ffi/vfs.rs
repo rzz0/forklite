@@ -296,6 +296,23 @@ impl ForkFile {
         self.lock_level.load(Ordering::Acquire) == ffi::SQLITE_LOCK_NONE
     }
 
+    /// What the file holds, when no transaction is writing to it, for a file
+    /// whose connection the library does not have.
+    ///
+    /// The level is read with the table locked. SQLite takes a write lock
+    /// before the first write of a transaction and lets it go after the last,
+    /// and each write locks the table. So a level below that says that nothing
+    /// in the table is of a transaction that has not ended, and the next one
+    /// cannot begin to write before the table is copied.
+    ///
+    /// In the exclusive locking mode SQLite keeps the lock, and after the
+    /// first write there is nothing to be had until the connection closes.
+    pub(crate) fn committed(&self) -> Option<PageTable> {
+        let table = self.table.lock();
+        let writing = self.lock_level.load(Ordering::Acquire) >= ffi::SQLITE_LOCK_RESERVED;
+        (!writing).then(|| table.clone())
+    }
+
     /// To be called before the library begins the transaction of a call. What
     /// ended before, in the last call or in the caller's `on_connect`, has no
     /// say in the answer of `was_rolled_back` from here on.
@@ -366,6 +383,37 @@ pub(crate) fn name() -> &'static CStr {
     })
 }
 
+/// The name the VFS has in a SQLite that is not the one this crate is linked
+/// with: see `ffi/host.rs`. It is another than [`name`], for a program where
+/// the two turn out to be one.
+pub(crate) fn host_name() -> &'static CStr {
+    static NAME: OnceLock<CString> = OnceLock::new();
+    NAME.get_or_init(|| {
+        CString::new(format!("{}-host", name().to_string_lossy())).unwrap_or_default()
+    })
+}
+
+/// The forklite VFS to be registered with another SQLite, whose default VFS
+/// is `default_vfs`. `None` when that is null. The struct is leaked, as that
+/// SQLite is to keep the pointer.
+///
+/// # Safety
+/// `default_vfs` is null, or the default VFS of one SQLite, and lasts as long as
+/// that SQLite is loaded. The struct is registered with it and with no other. Its callbacks go on to
+/// `default_vfs`, and only that SQLite calls them, so they run only while it is
+/// loaded.
+pub(crate) unsafe fn for_host(default_vfs: *mut ffi::sqlite3_vfs) -> Option<*mut ffi::sqlite3_vfs> {
+    let mut vfs = forklite_vfs(default_vfs)?;
+    vfs.zName = host_name().as_ptr();
+    vfs.xOpen = Some(x_open);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the registered struct is leaked on purpose: SQLite keeps the pointer"
+    )]
+    let vfs = Box::leak(Box::new(vfs));
+    Some(vfs)
+}
+
 /// Registers the VFS with SQLite, once for this copy of the crate. Not the
 /// default VFS.
 pub(crate) fn register() -> Result<(), c_int> {
@@ -401,9 +449,9 @@ pub(crate) fn register() -> Result<(), c_int> {
     }
 }
 
-/// The forklite VFS over the platform VFS `default_vfs`, but for its name
-/// and its `xOpen`, which whoever registers it sets. `None` when there is
-/// no platform VFS.
+/// The forklite VFS over `default_vfs`, the default VFS of the SQLite it is to
+/// be registered with, but for its name and its `xOpen`, which whoever
+/// registers it sets. `None` when that is null.
 fn forklite_vfs(default_vfs: *mut ffi::sqlite3_vfs) -> Option<ffi::sqlite3_vfs> {
     if default_vfs.is_null() {
         return None;
@@ -424,8 +472,8 @@ fn forklite_vfs(default_vfs: *mut ffi::sqlite3_vfs) -> Option<ffi::sqlite3_vfs> 
     vfs.xGetLastError = Some(x_get_last_error);
     vfs.xCurrentTimeInt64 = Some(x_current_time_int64);
     // Extension loading goes straight to the platform VFS.
-    // SAFETY: `default_vfs` is not null and points to a VFS that is never
-    // freed. One field is read through the raw pointer.
+    // SAFETY: `default_vfs` is not null and is the default VFS of a SQLite
+    // that is loaded, and lasts as long. One field is read through the raw pointer.
     vfs.xDlOpen = unsafe { (*default_vfs).xDlOpen };
     // SAFETY: as for xDlOpen.
     vfs.xDlError = unsafe { (*default_vfs).xDlError };
@@ -598,9 +646,11 @@ unsafe fn fork_file<'a>(file: *mut ffi::sqlite3_file) -> &'a ForkFile {
 }
 
 /// # Safety
-/// `vfs` must be the struct registered by `register`.
+/// `vfs` must be a struct `forklite_vfs` made, on its own or as the first field
+/// of a [`BudgetedVfs`].
 unsafe fn default_vfs(vfs: *mut ffi::sqlite3_vfs) -> *mut ffi::sqlite3_vfs {
-    // SAFETY: pAppData was set to the default VFS at registration.
+    // SAFETY: `forklite_vfs` set pAppData to the default VFS of the SQLite the
+    // struct was then registered with.
     unsafe { (*vfs).pAppData.cast() }
 }
 
@@ -899,39 +949,39 @@ unsafe extern "C" fn x_randomness(
     len: c_int,
     out: *mut c_char,
 ) -> c_int {
-    // SAFETY: `vfs` is the struct `register` registered.
+    // SAFETY: `vfs` is a struct `forklite_vfs` made, whoever registered it.
     let base = unsafe { default_vfs(vfs) };
-    // SAFETY: `base` is the platform's VFS, which is never freed. One field
-    // is read through the raw pointer.
+    // SAFETY: `base` is the VFS our struct was made over, which lasts as
+    // long as the SQLite that calls this. One field is read through the raw pointer.
     match unsafe { (*base).xRandomness } {
-        // SAFETY: the platform's own callback, called with the platform's
-        // VFS and the arguments SQLite passed, unchanged.
+        // SAFETY: the callback of that VFS, called with it and with the
+        // arguments SQLite passed, unchanged.
         Some(f) => unsafe { f(base, len, out) },
         None => 0,
     }
 }
 
 unsafe extern "C" fn x_sleep(vfs: *mut ffi::sqlite3_vfs, micros: c_int) -> c_int {
-    // SAFETY: `vfs` is the struct `register` registered.
+    // SAFETY: `vfs` is a struct `forklite_vfs` made, whoever registered it.
     let base = unsafe { default_vfs(vfs) };
-    // SAFETY: `base` is the platform's VFS, which is never freed. One field
-    // is read through the raw pointer.
+    // SAFETY: `base` is the VFS our struct was made over, which lasts as
+    // long as the SQLite that calls this. One field is read through the raw pointer.
     match unsafe { (*base).xSleep } {
-        // SAFETY: the platform's own callback, called with the platform's
-        // VFS and the argument SQLite passed, unchanged.
+        // SAFETY: the callback of that VFS, called with it and with the
+        // argument SQLite passed, unchanged.
         Some(f) => unsafe { f(base, micros) },
         None => 0,
     }
 }
 
 unsafe extern "C" fn x_current_time(vfs: *mut ffi::sqlite3_vfs, out: *mut f64) -> c_int {
-    // SAFETY: `vfs` is the struct `register` registered.
+    // SAFETY: `vfs` is a struct `forklite_vfs` made, whoever registered it.
     let base = unsafe { default_vfs(vfs) };
-    // SAFETY: `base` is the platform's VFS, which is never freed. One field
-    // is read through the raw pointer.
+    // SAFETY: `base` is the VFS our struct was made over, which lasts as
+    // long as the SQLite that calls this. One field is read through the raw pointer.
     match unsafe { (*base).xCurrentTime } {
-        // SAFETY: the platform's own callback, called with the platform's
-        // VFS and the argument SQLite passed, unchanged.
+        // SAFETY: the callback of that VFS, called with it and with the
+        // argument SQLite passed, unchanged.
         Some(f) => unsafe { f(base, out) },
         None => ffi::SQLITE_ERROR,
     }
@@ -941,13 +991,19 @@ unsafe extern "C" fn x_current_time_int64(
     vfs: *mut ffi::sqlite3_vfs,
     out: *mut ffi::sqlite3_int64,
 ) -> c_int {
-    // SAFETY: `vfs` is the struct `register` registered.
+    // SAFETY: `vfs` is a struct `forklite_vfs` made, whoever registered it.
     let base = unsafe { default_vfs(vfs) };
-    // SAFETY: `base` is the platform's VFS, which is never freed. One field
-    // is read through the raw pointer.
+    // SAFETY: `base` is the VFS our struct was made over, which lasts as
+    // long as the SQLite that calls this. The version is read through the raw pointer.
+    if unsafe { (*base).iVersion } < 2 {
+        // It has no such field. That of the platform has, and an application
+        // can have made another the default.
+        return ffi::SQLITE_ERROR;
+    }
+    // SAFETY: as for the version, which says that the field is there.
     match unsafe { (*base).xCurrentTimeInt64 } {
-        // SAFETY: the platform's own callback, called with the platform's
-        // VFS and the argument SQLite passed, unchanged.
+        // SAFETY: the callback of that VFS, called with it and with the
+        // argument SQLite passed, unchanged.
         Some(f) => unsafe { f(base, out) },
         None => ffi::SQLITE_ERROR,
     }
@@ -958,13 +1014,13 @@ unsafe extern "C" fn x_get_last_error(
     len: c_int,
     out: *mut c_char,
 ) -> c_int {
-    // SAFETY: `vfs` is the struct `register` registered.
+    // SAFETY: `vfs` is a struct `forklite_vfs` made, whoever registered it.
     let base = unsafe { default_vfs(vfs) };
-    // SAFETY: `base` is the platform's VFS, which is never freed. One field
-    // is read through the raw pointer.
+    // SAFETY: `base` is the VFS our struct was made over, which lasts as
+    // long as the SQLite that calls this. One field is read through the raw pointer.
     match unsafe { (*base).xGetLastError } {
-        // SAFETY: the platform's own callback, called with the platform's
-        // VFS and the arguments SQLite passed, unchanged.
+        // SAFETY: the callback of that VFS, called with it and with the
+        // arguments SQLite passed, unchanged.
         Some(f) => unsafe { f(base, len, out) },
         None => 0,
     }
@@ -1835,6 +1891,7 @@ mod tests {
     fn time_sleep_and_randomness_go_to_the_platform_vfs() {
         // SAFETY: an all-zero sqlite3_vfs is valid.
         let mut base: ffi::sqlite3_vfs = unsafe { std::mem::zeroed() };
+        base.iVersion = 2;
         base.xRandomness = Some(fake_randomness);
         base.xSleep = Some(fake_sleep);
         base.xCurrentTime = Some(fake_time);
@@ -1844,6 +1901,9 @@ mod tests {
             forwarded(base),
             ((4, [7; 4]), 250, (ffi::SQLITE_OK, 2_461_000.5), (ffi::SQLITE_OK, 42), 9)
         );
+        // One of the first version ends before the time in milliseconds.
+        base.iVersion = 1;
+        assert_eq!(forwarded(base).3, (ffi::SQLITE_ERROR, 0));
     }
 
     #[test]
