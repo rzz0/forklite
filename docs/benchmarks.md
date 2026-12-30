@@ -22,6 +22,7 @@ Contents:
   [work outside the database](#when-the-work-outside-the-database-dominates).
 - From Python: [tests, diffs, states and memory](#measured-from-python-tests-diffs-states-and-memory).
 - An example: [a game that looks ahead](#a-game-that-looks-ahead).
+- An experiment: [a diff applied onto another database](#experiment-a-diff-applied-onto-another-database).
 - [Comparison with another implementation](#comparison-with-vfsmvcc-of-ncrucesgo-sqlite3),
   [what was not measured](#what-was-not-measured), [reproducing](#reproducing).
 
@@ -1903,6 +1904,72 @@ nobody knows yet whether pytest will report a failure.
 - **Peaks of several processes have no sum**: they need not be of one moment.
 - **Swapped memory** is not told apart, and the system can take pages from the
   working set of a process that waits. Committed memory does not change by that.
+
+## Experiment: a diff applied onto another database
+
+An experiment, not part of the library: `bench/src/apply.rs` takes what
+`Snapshot::diff` answered for a base and a branch and writes it, row by row
+and in one transaction, through any SQLite connection, one of another
+snapshot or one of a file. Its head says what it refuses, and
+`bench/tests/apply.rs` holds it to the branch itself: 120 random branches
+applied to a copy of their base, on disk and as a snapshot, leave the rows
+of the branch and no other, and 80 pairs of branches that wrote other rows
+come to one database whichever is applied onto the other.
+
+The question it was written for is what it costs to bring a branch to a file
+that holds its base. One table of entities, about 256 bytes a row with its
+index entry, and nine small tables that are not written; of the rows a branch
+changes, eight in ten are updated, one in ten deleted and as many inserted.
+Medians of nine runs, in milliseconds, in a shared Linux container of four
+cores, which is not the computer of the other sections. The file is on the
+container's disk, written with SQLite's default journal and `synchronous`.
+
+| size | rows changed | diff | apply to a file | apply to a snapshot | export the whole file |
+|---|---:|---:|---:|---:|---:|
+| 10 MiB | 10 | 51.24 | 5.12 | 0.32 | 7.81 |
+| 10 MiB | 100 | 54.95 | 8.16 | 1.17 | 8.16 |
+| 10 MiB | 1,000 | 48.25 | 27.30 | 7.35 | 8.26 |
+| 10 MiB | 10,000 | 56.89 | 64.40 | 37.17 | 9.11 |
+| 100 MiB | 10 | 472.76 | 6.14 | 0.47 | 73.60 |
+| 100 MiB | 100 | 441.66 | 16.77 | 1.48 | 65.64 |
+| 100 MiB | 1,000 | 430.34 | 66.09 | 15.86 | 67.29 |
+| 100 MiB | 10,000 | 471.95 | 298.60 | 96.97 | 76.08 |
+| 100 MiB | 100,000 | 459.99 | 918.64 | 477.85 | 72.91 |
+
+- **Applying follows the change.** Some 5 to 9 microseconds a row in memory,
+  and on disk a commit of a few milliseconds and then 9 to 30 microseconds a
+  row.
+- **The diff does not.** It reads the table that changed whole, and is most of
+  the time until a tenth of the rows change. A diff that leaves alone the
+  tables that cannot have changed does not help when the large table is the
+  one that changed.
+- **For a file that still holds the base, writing the branch out whole is
+  faster at every size measured.** `Snapshot::export_file` takes less than the
+  diff alone, and it replaces the file by a rename. It is not an answer when
+  the file was written to meanwhile, or is open elsewhere, and that is where
+  applying a diff has its place: onto another branch, or onto a file that
+  moved on.
+
+SQLite's session extension answers the same question by recording the changes
+as they are written, so there is no diff. The same writes on a fork, with
+`rusqlite`'s feature `session` on, in a program that is not in this
+repository because the feature is a new dependency:
+
+| size | rows changed | writes, plain | writes, recorded | changeset | apply to a file |
+|---|---:|---:|---:|---:|---:|
+| 10 MiB | 1,000 | 9.39 | 11.78 | 402 KiB | 24.99 |
+| 10 MiB | 10,000 | 28.61 | 46.22 | 4,027 KiB | 61.78 |
+| 100 MiB | 1,000 | 59.10 | 60.20 | 402 KiB | 56.91 |
+| 100 MiB | 10,000 | 106.06 | 138.04 | 4,027 KiB | 261.15 |
+| 100 MiB | 100,000 | 381.34 | 625.78 | 40,273 KiB | 930.87 |
+
+Its apply takes what this one takes: the time is SQLite writing the rows.
+What it saves is the diff, for a third to two thirds more on the writes that
+change many rows. It carries the old values of each row, so it sees a row the
+target changed too, which a diff cannot. It records only tables that declare
+a primary key. The feature brings `bindgen` and `libclang` to every build: 41
+crates where there were 22, and a clean release build of 66 seconds where it
+was 53.
 
 ## A game that looks ahead
 
