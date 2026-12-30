@@ -1,9 +1,10 @@
 # Benchmarks
 
 Measured on 2026-12-20 on one computer (AMD Ryzen 5 5600X, 32 GB), under
-Windows 11 and again under Linux, but for the section
-[measured from Python](#measured-from-python-tests-diffs-states-and-memory),
-whose records have their own date and version. The tables are the Windows run unless
+Windows 11 and again under Linux, but for the sections
+[measured from Python](#measured-from-python-tests-diffs-states-and-memory) and
+on [a game](#a-game-that-looks-ahead), whose records have their own date and
+version, and the game its own computer. The tables are the Windows run unless
 they say otherwise; ["The same matrix on Linux"](#the-same-matrix-on-linux)
 compares the two. Absolute figures will not transfer to another machine.
 What the README calls a *step* is an *expansion* here, and throughput is in
@@ -20,13 +21,14 @@ Contents:
   [resetting state between tests](#resetting-state-between-tests),
   [work outside the database](#when-the-work-outside-the-database-dominates).
 - From Python: [tests, diffs, states and memory](#measured-from-python-tests-diffs-states-and-memory).
+- An example: [a game that looks ahead](#a-game-that-looks-ahead).
 - [Comparison with another implementation](#comparison-with-vfsmvcc-of-ncrucesgo-sqlite3),
   [what was not measured](#what-was-not-measured), [reproducing](#reproducing).
 
 ## Method
 
 This is the method of the sections measured in Rust. The section measured from
-Python has its own.
+Python and the one on a game have their own.
 
 - AMD Ryzen 5 5600X (6 cores, 12 threads), 32 GB RAM, Windows 11.
   rustc 1.100.1, MSVC target, release profile with thin LTO.
@@ -1902,10 +1904,49 @@ nobody knows yet whether pytest will report a failure.
 - **Swapped memory** is not told apart, and the system can take pages from the
   working set of a process that waits. Committed memory does not change by that.
 
+## A game that looks ahead
+
+What the example [`game`](../forklite/examples/game.rs) costs. A character
+plays each of the 100 turns open to it, and a pet walks 100 paths of 50 steps.
+A future is one `apply`, with a transaction, a score by a query and a snapshot
+that is kept until all hundred are there. A turn runs about ten statements. The
+world is made up: rooms, exits and monsters, at two sizes.
+
+This section has its own conditions, and its times do not compare with those of
+the others: 2026-12-30, the library as of 0.2.0, a shared virtual machine with
+4 processors (Intel Xeon at 2.1 GHz, 15 GiB) under Ubuntu 24.04, rustc 1.100.1,
+release profile. The program ran three times. In each run a time is the median
+of 21 rounds and includes dropping the futures; below is the median of the
+three, with `[min .. max]`, in milliseconds for all hundred futures. "Rollback"
+is one connection of stock SQLite in memory that plays the same futures under
+the same rules and undoes each. The ways were timed one after another and not in
+turns, so a machine that slowed down in between favours one. The last column counts the 4 KiB pages the
+hundred futures hold beside the world, without the nodes of their trees.
+
+| World | Futures | forklite, one thread | forklite, four threads | Rollback | Pages held |
+|---|---|---|---|---|---|
+| 3.6 MiB | 100 turns | 2.24 [2.21 .. 2.30] | 3.65 [3.19 .. 3.85] | 1.74 [1.73 .. 1.77] | 1.4 MiB |
+| 3.6 MiB | 100 paths of 50 steps | 12.20 [11.72 .. 12.52] | 6.90 [5.71 .. 7.40] | 10.12 [9.95 .. 10.25] | 4.8 MiB |
+| 63.5 MiB | 100 turns | 2.66 [2.62 .. 3.01] | 3.81 [3.47 .. 4.26] | 1.75 [1.73 .. 2.03] | 1.4 MiB |
+| 63.5 MiB | 100 paths of 50 steps | 14.20 [14.08 .. 15.18] | 8.75 [7.99 .. 8.87] | 10.87 [10.81 .. 10.99] | 5.1 MiB |
+
+- **On one thread the rollback was faster in every row.** For a character that
+  only wants to know which turn to take, it is enough. It holds one future at a
+  time, keeps the world busy while it plays, and has to play the chosen one
+  again.
+- **Threads paid for the paths and not for the turns.** Four took about 0.6
+  of the time of one on the paths, of more than 0.1 ms each. On the turns, of about
+  25 µs, they took longer than one. Why was not looked into.
+- **What the futures hold follows what they write.** It was the same for the
+  turns, and nearly the same for the paths, in a world 16 times as large. The
+  time of a future grew by a fifth or less on one thread, by up to 27% on four,
+  and with the rollback by less than a tenth.
+
 ## What was not measured
 
-- In the sections measured in Rust the computer was a desktop with other
-  applications open during every run. A record from Python says what was running.
+- In the sections measured in Rust, but the one on a game, the computer was a
+  desktop with other applications open during every run. A record from Python
+  says what was running.
 - Linux was measured in a container on the same computer, not on a
   separate machine or a server. On macOS only the test suite ran (in CI);
   nothing was measured there.
@@ -1972,6 +2013,9 @@ target/bench-python/venv/Scripts/python bench/python/run.py --out bench/out/pyth
 target/bench-python/venv/Scripts/python bench/python/run_suites.py --out bench/out/python --note "nothing else running"
 target/bench-python/venv/Scripts/python bench/python/scenarios.py --out bench/out/python --note "nothing else running"
 
+# The game, one run (seconds)
+cargo run --release -p forklite --example game
+
 # The correctness matrix of docs/correctness.md (under a minute)
 bash bench/study/run_correctness.sh
 python bench/study/correctness_matrix.py
@@ -1997,6 +2041,7 @@ The recorded files:
 | `bench/results/linux/` | the same raw files for the Linux run |
 | `bench/results/python/` | what was measured from Python: one record for each part |
 | `bench/results/python/changes/` | the part on expectations again, after the search of `Changes` was changed |
+| `bench/results/game/` | the three runs of the example `game` |
 | `docs/figures/` | generated figures |
 
 The Windows files `run1.txt` to `run3.txt` were recorded before the harness
