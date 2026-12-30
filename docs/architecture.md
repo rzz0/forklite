@@ -276,7 +276,9 @@ two headers differ in the page size, the reserved bytes, a version of the
 format, the format of the schema or the text encoding; the two share no granule
 of the first, as two databases, two loads of one file and a snapshot after
 `VACUUM` do; the first snapshot has an object named `dbstat`, which is what the
-query would then read; `dbstat` or the reading of the root pages fails or is
+query would then read; `on_connect` wrote to the first database of the
+connection or left a transaction open on it, so that it is not the snapshot the
+pages were compared for; `dbstat` or the reading of the root pages fails or is
 refused by an authorizer that `on_connect` left; a name or a root is not a text
 and an integer. A table is also read when the schema gives its name more than
 one root, when its root is not the same in the second snapshot, and when
