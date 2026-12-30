@@ -1,0 +1,17 @@
+the world: 40000 rooms, 20020 monsters, 3.6 MiB
+
+the seer saw 100 turns, worth 156 to 292, and took cleave on monster 11 (AsSeen)
+
+the pet saw 100 paths of 50 steps; the futures hold 4.8 MiB:
+  Experience  path 91: 111 exp, 111 gold, 73 damage, 26 moves, ends in room 104 east, 99 south
+  Safety      path 67:  42 exp,  39 gold, 19 damage, 41 moves, ends in room 104 east, 98 south
+  Gold        path 95:  78 exp, 161 gold, 83 damage, 22 moves, ends in room 102 east, 99 south
+it took the path for gold (PlayedAgain: the world had moved)
+
+median of 21 rounds         1 thread   4 threads    rollback futures hold
+a world of 3.6 MiB
+  100 turns                  2.24 ms     3.19 ms     1.74 ms      1.4 MiB
+  100 paths of 50 steps     11.72 ms     5.71 ms     9.95 ms      4.8 MiB
+a world of 63.5 MiB
+  100 turns                  2.62 ms     3.47 ms     1.75 ms      1.4 MiB
+  100 paths of 50 steps     14.20 ms     7.99 ms    10.99 ms      5.1 MiB
