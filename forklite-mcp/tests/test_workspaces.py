@@ -350,7 +350,7 @@ def test_names_with_quotes_and_odd_columns_are_described(start):
         ("SELECT * FROM missing", None, "no such table"),
         ("INSERT INTO customers(id) VALUES (1)", None, "UNIQUE"),
         ("SELECT ?", None, "parameter"),
-        ("SELECT ?", [{"integer": str(2**70)}], "too large"),
+        ("SELECT ?", [{"integer": str(2**70)}], "too large: SQLite keeps 64 bits"),
         ("SELECT CAST(x'ff' AS TEXT)", None, "not valid UTF-8"),
         ("", None, "empty"),
     ],

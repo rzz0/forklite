@@ -37,13 +37,15 @@ def row_to_json(row):
 def from_json(value):
     """A parameter of a statement. The forms that `to_json` gives are taken
     back, but for a blob that was shown in part."""
+    if isinstance(value, int):
+        return _stored(value)
     if not isinstance(value, (dict, list)):
         return value
     if isinstance(value, dict):
         try:
             if value.keys() == {"integer"}:
                 if re.fullmatch("-?[0-9]{1,40}", value["integer"]):
-                    return int(value["integer"])
+                    return _stored(int(value["integer"]))
             elif value.keys() == {"real"} and value["real"] in ("Infinity", "-Infinity"):
                 return float(value["real"])
             elif value.keys() in ({"blob"}, {"blob", "bytes"}):
@@ -60,6 +62,17 @@ def from_json(value):
         "a parameter is null, true, false, a number, a text, or one of "
         '{"integer": "9007199254740993"}, {"real": "Infinity"}, {"blob": "00ff"}'
     )
+
+
+def _stored(number):
+    """A whole number that SQLite can hold. Past that Python refuses it too,
+    in words that differ from one system to the next."""
+    if not -(2**63) <= number < 2**63:
+        raise Refused(
+            "this whole number is too large: SQLite keeps 64 bits, up to 9223372036854775807; "
+            "give it as a text or as a number with a decimal point"
+        )
+    return number
 
 
 def parameters(given):
