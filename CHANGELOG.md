@@ -37,6 +37,11 @@ field of `Options` does not: write `Options { pool_size: 4,
   `name`, `table` and `sql`, where it was a list. `PreviewLimits` can be written
   as `PreviewLimits { max_rows: 10, ..PreviewLimits::default() }`; as with
   `Options`, a new field of it is not a breaking change.
+- The Python package has `forklite.stdlib`, provisional. `StdlibFork` opens a
+  branch of a snapshot as a connection of Python's own `sqlite3`, so code that
+  takes one, such as SQLAlchemy, works on a branch without a copy of the
+  database. A branch has one connection at a time, and that `sqlite3` has to
+  be able to load extensions.
 
 ## 0.2.0 (2026-12-28)
 

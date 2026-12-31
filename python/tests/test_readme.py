@@ -26,6 +26,7 @@ from hypothesis.stateful import RuleBasedStateMachine, rule, run_state_machine_a
 import forklite
 import forklite.catalog
 import forklite.env
+import forklite.stdlib
 import forklite.testing
 
 README = Path(__file__).resolve().parent.parent / "README.md"
@@ -599,6 +600,43 @@ def test_code_with_its_own_connection_is_compared_with_the_state_it_began_at(tmp
     idle.close()
     names["changes"] = base.diff(forklite.load("test.db").head)
     assert changed() == ((), [], [((1,), (1, "Ada")), ((3,), (3, "Barbara"))])
+
+
+NO_EXTENSIONS = not hasattr(sqlite3.Connection, "enable_load_extension")
+
+
+def test_a_connection_of_the_standard_module_on_a_branch(tmp_path, monkeypatch):
+    marker = "stdlib"
+    if NO_EXTENSIONS:
+        example(marker)
+        pytest.skip("the module sqlite3 of this Python loads no extension")
+    names = ran(marker, tmp_path, monkeypatch)
+    (users,) = names["changes"].tables
+    assert [(row.key, row.values) for row in users.updated] == [((1,), (1, "Ada"))]
+    assert (users.deleted, users.inserted) == ((), ())
+    assert names["base"].query("SELECT name FROM users WHERE id = 1") == [("Augusta",)]
+
+
+def test_sqlalchemy_on_a_branch(tmp_path, monkeypatch):
+    # SQLAlchemy is not among the tools the tests are run with, so this one
+    # runs where somebody has it. python/experiments/sqlalchemy has the rest.
+    code = example("stdlib-sqlalchemy")
+    pytest.importorskip("sqlalchemy")
+    names = ran("stdlib", tmp_path, monkeypatch)
+    run_to_its_end(code, names)
+    (users,) = names["changes"].tables
+    assert (users.deleted, users.inserted, users.updated) == (((2,),), (), ())
+
+
+def test_the_section_on_the_standard_module_names_every_member():
+    text = README.read_text(encoding="utf-8")
+    section = text.split("## Python's own `sqlite3` on a branch")[1].split("\n## ")[0]
+    cls = forklite.stdlib.StdlibFork
+    assert forklite.stdlib.__all__ == [cls.__name__]
+    assert f"`{cls.__name__}{inspect.signature(cls)}`" in section
+    for member in vars(cls):
+        if not member.startswith("_"):
+            assert f"`{member}(" in section, member
 
 
 def test_a_fork_for_each_test(tmp_path, monkeypatch):

@@ -77,6 +77,18 @@ and under one name the copy that was used first looked for its files among
 those of the other. The name is made once in a process and may differ in the
 next, so it is not one to open a file with.
 
+The Python package gives the same VFS to a second SQLite, the one under the
+module `sqlite3` of Python (`ffi/host.rs`, behind the feature `host-sqlite`).
+That SQLite loads the extension module as an extension of its own, and the
+entry point registers a copy of the struct there, under the name with `-host`
+at its end. The callbacks work on the tree and on what they are given, and
+the few that need a platform ask the default VFS of the SQLite that calls. A
+`HostFork` (`db/host.rs`) has the file of a connection the library never
+sees: it freezes what the file holds when the lock says that no transaction
+is writing, with a schema id of its own, and the pool is not involved. Such a
+file has one connection at a time, as a fork has: locks are tracked for one,
+and nothing would tell a second that its page cache is old.
+
 A pooled connection of a database with a page quota is the exception on two
 counts: it is opened on a VFS of its own, a copy of this one registered
 under another name, and with `temp_store=FILE`. "A page quota" below says
@@ -97,8 +109,8 @@ why.
   Existing snapshots and forks keep their own roots, so no connection ever
   sees a root change underneath it.
 
-A state is frozen in one function, `frozen` in `db.rs`, for a fork, for `apply`
-and for a transaction from `begin`. It reads the first bytes of the file and
+A state is frozen in one function, `sound` in `db.rs`, for a fork, for `apply`,
+for a transaction from `begin` and for a `HostFork`. It reads the first bytes of the file and
 fails with `Error::InvalidImage` where they show that SQLite could not open the
 snapshot: there are bytes and no header, the header says WAL mode, or it counts
 more pages than the file has. An import refuses the same three. Every other call
@@ -1063,6 +1075,7 @@ Measured on a table of 4,000 rows in 269 pages (`tests/quota.rs`):
 | `tests/page_table_model.rs` | the page table against a model that stores only the pages that exist and counts who holds each: offsets up to the 512 GiB limit and past it, the sizes at which the tree gains a level, `live_pages` and `stats` after every operation, the counters falling by what `stats` said when a table is dropped, `ptr_eq`, `changed_pages` of every two tables against the pages the two models do not share, an emptied file that keeps only its root, reads into a buffer that is not zero |
 | unit tests in `ffi/conn.rs` | what a policy replaces on a connection, beside functions that `on_connect` registered: those of other names stay, one of the eight names is the policy's in a database of any encoding; an authorizer, a progress handler and functions the hook set, some under names of SQLite's, have no say in how the policy is put on, and a module it registered as `dbstat` is replaced; and a connection on which a statement still runs is not handed out |
 | unit tests in `ffi/vfs.rs` | every callback of the VFS called the way SQLite calls it, on a buffer the size of its file handle and with no SQLite: open by name and without one, names nobody published, reads past the end, negative amounts, truncation, lock levels, the forged version read, close twice, the callbacks that forward to the platform's VFS. Run under Miri, whose leak check holds `xClose` to releasing what `xOpen` took |
+| unit tests in `ffi/host.rs` and `db/host.rs` | the entry point on a table of functions as SQLite passes it and on ones it cannot use, a VFS registered once; a snapshot in a transaction, after it, in the exclusive locking mode and after a close, one connection at a time, a name that was taken back. With the bundled SQLite in the place of the other: `python/tests/test_stdlib.py` has the real one, and compares random work with the same module on `:memory:` |
 | README examples | compiled and run as documentation tests |
 | `examples/candidates.rs`, `examples/fixtures.rs`, `examples/game.rs` | the tests inside the three examples: which migration passes and why, wrong migrations of eight kinds rejected, a default that changes what a table accepts, schemas that stay apart, tests that commit in parallel from one preloaded database, two hundred futures of a game held to stock SQLite on one thread and on several, and a choice played again on a head that moved, once and while it keeps moving, and a turn played where its character is dead or its target gone |
 

@@ -14,7 +14,7 @@ import sqlite3
 
 import forklite
 import pytest
-from forklite._stdlib import StdlibFork
+from forklite.stdlib import StdlibFork
 from sqlalchemy import event
 from sqlalchemy.engine import Engine
 

@@ -1,11 +1,10 @@
-"""A connection of the standard module `sqlite3` on a branch of a snapshot.
+"""Python's own `sqlite3` on a branch of a snapshot.
 
-An experiment, and no part of the API: any release may change it or take it
-away.
+    import forklite
+    from forklite.stdlib import StdlibFork
 
-    from forklite._stdlib import StdlibFork
-
-    fork = StdlibFork(database.head)
+    base = forklite.load("app.db").head
+    fork = StdlibFork(base)
     conn = fork.connect()               # a `sqlite3.Connection`
     ...
     after = fork.snapshot()             # what was committed
@@ -13,7 +12,7 @@ away.
 The connection is the driver the application ships with, on the SQLite the
 application ships with. Only the file under it is of this package: the pages
 are shared with the snapshot, and what the connection writes is copied page by
-page. So whatever takes a connection of `sqlite3` takes this one. For
+page. So code that takes a connection of `sqlite3` can take this one. For
 SQLAlchemy:
 
     engine = create_engine("sqlite://", creator=fork.connect, poolclass=StaticPool)
@@ -21,13 +20,20 @@ SQLAlchemy:
 What the connection is held to is what holds any other of that module, and
 nothing of the database the snapshot is of: no policy, limit, deadline or
 quota, and `foreign_keys` is off until it is turned on.
+
+It needs a Python whose `sqlite3` can load extensions, and a fork has one
+connection at a time.
 """
 
 import sqlite3
 
-from . import Error, _forklite
+from . import Error, Snapshot, _forklite
+
+__all__ = ["StdlibFork"]
 
 _ENTRY_POINT = "forklite_host_init"
+# `sqlite3.LEGACY_TRANSACTION_CONTROL`, which Python 3.11 has no name for.
+_LEGACY = -1
 _vfs = None
 
 
@@ -101,16 +107,30 @@ class StdlibFork:
     __slots__ = ("_conn", "_fork")
 
     def __init__(self, snapshot):
+        if not isinstance(snapshot, Snapshot):
+            raise TypeError(f"a fork is made of a Snapshot, not of {type(snapshot).__name__}")
         self._fork = snapshot._host_fork()
         self._conn = None
 
-    def connect(self, **options):
+    def connect(
+        self,
+        *,
+        timeout=5.0,
+        detect_types=0,
+        isolation_level="",
+        check_same_thread=True,
+        factory=sqlite3.Connection,
+        cached_statements=128,
+        autocommit=_LEGACY,
+    ):
         """Opens the database, with the options of `sqlite3.connect` but for
-        `database` and `uri`.
+        `database` and `uri`. `autocommit` is of Python 3.12 or newer.
 
         Raises `Error` while another connection has it open: two would each
         write under the page cache of the other. For a second branch, make
-        another `StdlibFork`.
+        another `StdlibFork`. A cursor that was left before its last
+        row has to be closed before the connection is: in the other order SQLite
+        keeps the database open for as long as something refers to the cursor.
 
         The connection is of a class made from `factory`, which has to be a
         class, and refuses `deserialize`. Do not go past that, with the method
@@ -119,12 +139,24 @@ class StdlibFork:
         factory change the name it is given to open.
 
         The journal is in memory. In another mode that wants a file, a write
-        fails with `unable to open database file`. Leave `journal_mode=OFF`
+        fails with `unable to open database file`. So does one in the
+        `__init__` of a factory, which runs before the mode is set, and
+        `ATTACH` and `VACUUM INTO` with a plain path: name the VFS of the
+        system, as in `file:/data/copy.db?vfs=unix`. Leave `journal_mode=OFF`
         alone: with it a rollback can damage the database, here as in any
         other, and a snapshot taken after that has the damage and no error.
         """
         self._look_for_another_database()
-        options["factory"] = _held(options.get("factory", sqlite3.Connection))
+        options = {
+            "timeout": timeout,
+            "detect_types": detect_types,
+            "isolation_level": isolation_level,
+            "check_same_thread": check_same_thread,
+            "factory": _held(factory),
+            "cached_statements": cached_statements,
+        }
+        if autocommit != _LEGACY:
+            options["autocommit"] = autocommit
         vfs = _the_vfs()
         name = self._fork.publish()
         if name is None:
@@ -156,8 +188,9 @@ class StdlibFork:
         """What was committed, as a `Snapshot` of the database the first one
         was of. Later writes do not change it.
 
-        Raises `TransactionOpenError` while a transaction that wrote is open,
-        and in the exclusive locking mode.
+        Raises `TransactionOpenError` while a transaction that wrote, or
+        that began as `IMMEDIATE` or `EXCLUSIVE`, is open, and after a
+        write in the exclusive locking mode, until the connection is closed.
         """
         self._look_for_another_database()
         return self._fork.snapshot()

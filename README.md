@@ -564,6 +564,7 @@ and macOS (arm64). Its own page, named below, says what it needs elsewhere.
 | [`forklite.testing`](https://github.com/rzz0/forklite/blob/main/python/README.md#checking-what-changed-forklitetesting) | Tests that say which rows they expect to have changed, and that no other did |
 | [`forklite.pytest_plugin`](https://github.com/rzz0/forklite/blob/main/python/README.md#keeping-the-databases-of-the-tests-that-failed) | A fork of one base for each test, and the databases of the tests that failed, kept in files when asked for. It works with several processes, under pytest-xdist |
 | [`forklite.catalog`](https://github.com/rzz0/forklite/blob/main/python/README.md#a-catalog-of-images-forklitecatalog) | Snapshots saved in a directory under a name, to be loaded again |
+| [`forklite.stdlib`](https://github.com/rzz0/forklite/blob/main/python/README.md#pythons-own-sqlite3-on-a-branch-forklitestdlib) | A connection of Python's own `sqlite3` on a branch, for code that takes one, such as SQLAlchemy. One connection to a branch at a time |
 
 An episode, from its base and back to it:
 
@@ -581,9 +582,8 @@ episode.reset()                       # back to the base
 [python/README.md](https://github.com/rzz0/forklite/blob/main/python/README.md) is its documentation, with recipes for
 states made from other states, for property tests with Hypothesis, for a
 search over states and for code that opens its own `sqlite3` connection. It
-also says what the package does not do yet: no `sqlite3.Connection`, no
-DB-API layer, and so no SQLAlchemy or pandas on it. No figure on this page
-is of the Python package.
+also says what the package does not do yet. No figure on this page is of the
+Python package.
 
 ## Related work
 

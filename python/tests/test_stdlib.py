@@ -1,10 +1,12 @@
 """A connection of the module `sqlite3` on a branch of a snapshot.
 
-The module is private and an experiment. What it answers is held to the same
-module on `:memory:`, so both run one driver on one SQLite, and only the file
+What it answers is held to the same module on `:memory:`, so both run one driver on one SQLite, and only the file
 under them differs.
 """
 
+import contextlib
+import inspect
+import os
 import random
 import sqlite3
 import subprocess
@@ -15,13 +17,26 @@ import pytest
 from test_differential import script, twin_dump
 
 import forklite
-from forklite import _stdlib
-from forklite._stdlib import StdlibFork
+from forklite import stdlib
+from forklite.stdlib import StdlibFork
 
-pytestmark = pytest.mark.skipif(
-    not hasattr(sqlite3.Connection, "enable_load_extension"),
-    reason="the module sqlite3 of this Python loads no extension",
+LOADS_EXTENSIONS = hasattr(sqlite3.Connection, "enable_load_extension")
+
+
+@pytest.fixture(autouse=True)
+def _able(request):
+    if not LOADS_EXTENSIONS and request.function is not test_nothing_here_is_skipped_in_ci:
+        pytest.skip("the module sqlite3 of this Python loads no extension")
+
+
+@pytest.mark.skipif(
+    os.environ.get("GITHUB_WORKFLOW") != "ci", reason="another Python may load no extension"
 )
+def test_nothing_here_is_skipped_in_ci():
+    # In the workflow a merge waits for. A Python there that loads none would
+    # leave this file untested, in green. Those of wheels.yml are of images and
+    # installers that are not all built with it.
+    assert LOADS_EXTENSIONS, sys.version
 
 SCHEMA = """
 CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE);
@@ -64,6 +79,51 @@ def test_the_connection_is_that_of_the_module_and_the_base_stays(base, fork):
     assert first.execute("DELETE FROM users").query(NAMES) == []
 
 
+def test_the_options_are_those_of_the_module():
+    # Of the module on this Python. Its own signature is read, with the values
+    # that hold when an option is not given.
+    ours = inspect.signature(StdlibFork.connect).parameters
+    assert set(ours) == {
+        "self", "timeout", "detect_types", "isolation_level", "check_same_thread", "factory",
+        "cached_statements", "autocommit",
+    }  # fmt: skip
+    legacy = getattr(sqlite3, "LEGACY_TRANSACTION_CONTROL", -1)
+    assert ours["autocommit"].default == legacy
+    assert ours["factory"].default is sqlite3.Connection
+    fork, twin = StdlibFork(forklite.Database().head).connect(), sqlite3.connect(":memory:")
+    assert fork.isolation_level == twin.isolation_level
+    if sys.version_info >= (3, 12):
+        assert fork.autocommit == twin.autocommit
+    fork.close()
+    twin.close()
+
+
+def test_each_option_reaches_the_module(fork):
+    options = dict(
+        timeout=1.5, detect_types=sqlite3.PARSE_DECLTYPES, isolation_level="IMMEDIATE",
+        check_same_thread=False, cached_statements=7,
+    )  # fmt: skip
+    if sys.version_info >= (3, 12):
+        options["autocommit"] = True
+    given = {}
+
+    class Told(sqlite3.Connection):
+        def __init__(self, database, **options):
+            given.update(options)
+            super().__init__(database, **options)
+
+    fork.connect(factory=Told, **options).close()
+    assert {name: given[name] for name in options} == options
+    if sys.version_info < (3, 12):
+        with pytest.raises(TypeError):
+            fork.connect(autocommit=True)
+
+
+def test_a_fork_is_made_of_a_snapshot():
+    with pytest.raises(TypeError, match="not of Database"):
+        StdlibFork(forklite.Database())
+
+
 def test_a_fork_that_nothing_wrote_to_is_the_snapshot_it_was_made_of(base, fork):
     assert fork.snapshot().same_as(base)
     conn = fork.connect()
@@ -102,7 +162,7 @@ def test_a_fork_has_one_connection_at_a_time(fork):
 
 def test_a_name_that_is_not_used_does_not_hold_the_fork(fork):
     with pytest.raises(TypeError):
-        fork.connect(no_such_option=1)
+        fork.connect(cached_statements="many")
     # Neither does a connection that was refused after it was open.
     with pytest.raises(ZeroDivisionError):
         fork.connect(factory=type("Raises", (sqlite3.Connection,), {"cursor": lambda self: 1 / 0}))
@@ -110,7 +170,7 @@ def test_a_name_that_is_not_used_does_not_hold_the_fork(fork):
     # The name in the file list opens nothing a second time.
     ((_, _, file),) = conn.execute("PRAGMA database_list").fetchall()
     with pytest.raises(sqlite3.OperationalError, match="unable to open"):
-        sqlite3.connect(f"file:{file}?vfs={_stdlib._vfs}", uri=True).execute(NAMES)
+        sqlite3.connect(f"file:{file}?vfs={stdlib._vfs}", uri=True).execute(NAMES)
     conn.close()
 
 
@@ -185,6 +245,51 @@ def test_a_connection_is_opened_once_and_on_the_fork(base, fork):
     with pytest.raises(forklite.Error, match="another database"):
         fork.connect(factory=Elsewhere)
     fork.connect().close()
+
+
+def test_a_factory_may_give_rows_of_its_own_kind(fork):
+    class Dicts(sqlite3.Connection):
+        def cursor(self, *args, **options):
+            cursor = super().cursor(*args, **options)
+            cursor.row_factory = lambda cursor, row: {"value": row[0]}
+            return cursor
+
+    conn = fork.connect(factory=Dicts)
+    assert conn.cursor().execute("SELECT 1").fetchone() == {"value": 1}
+    conn.close()
+
+
+def test_a_cursor_left_in_its_rows_keeps_the_fork_open(fork):
+    conn = fork.connect()
+    cursor = conn.execute(NAMES)
+    assert cursor.fetchone() == ("Ada",)
+    conn.close()
+    with pytest.raises(forklite.Error, match="one at a time"):
+        fork.connect()
+    # It is too late to close it, and it has to go.
+    with pytest.raises(sqlite3.ProgrammingError):
+        cursor.close()
+    with pytest.raises(forklite.Error, match="one at a time"):
+        fork.connect()
+    del cursor
+    conn = fork.connect()
+    cursor = conn.execute(NAMES)
+    cursor.fetchone()
+    cursor.close()
+    conn.close()
+    fork.connect().close()
+
+
+def test_another_file_is_reached_through_the_vfs_of_the_system(fork, tmp_path):
+    conn = fork.connect(isolation_level=None)
+    plain = tmp_path / "copy.db"
+    with pytest.raises(sqlite3.OperationalError, match="unable to open"):
+        conn.execute("VACUUM INTO ?", (str(plain),))
+    vfs = "win32" if sys.platform == "win32" else "unix"
+    conn.execute("VACUUM INTO ?", (f"{plain.as_uri()}?vfs={vfs}",))
+    conn.close()
+    with contextlib.closing(sqlite3.connect(plain)) as copy:
+        assert copy.execute(NAMES).fetchall() == [("Ada",), ("Grace",)]
 
 
 def test_a_factory_that_is_no_class_is_refused(fork):
@@ -357,7 +462,7 @@ def test_threads_that_are_first_at_once_each_get_a_connection():
     # In a process of its own, where the VFS is not registered yet.
     code = """
 import threading, forklite
-from forklite._stdlib import StdlibFork
+from forklite.stdlib import StdlibFork
 base = forklite.Database().head.execute("CREATE TABLE t(a)")
 start, done = threading.Barrier(8), []
 def one():
@@ -379,7 +484,7 @@ def test_a_python_that_loads_no_extension_says_so(fork, monkeypatch):
     class Without:
         Connection = object
 
-    monkeypatch.setattr(_stdlib, "_vfs", None)
-    monkeypatch.setattr(_stdlib, "sqlite3", Without)
+    monkeypatch.setattr(stdlib, "_vfs", None)
+    monkeypatch.setattr(stdlib, "sqlite3", Without)
     with pytest.raises(forklite.Error, match="cannot load extensions"):
         fork.connect()

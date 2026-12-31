@@ -36,8 +36,9 @@ wrote itself.
 
 :mod:`forklite.env` is a layer over these for evaluating a program that
 writes SQL: one base, and many episodes that each go their own way from it.
-:mod:`forklite.catalog` keeps snapshots under names in a directory, and
-:mod:`forklite.testing` checks in a test which rows changed.
+:mod:`forklite.catalog` keeps snapshots under names in a directory,
+:mod:`forklite.testing` checks in a test which rows changed, and
+:mod:`forklite.stdlib` opens a branch as a connection of Python's `sqlite3`.
 """
 
 from ._forklite import (

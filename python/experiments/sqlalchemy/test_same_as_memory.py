@@ -13,7 +13,7 @@ import pytest
 import sqlalchemy as sa
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
-from forklite._stdlib import StdlibFork
+from forklite.stdlib import StdlibFork
 from sqlalchemy import orm
 from sqlalchemy.pool import StaticPool
 
