@@ -16,6 +16,7 @@ EVERY = [
     (2**53, 2**53),
     (2**53 + 1, {"integer": "9007199254740993"}),
     (-(2**63), {"integer": "-9223372036854775808"}),
+    (2**63 - 1, {"integer": "9223372036854775807"}),
     (math.inf, {"real": "Infinity"}),
     (-math.inf, {"real": "-Infinity"}),
     (b"\x00\xff", {"blob": "00ff", "bytes": 2}),
@@ -59,6 +60,18 @@ def test_a_value_that_was_cut_says_so():
 def test_what_is_no_value_is_refused(given):
     with pytest.raises(Refused, match="a parameter is"):
         values.from_json(given)
+
+
+@pytest.mark.parametrize("number", [2**63, -(2**63) - 1, 2**70])
+def test_a_whole_number_past_64_bits_is_refused_in_the_same_words_everywhere(number):
+    with pytest.raises(Refused, match="too large: SQLite keeps 64 bits"):
+        values.from_json(number)
+
+
+def test_a_whole_number_past_64_bits_is_refused_as_an_object_too():
+    for number in (2**63, -(2**63) - 1):
+        with pytest.raises(Refused, match="too large: SQLite keeps 64 bits"):
+            values.from_json({"integer": str(number)})
 
 
 def test_parameters_are_by_place_or_by_name():
