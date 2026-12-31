@@ -1,39 +1,11 @@
-# SQLAlchemy on a fork: an experiment
+# Does SQLAlchemy run on a fork as it runs on `:memory:`?
 
-`forklite._stdlib` lets the standard module `sqlite3` open a branch of a
-snapshot. This directory asks whether programs on SQLAlchemy run on such a
-connection as they run on `:memory:`. The module is private, and nothing here
-is a promise of the package.
-
-```python
-from forklite._stdlib import StdlibFork
-from sqlalchemy import create_engine
-from sqlalchemy.pool import StaticPool
-
-fork = StdlibFork(base)               # `base` is a `forklite.Snapshot`
-engine = create_engine("sqlite://", creator=fork.connect, poolclass=StaticPool)
-...
-after = fork.snapshot()               # what was committed
-changes = base.diff(after)
-```
-
-The driver, the dialect and SQLite are those of the application. No function
-of `sqlite3` is imitated: forklite provides the file, as a VFS that is
-registered with the SQLite Python uses.
-
-## What is not there
-
-- **One connection to a fork at a time.** A pool that opens a second gets an
-  error. Code that needs several connections on one state cannot use this.
-- **A Python whose `sqlite3` loads extensions.** Not every build does. Without
-  it `connect` raises `forklite.Error`.
-- **`deserialize` is refused** on such a connection: it would put another
-  database in the place of the fork.
-- **No snapshot while a transaction that wrote is open**, or in the exclusive
-  locking mode.
-- **Code that opens its own connection by a path** is not reached.
-- **Nothing of the policy, the limits, the deadline and the quota** of the
-  database holds the connection.
+[`forklite.stdlib`](../../README.md#pythons-own-sqlite3-on-a-branch-forklitestdlib)
+opens a branch of a snapshot as a connection of Python's own `sqlite3`, and
+says how to use it with SQLAlchemy and what its limits are. This directory has
+what that rests on: scenarios of its own, and a plugin that runs the suite of
+another project on forks. No check of the repository runs it, as SQLAlchemy is
+not among its tools.
 
 ## Run it
 
@@ -50,6 +22,10 @@ with the plugin, which puts a fork in the place of each `:memory:` database:
 ```sh
 PYTHONPATH=<this directory> python -m pytest -p forks_for_memory tests
 ```
+
+The suite of Flask-SQLAlchemy turns every warning into a failure, also those of
+a newer Python about code that is not of forklite. Its table below is of a run
+with `-o filterwarnings=`, on `:memory:` and on forks alike.
 
 ## What was seen
 
@@ -69,4 +45,12 @@ versions of `requirements.txt`. Compared test by test with the same suite on
   Flask-SQLAlchemy and 6 of dataset.
 - `test_same_as_memory.py` passes with SQLAlchemy 2.1.10 as well.
 - Every fork froze to a snapshot that `PRAGMA integrity_check` finds sound.
-- Speed was not a question here: these databases are of a few kilobytes.
+- On 2026-12-31, over the module as it is public, the three gave the same.
+- These databases are of a few kilobytes. For a large one, random work on forks
+  of a base of 400 MB was compared with the same work on `:memory:`: updates,
+  deletes, inserts, rollbacks, a `VACUUM` and a connection closed and opened
+  again, with a page cache of 200 pages. The rows were equal for each of three
+  seeds, and the base stayed as it was, byte for byte.
+- The tests of the module passed with Python 3.11 to 3.15 and SQLite 3.37.2,
+  3.45.1, 3.53.1 and 3.55.0 under them, and those of the pools the README names
+  were tried by hand.

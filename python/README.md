@@ -9,10 +9,10 @@ what the library is and where it is not the right tool, and
 [forklite.org](https://forklite.org) for the documentation of both as a site.
 
 **Status: released, alpha.** The names below may still change in any 0.x
-version. `forklite.testing`, `forklite.pytest_plugin` and `forklite.catalog`
-are provisional: a release may rework one of them or take it out, and may
-change what the last two write beside a database, a `failure.json` or a
-manifest. The databases themselves are plain SQLite files.
+version. `forklite.testing`, `forklite.pytest_plugin`, `forklite.catalog`
+and `forklite.stdlib` are provisional: a release may rework one of them or take
+it out, and may change what the plugin and the catalog write beside a database,
+a `failure.json` or a manifest. The databases themselves are plain SQLite files.
 
 ## Install
 
@@ -1611,7 +1611,9 @@ found_too = [path for done in walks for path in done.result()]
 
 Such code can start from a forklite state and be compared with it afterwards.
 Code that can be given a `Snapshot`, a `Transaction` or a `Fork` needs none of
-this. For code that takes a path, by a file:
+this. Nor does code that takes a connection of `sqlite3`, where
+[`forklite.stdlib`](#pythons-own-sqlite3-on-a-branch-forklitestdlib) works: it
+copies nothing. For code that takes a path, by a file:
 
 <!-- example: own-connection-by-file -->
 ```python
@@ -1631,7 +1633,8 @@ after = forklite.load("test.db")      # once every connection is closed
 changes = base.diff(after.head)
 ```
 
-For code that takes a connection, in memory:
+For code that takes a connection, in memory, on a Python where that does not
+work:
 
 <!-- example: own-connection-in-memory -->
 ```python
@@ -1711,6 +1714,114 @@ a call to a model, outside the `with` block. For one statement, `execute` and
 and the interpreter lock is released while SQLite runs. A `Transaction` and a
 `Fork` can be passed between threads too; each lets one thread in at a time.
 A database lives in one process; another process has to load its own.
+
+## Python's own `sqlite3` on a branch: `forklite.stdlib`
+
+Code that takes a connection of the standard module `sqlite3` gets a real one,
+on a branch of a snapshot:
+
+<!-- example: stdlib -->
+```python
+import forklite
+from forklite.stdlib import StdlibFork
+
+base = forklite.load("app.db").head
+fork = StdlibFork(base)
+conn = fork.connect()                 # a `sqlite3.Connection`
+conn.execute("UPDATE users SET name = ? WHERE id = ?", ("Ada", 1))
+conn.commit()
+after = fork.snapshot()               # what was committed
+conn.close()
+changes = base.diff(after)
+```
+
+The module, its driver and its SQLite are those of the application. forklite
+provides the file under them, so nothing of `sqlite3` is imitated and nothing
+is copied to open the branch. With SQLAlchemy, which is no dependency of this
+package:
+
+<!-- example: stdlib-sqlalchemy -->
+```python
+from sqlalchemy import create_engine, text
+from sqlalchemy.pool import StaticPool
+
+fork = StdlibFork(base)
+engine = create_engine("sqlite://", creator=fork.connect, poolclass=StaticPool)
+with engine.begin() as conn:
+    conn.execute(text("DELETE FROM users WHERE id = 2"))
+changes = base.diff(fork.snapshot())
+engine.dispose()
+```
+
+| Member | What it is |
+|---|---|
+| `StdlibFork(snapshot)` | A writable branch of the snapshot. It opens nothing yet |
+| `connect(...)` | The connection. It takes the options of `sqlite3.connect`, all by name, but for `database` and `uri` |
+| `snapshot()` | What was committed, as a `Snapshot` of the same database, with the connection open or closed |
+
+**A fork has one connection at a time.** A second `connect` raises `Error`
+until the first is closed, and then finds what that one committed. For two
+branches make two forks; two connections that see each other's commits need a
+database in a file. For a pool of SQLAlchemy this means:
+
+- `StaticPool` gives the one connection to everybody, so two sessions that are
+  open at once are in one transaction, as with `:memory:`.
+- `NullPool` opens and closes one each time. A result that was not read to its
+  end keeps the old one open: read it whole, or close it before the session. `QueuePool` with
+  `pool_size=1, max_overflow=0` makes the second session wait for the first.
+- The default for `sqlite://` keeps a connection for each thread, so a second
+  thread gets the error.
+- `connect_args` goes nowhere when there is a `creator`. For an application
+  that is called on another thread, as by the test clients of web frameworks,
+  use `creator=lambda: fork.connect(check_same_thread=False)`.
+
+What else to know:
+
+- **`sqlite3` has to load extensions**, since that is how its SQLite is told of
+  the file. Not every Python is built with it, and without it `connect` raises
+  `Error`. `hasattr(sqlite3.Connection, "enable_load_extension")` tells. It
+  worked with the Python of Ubuntu, with those `uv` installs, and with the one
+  GitHub's Windows and macOS machines come with. The installer of python.org for
+  macOS, tried with 3.11, and the Pythons of the manylinux images cannot. No
+  connection you get has the loading of extensions turned on.
+- **Nothing of forklite holds the connection**: no policy, limit, deadline or
+  quota, as on a `Fork`. It is not for SQL you do not trust. `foreign_keys` is
+  off until the code turns it on, as in any connection of `sqlite3`.
+- **An open transaction that wrote has no snapshot**: `snapshot()` raises
+  `TransactionOpenError`, and it does after `BEGIN IMMEDIATE`, and after a write
+  in `locking_mode=EXCLUSIVE` until the connection is closed. What was not committed when the connection
+  closes is gone.
+- **Close a cursor left before its last row, and then the connection.** In the
+  other order SQLite keeps the database open, the cursor cannot be closed any
+  more, and the next `connect` raises until nothing refers to it. So does what
+  is left of a `factory` that raised, until it is collected.
+- **`ATTACH` and `VACUUM INTO` with a plain path fail**, as on a `Fork`. Name the
+  VFS of the system: `ATTACH 'file:/data/other.db?vfs=unix' AS other`, and
+  `vfs=win32` on Windows.
+- **The journal is in memory.** In a mode that needs a file a write fails with
+  `unable to open database file`, and so does one in the `__init__` of a
+  `factory`, which runs before the mode is set. Leave `journal_mode=OFF`
+  alone: with it a rollback can damage the database, and a snapshot then has the
+  damage.
+- **`deserialize` is refused** on the connection, as it would put another
+  database in the place of the fork, and so is a second `__init__`. Use
+  `backup` to copy one into it, but not one in WAL mode, after which the fork
+  cannot be read. A `factory` has to be a class and is subclassed for this. Code
+  that goes past a refusal, as by `sqlite3.Connection.deserialize(conn, ...)`,
+  and then closes the connection leaves a fork whose snapshot is of before, with
+  no error.
+- **Two builds of SQLite are at work**, as in
+  [the section above](#code-that-opens-its-own-sqlite3-connection): the one of
+  `sqlite3` writes, and that of forklite reads the snapshot.
+- **Code that opens a path by itself**, as Django does, is not reached. That
+  section has the way by a file.
+
+A quick measurement, not a benchmark: on one Linux machine, with a database of
+1 GB, a connection was open after 0.12 ms, against 350 ms for `deserialize`
+into `:memory:`, and `snapshot()` took 3 µs, against 760 ms for `serialize()`.
+Between them the connection is somewhat slower than one on `:memory:`: 1.0 to
+1.2 times the time for reads, 1.6 times for small updates with a commit each.
+On 1 MB the updates took 1.1 times as long.
 
 ## Checking what changed: `forklite.testing`
 
@@ -2097,8 +2208,9 @@ such locks. That an image outlives a loss of power is not promised, as for
   for how long and in how many pages. They are not a boundary around SQLite
   itself: a fault in SQLite is not something they stop, so they are not
   enough for SQL from a source that means harm.
-- No `sqlite3.Connection` and no DB-API (PEP 249) layer, so SQLAlchemy and
-  pandas do not work on it.
+- No DB-API (PEP 249) layer over the SQLite of forklite. SQLAlchemy and pandas
+  work on the SQLite of Python, with one connection to a branch
+  ([`forklite.stdlib`](#pythons-own-sqlite3-on-a-branch-forklitestdlib)).
 - Wheels do not support the free-threaded build of Python.
 
 ## Building and testing

@@ -5,7 +5,7 @@ use pyo3::prelude::*;
 use crate::fail::Fail;
 use crate::{Home, Snapshot};
 
-/// What `forklite._stdlib` makes its `StdlibFork` of. It belongs to that
+/// What `forklite.stdlib` makes its `StdlibFork` of. It belongs to that
 /// module and is no part of the API.
 #[pyclass(module = "forklite", name = "_HostFork", frozen)]
 pub(crate) struct HostFork {

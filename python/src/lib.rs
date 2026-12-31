@@ -817,7 +817,7 @@ impl Snapshot {
         py.detach(|| snapshot.pages_not_shared_with(other))
     }
 
-    /// For `forklite._stdlib`, and no part of the API: a branch for a
+    /// For `forklite.stdlib`, and no part of the API: a branch for a
     /// connection of the module `sqlite3`.
     fn _host_fork(&self) -> HostFork {
         HostFork::new(self.snapshot.host_fork(), self.home.clone())
