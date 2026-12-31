@@ -14,7 +14,9 @@ use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags, TransactionState, ffi};
 
 use crate::deadline::{self, Clock};
-use crate::diff::{self, Count, Diff, DiffCoverage, DiffPreview, DiffSummary, Held, PreviewLimits};
+use crate::diff::{
+    self, Count, Diff, DiffCoverage, DiffPreview, DiffReading, DiffSummary, Held, PreviewLimits,
+};
 use crate::ffi::conn as raw;
 use crate::ffi::vfs::{self, ForkFile};
 use crate::page_table::{self, PAGE_SIZE, PageTable};
@@ -2268,9 +2270,63 @@ impl Snapshot {
         clock: &Clock,
         count: Option<Count<'_>>,
     ) -> Result<Diff, Error> {
-        let compare =
-            |conn: &Connection| diff::compare(conn, &mut Held { clock: clock.clone(), count });
-        Ok(self.beside(other, clock, compare)?.unwrap_or_default())
+        Ok(self.read_diff(other, clock, count, true)?.0)
+    }
+
+    /// [`Snapshot::diff`] without the reading of the tables that cannot have
+    /// changed, and how many tables were read and how many left alone.
+    ///
+    /// A table is not read when both snapshots have it under one statement
+    /// and at one root, and the second shares every page the table has in
+    /// the first, overflow pages included: its rows are then the same. To
+    /// know which pages those are, every page of the first snapshot is read
+    /// once, so the cost still follows the size of the database; what is
+    /// saved is the comparison of the rows. Where one table of ten changed
+    /// the call took a quarter of the time of a diff, and where nothing
+    /// could be left alone a tenth more.
+    ///
+    /// The answer is that of [`Snapshot::diff`] but where only the reading
+    /// of a row of a table that is left alone would meet something:
+    ///
+    /// - an error in a database that is damaged;
+    /// - a limit that [`Options::on_connect`] set and a value of the table
+    ///   passes, as `SQLITE_LIMIT_LENGTH`: a diff fails and this answers;
+    /// - an authorizer the hook left that hides a column of the table in
+    ///   one of the two databases: a diff lists every row of it;
+    /// - the time. A table that is not read takes none, and the question
+    ///   which pages are whose takes some, so a deadline can end one of the
+    ///   two calls and not the other.
+    ///
+    /// A table that is left alone is asked what a diff asks any table before
+    /// its first row, and fails the call where that fails: one of more than
+    /// 2000 values to a row does. Every table is read where the two
+    /// snapshots share nothing or do not read a page in one way, where the
+    /// database has an object named `dbstat`, and where SQLite does not say
+    /// which pages are whose.
+    ///
+    /// Not part of the stable API.
+    #[doc(hidden)]
+    pub fn diff_narrow(&self, other: &Snapshot) -> Result<(Diff, DiffReading), Error> {
+        self.read_diff(other, &self.clock_with(other), None, false)
+    }
+
+    fn read_diff(
+        &self,
+        other: &Snapshot,
+        clock: &Clock,
+        count: Option<Count<'_>>,
+        every_table: bool,
+    ) -> Result<(Diff, DiffReading), Error> {
+        // The walk of the two trees for the pages that changed is not
+        // stopped, and its time counts in `beside`.
+        let changed =
+            if every_table { None } else { diff::Changed::between(&self.table, &other.table) };
+        let mut narrow = diff::Narrow::by(changed.as_ref());
+        let compare = |conn: &Connection| {
+            diff::compare(conn, &mut Held { clock: clock.clone(), count }, &mut narrow)
+        };
+        let diff = self.beside(other, clock, compare)?.unwrap_or_default();
+        Ok((diff, narrow.reading))
     }
 
     /// How much differs between this snapshot and `other`: for each table how
@@ -3330,7 +3386,9 @@ mod tests {
         leaves: impl FnOnce(&mut Connection) -> rusqlite::Result<()>,
     ) -> Result<diff::Diff, Error> {
         let mut held = Held { clock: Clock::started(None), count: None };
-        asked_after(both, leaves, |conn| diff::compare(conn, &mut held))
+        asked_after(both, leaves, |conn| {
+            diff::compare(conn, &mut held, &mut diff::Narrow::by(None))
+        })
     }
 
     /// What `ask` answers of them there.
@@ -3388,6 +3446,83 @@ mod tests {
         assert_eq!(coverage.tables[0].not_compared, Some(diff::NotCompared::Unknown));
     }
 
+    /// What `on_connect` left on the connection reaches the question which
+    /// page is whose, as it reaches the diff. Where it keeps the answer away,
+    /// or a part of it, every table is read, and with nothing in the way the
+    /// tables that did not change are left alone.
+    #[test]
+    #[cfg_attr(miri, ignore = "calls into SQLite, which Miri cannot run")]
+    fn a_diff_reads_every_table_where_the_connection_does_not_say_whose_a_page_is() {
+        type Answer = fn(&AuthAction<'_>) -> Authorization;
+        // The module asks the schema for the roots in a statement of its
+        // own, after the two that ask for them here. One that is told of
+        // none walks no tree, and says of no page that it is of a table.
+        static ROOTS_ASKED: AtomicUsize = AtomicUsize::new(0);
+        let hooks: [(&str, u64, Answer); 7] = [
+            ("the root pages are hidden from the module", 0, |asked| match asked {
+                AuthAction::Read { column_name: "rootpage", .. }
+                    if ROOTS_ASKED.fetch_add(1, Ordering::Relaxed) >= 2 =>
+                {
+                    Authorization::Ignore
+                }
+                _ => Authorization::Allow,
+            }),
+            ("nothing is refused", 2, |_| Authorization::Allow),
+            ("the root pages are refused", 0, |asked| match asked {
+                AuthAction::Read { column_name: "rootpage", .. } => Authorization::Deny,
+                _ => Authorization::Allow,
+            }),
+            ("the root pages are hidden", 0, |asked| match asked {
+                AuthAction::Read { column_name: "rootpage", .. } => Authorization::Ignore,
+                _ => Authorization::Allow,
+            }),
+            ("the table of pages is refused", 0, |asked| match asked {
+                AuthAction::Read { table_name: "dbstat", .. } => Authorization::Deny,
+                _ => Authorization::Allow,
+            }),
+            ("the pages are hidden", 0, |asked| match asked {
+                AuthAction::Read { table_name: "dbstat", column_name: "pageno" } => {
+                    Authorization::Ignore
+                }
+                _ => Authorization::Allow,
+            }),
+            ("the names of the trees are hidden", 0, |asked| match asked {
+                AuthAction::Read { table_name: "dbstat", column_name: "name" } => {
+                    Authorization::Ignore
+                }
+                _ => Authorization::Allow,
+            }),
+        ];
+        let tables = "CREATE TABLE a(k INTEGER PRIMARY KEY, v);
+             CREATE TABLE b(k INTEGER PRIMARY KEY, v);
+             CREATE TABLE c(k INTEGER PRIMARY KEY, v) WITHOUT ROWID;
+             WITH n(k) AS (SELECT 1 UNION ALL SELECT k + 1 FROM n WHERE k < 300)
+             INSERT INTO a SELECT k, hex(zeroblob(300)) FROM n;
+             INSERT INTO b SELECT * FROM a;
+             INSERT INTO c SELECT * FROM a";
+        let first = snapshot_of(tables);
+        let second =
+            first.apply(|tx| tx.execute("UPDATE b SET v = 1 WHERE k = 150", [])).unwrap().1;
+        let whole = first.diff(&second).unwrap();
+        assert_eq!(whole.tables.len(), 1);
+        let changed = diff::Changed::between(&first.table, &second.table).unwrap();
+        let both = (first, second);
+        for (what, alone, answer) in hooks {
+            let mut narrow = diff::Narrow::by(Some(&changed));
+            let diff = asked_after(
+                &both,
+                |conn| conn.authorizer(Some(move |asked: AuthContext<'_>| answer(&asked.action))),
+                |conn| {
+                    let mut held = Held { clock: Clock::started(None), count: None };
+                    diff::compare(conn, &mut held, &mut narrow)
+                },
+            );
+            assert_eq!(diff.unwrap(), whole, "{what}");
+            let read = (narrow.reading.tables_read, narrow.reading.tables_left_alone);
+            assert_eq!(read, (3 - alone, alone), "{what}");
+        }
+    }
+
     /// SQLite asks the authorizer while it compiles, where most often no
     /// statement runs, and so forgets an interrupt that comes there.
     #[test]
@@ -3397,7 +3532,7 @@ mod tests {
         let calls: [Ask; 4] = [
             |conn| {
                 let mut held = Held { clock: Clock::started(None), count: None };
-                diff::compare(conn, &mut held).map(drop)
+                diff::compare(conn, &mut held, &mut diff::Narrow::by(None)).map(drop)
             },
             |conn| diff::summarize(conn, &Clock::started(None)).map(drop),
             |conn| diff::preview(conn, &Clock::started(None), &PreviewLimits::default()).map(drop),
@@ -3482,7 +3617,7 @@ mod tests {
                 let ((diff, by_diff), (summary, by_summary)) = (
                     instructions_of(&both, |conn| {
                         let mut held = Held { clock: Clock::started(None), count: None };
-                        diff::compare(conn, &mut held)
+                        diff::compare(conn, &mut held, &mut diff::Narrow::by(None))
                     }),
                     instructions_of(&both, |conn| diff::summarize(conn, &Clock::started(None))),
                 );
@@ -3675,7 +3810,11 @@ mod tests {
                 let both = (snapshot_of(&schema), snapshot_of(&insert));
                 let clock = Clock::started(None);
                 let (diff, by_diff) = instructions_of(&both, |conn| {
-                    diff::compare(conn, &mut Held { clock: clock.clone(), count: None })
+                    diff::compare(
+                        conn,
+                        &mut Held { clock: clock.clone(), count: None },
+                        &mut diff::Narrow::by(None),
+                    )
                 });
                 assert!(diff.schema_added.is_empty() && diff.tables[0].inserted.len() == 1);
                 let limits = PreviewLimits::default();

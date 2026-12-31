@@ -234,6 +234,56 @@ compared by rowid and a table without one by its primary key, as SQLite's
 `sqldiff` does unless told otherwise; tables are matched by name, and one
 that is new or whose statement changed is given whole.
 
+`Snapshot::diff_narrow` is the same diff without the reading of the tables that
+cannot have changed. It is a call of its own, hidden like `diff`, because its
+answer is not that of `diff` in every case (below), and `diff` is as it was. A
+table is left alone when its row of the schema and
+its root page are the same in both snapshots and no page of its tree in the
+first, overflow pages included, lies in a granule the two do not share or past
+the end of the shorter file. The second snapshot then reads the same tree from
+the same bytes, so it has the same rows, and the three queries of the table
+would answer nothing. Which tree owns which page is asked of SQLite, once in a
+call and only when a table could be left alone: `SELECT name, pageno FROM
+main.dbstat` on the connection of the diff, set against the list of
+`PageTable::changed_pages` (`Narrow` in `diff.rs`). A granule is 4 KiB, so
+where a page is smaller a change marks the pages beside it, and small tables
+whose pages lie together are read together. `dbstat` reads every page of the
+first snapshot once: the cost still follows the size of the database. What is
+saved is the comparison of every row of both, and that is most of a diff of a
+large base and a small change. The call also gives how many tables it read and
+how many it left alone (`DiffReading`) ([benchmarks](benchmarks.md#a-diff)).
+
+A table that is left alone is still asked what every table is asked before its
+first row is read: its shape, and its queries compiled. So a diff fails for a
+table of more than 2000 values to a row whether the table changed or not, as it
+did. What is not met is what only the reading of its rows meets, and there the
+answer is not that of `diff`:
+
+- an error in an image that is damaged and was accepted;
+- a limit that `on_connect` set and a row passes: with
+  `SQLITE_LIMIT_LENGTH` under the length of a value in a table that did not
+  change, the diff that reads everything fails with `string or blob too big`
+  and this one answers;
+- an authorizer that `on_connect` left through the raw handle and that hides a
+  column of one of the two databases: read, every row of the table differs;
+  left alone, none does;
+- the time. A table that is not read takes none, so a deadline or an interrupt
+  that would have ended the diff there does not; and `dbstat` takes some, so
+  one can end a diff that had the time before.
+
+Every table is read, as before, wherever the question has no sure answer: the
+two headers differ in the page size, the reserved bytes, a version of the
+format, the format of the schema or the text encoding; the two share no granule
+of the first, as two databases, two loads of one file and a snapshot after
+`VACUUM` do; the first snapshot has an object named `dbstat`, which is what the
+query would then read; `dbstat` or the reading of the root pages fails or is
+refused by an authorizer that `on_connect` left; a name or a root is not a text
+and an integer. A table is also read when the schema gives its name more than
+one root, when its root is not the same in the second snapshot, and when
+`dbstat` did not list its root, which is how a module that was told of no root
+is noticed. A table that auto-vacuum moved to another root is read for that,
+though its rows are the same.
+
 A diff has the `Options::deadline` of its database, the smaller one when the
 snapshots are of two databases, as the time of the whole call: it starts
 before the walk of the page trees and is asked until the answer is whole.
@@ -1058,6 +1108,7 @@ Measured on a table of 4,000 rows in 269 pages (`tests/quota.rs`):
 | `tests/faults.rs` | the cases of `tests/model.rs`, drawn from a fixed seed, on the library with one mechanism taken away at a time: the cache reset, the schema identity, the clean-connection check, the rowid reset, the unbinding of an idle connection, the `expected` of `compare_and_promote`, the new schema id after a schema change in `apply` and in a fork, the refusal to freeze a fork in a write transaction. Each must fail within a fixed number of cases, and with nothing taken away the same cases pass |
 | `tests/cost.rs` | what operations cost, on counters and at two database sizes with the same bounds: a head, a clone and a fork allocate nothing; a read leaves nothing behind; a one-row step costs at most two pages and two paths of the page tree, a ten-row step eleven; a read 300 steps from the base reads the pages a read one step from it does; a thousand steps and reads open no connection, and neither do a thousand transactions that were handed out, committed or abandoned; a schema change opens one; a diff of a snapshot with itself, with a clone or with what a transaction that wrote nothing gave opens no connection and reads no page, and a diff of two snapshots that differ opens one and leaves nothing; a diff of two snapshots with most pages rewritten and no row changed is empty, and looks into the nodes of the page trees on the way to the first page and no other; a thousand live snapshots cost what they changed and nothing once dropped. With connections opened on every call, or left bound while idle, or with an abandoned transaction that is not rolled back, it fails. Needs the cargo feature `probe` |
 | `tests/diff.rs` | `Snapshot::diff` on pairs of snapshots of random trees, a parent and its child and any two, against two things that do not share its code: the diff applied to a stock copy of the first snapshot's twin gives what the second's twin holds, schema and rows and rowids, and back; and the twins compared by `EXCEPT` in stock SQLite give the same rows and keys. The trees start from tables of the three shapes with rows and grow by the SQL of `tests/common/mod.rs`, with `VACUUM` now and then. Cases written by hand for what that SQL does not write: a value that changed type, case under a collation, or to `NULL`; names that need quotes; an object with the name SQLite has for a pragma; a column called `rowid`; a table that hides its rowid, which is refused. 64 trees in the long run |
+| `tests/diff_narrow.rs` | `Snapshot::diff_narrow` against `Snapshot::diff`, as whole results with their refusals, in both orders, on a snapshot and its child and on any two of a tree. The trees are of tables of three shapes in databases of six page sizes and the three modes of auto-vacuum, half of them under a page quota, and grow by a value on overflow pages overwritten at its length, values that gain and lose overflow pages, ranges deleted, `REINDEX`, an index made and dropped, `VACUUM`, a column added, tables made and dropped. With a count of the tables read, so that a diff that always reads everything fails: by hand, a change in one table of five reads that table and no other; an index rebuilt, made or dropped reads none. Also by hand: a value changed on an overflow page alone; a table made again under its statement, at its root and at another; a table whose root auto-vacuum moved; two databases, two loads of one image, two page sizes and a `VACUUM`, where everything is read; a table or a view named `dbstat`, also one that lists the roots; a table too wide for a diff, which fails it unread; and a limit on the length of a value, where the two are not one answer and are held to what each gives. With the overflow pages left out of the map, the roots not compared, or a table left alone without its queries compiled, it fails. 64 trees in the long run, which is not a step of the verification yet |
 | `tests/diff_wide.rs` | `Snapshot::diff` on tables as wide as SQLite makes them, where a condition with a term for each column is an expression deeper than SQLite prepares unless its terms are joined half with half: tables of 498 to 1999 columns with a rowid and with a key of one column, and of 496 to 1000 columns that are all in the key, each left alone while another table changes, then with a row inserted, one deleted, and two changed in the last column, in value and in type alone. The rows the diff has to give are written out, and the diff applied to a stock database that ran the statements of the first snapshot gives what one that ran those of the second holds, and back. A wide table that is new is given whole. Then narrow tables of every width up to 33, with a row for each column that differs from another in that column alone, and the same for the columns of a key, so that a condition wrong in one part gives a wrong answer. With the terms joined as a chain it fails from 499 columns and from a key of 497. The two things a diff does not answer are held to an error and to nothing left broken: a table whose key and columns are more than the 2000 values SQLite gives a row, a rowid with 2000 columns or 1001 columns all in the key, fails every diff that compares it with SQLite's `too many columns in result set`, after which the snapshots read and are written to as before and a diff that compares no such table answers; and text that is not UTF-8 fails a diff that has to give it, in a row or in a key, and no other. With such text read as replacement characters, or a query SQLite does not prepare taken for one with no rows, it fails |
 | `tests/sandbox.rs` | the policy against a table of its own: every action code of the bundled `sqlite3.h`, every function and every pragma of the engine has a line, or the test fails; each statement of the table asks stock SQLite about the action its line names; each runs under every preset and is refused exactly where its line says, virtual tables, renames, triggers and tables of SQLite's own included. `apply` and `begin` work under every preset, and a statement that would commit, roll back or begin a transaction is refused in them; thirty-odd calls, refused ones among them, open one connection and discard none; the settings behind the authorizer are read back, also after an `on_connect` that unset them. With the authorizer taken away the table fails and the settings still stop a write under `ReadOnly` and an attach under every preset. Files made by stock SQLite, with tables declared with `dbstat` and with each function the policy keeps from a schema in each place that can call one, are refused in every call, on new and on reused connections, and work with no policy and on a fork; a hook is refused such a table too, whatever it does with it, and a schema that is longer, wider or deeper than the limits a hook sets, those SQLite recommends among them, is served; full-text search gives what it gives without a policy. With a deadline, a statement that never ends is stopped within its budget in `read`, `apply` and `begin`, the call that follows has its own time on the same connection, and two thousand rounds of calls with a budget of nothing lose no connection, which they do if the library's own statements are held to the clock. Every statement of the table runs again through `read`, `apply` and a transaction from `begin` that is committed, rolled back and dropped, beside a stock database that is given what the policy let through: what a call gives equals it, a refusal leaves no trace, the snapshot the calls were made on and the next pooled read of it do not change, and no connection is closed but that of a `read` that changed the file, whose schema has virtual tables, or left a savepoint open |
 | `tests/quota.rs` | the page quota beside a stock SQLite database that is given the statements that succeeded and no other: the pages alive in the process, read from another thread while a call runs, never pass what was alive before plus the quota; a call that is refused keeps nothing, the snapshot it began on reads as before and passes the integrity check, and its connection is idle in the pool or was closed and counted; the calls after it read what the stock database holds. A transaction has one quota and the next call its own; four threads each have theirs; a sort on SQLite's worker threads stays within its quota; a sort and a temporary table are counted, and are in files only under a quota; what `on_connect` allocates is within the quota of the call, a hook that moves what is temporary to memory is refused, and a call that does loses its connection; savepoints are refused only under one. Sixteen seeded runs of random calls, quotas and cache sizes, a third of them under `Policy::DmlDdl`. The budget and the VFS of a connection have unit tests that call the callbacks without SQLite, eight threads writing to files of one budget among them, under Miri too |
