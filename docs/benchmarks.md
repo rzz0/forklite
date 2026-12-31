@@ -1103,6 +1103,46 @@ p50 of one call:
 - **The one exception is when all are shared.** Then the answer takes 300 ns. A page
   that was written and written back is no longer shared, and costs a whole diff.
 
+#### With the tables that did not change left alone
+
+`Snapshot::diff_narrow`, a call of its own beside `Snapshot::diff`, asks SQLite
+once which table owns which page (`dbstat`), and does not read a table none of
+whose pages changed ([architecture](architecture.md#db-snapshot-fork)). The same pairs,
+made again in Rust by `bench/src/bin/diff_narrow.rs` and so not byte for byte
+those above: each is compared both ways in one process, in turns, and the two
+answers are held to be equal. This is not the machine of the tables above, but
+a container of four cores with other work on it; the two columns of one row
+are from the same minutes, and that is what can be read from it. Median of 31
+calls, of 9 at 100 MB:
+
+| Pair | Size | `diff` | `diff_narrow` | Times faster | `dbstat` alone | Tables read | Left alone |
+|---|---|---|---|---|---|---|---|
+| The middle pair | 10.1 MiB | 34.479 ms | 8.625 ms | 4.0 | 3.758 ms | 1 | 9 |
+| 1 MB | 1.1 MiB | 4.030 ms | 1.755 ms | 2.3 | 460 µs | 1 | 9 |
+| 100 MB | 100.1 MiB | 357.679 ms | 75.122 ms | 4.8 | 36.361 ms | 1 | 9 |
+| 1 table | 10.0 MiB | 35.622 ms | 39.429 ms | 0.9 | 3.812 ms | 1 | 0 |
+| 100 tables | 11.4 MiB | 39.728 ms | 12.841 ms | 3.1 | 4.320 ms | 1 | 99 |
+| 1,000 tables | 23.7 MiB | 115.206 ms | 88.558 ms | 1.3 | 8.159 ms | 1 | 999 |
+| Three rows in each of 3 tables | 10.1 MiB | 34.609 ms | 15.011 ms | 2.3 | 3.812 ms | 3 | 7 |
+| Three rows in each of all 10 | 10.1 MiB | 33.796 ms | 37.805 ms | 0.9 | 3.798 ms | 10 | 0 |
+| One row in a hundred of the table | 10.1 MiB | 33.942 ms | 8.343 ms | 4.1 | 3.751 ms | 1 | 9 |
+| As many rows as one in a hundred of the base, in one table | 10.1 MiB | 34.538 ms | 8.606 ms | 4.0 | 3.754 ms | 1 | 9 |
+| Rows of 20 characters | 10.1 MiB | 116.377 ms | 19.838 ms | 5.9 | 7.243 ms | 1 | 9 |
+| Rows of 1,000 | 10.2 MiB | 12.448 ms | 5.338 ms | 2.3 | 2.974 ms | 1 | 9 |
+| Rows of 3,000 | 10.1 MiB | 9.164 ms | 4.514 ms | 2.0 | 2.537 ms | 1 | 9 |
+| Rows of 10,000, longer than a page | 11.1 MiB | 5.621 ms | 3.620 ms | 1.6 | 1.944 ms | 1 | 9 |
+
+- **Where one table of ten changed it is 4 to 6 times faster than a diff**, and 2 times
+  with rows of 1,000 characters and more, which are fewer rows to compare.
+- **It still follows the size of the base.** About half of what is left at the
+  middle pair is `dbstat`, which reads every page of the first snapshot. Only a
+  map kept with a snapshot would take that away.
+- **Where nothing can be left alone it costs a tenth more**: one table, or every
+  table changed. That is `dbstat`, asked for nothing.
+- **With 1,000 tables little is gained.** A table that is left alone is still
+  described and has its three queries compiled, so that a diff fails where it
+  failed; for 999 small tables that is nearly all of the time.
+
 ### States a second
 
 A tree of three levels of four children, 84 states, from one base. Each state is

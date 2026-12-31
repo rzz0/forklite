@@ -6,7 +6,10 @@
 //! key. SQLite does the reading, so values that spill into overflow pages,
 //! tables without a rowid, rows that moved from one page to another and the
 //! default of a column added later are compared as any query would see
-//! them, and the cost follows the size of the tables compared.
+//! them, and the cost follows the size of the tables compared. For
+//! [`Snapshot::diff_narrow`](crate::Snapshot::diff_narrow) a table the
+//! second snapshot reads from the very pages the first reads it from is not
+//! compared ([`Narrow`]).
 //!
 //! It follows that because each query reads one table in the order of its
 //! key and looks its rows up in the other by theirs. How SQLite runs a query
@@ -47,6 +50,7 @@ use rusqlite::types::{Value, ValueRef};
 use rusqlite::{Connection, Row, Rows, Statement, ffi};
 
 use crate::deadline::Clock;
+use crate::page_table::{PAGE_SIZE, PageTable};
 
 /// The schema name of the second snapshot on the connection that compares.
 /// The first is `main`.
@@ -1036,15 +1040,26 @@ fn passed(stmt: &mut Statement<'_>, held: &mut Held<'_>) -> rusqlite::Result<u64
 }
 
 /// The rows `query` answers, in its order: `keys` values of the key, then
-/// the columns.
+/// the columns. With `read` off the query is compiled as it is to be read,
+/// and no row of it is: the answer is that it has none.
 fn rows(
     conn: &Connection,
     query: &Query,
     keys: usize,
     held: &mut Held<'_>,
+    read: bool,
 ) -> rusqlite::Result<Vec<DiffRow>> {
     let clock = held.clock.clone();
     let (query, plan) = chosen(conn, &clock, query, held.count.is_some())?;
+    if !read {
+        // What comes before the first row, so that a table SQLite refuses a
+        // query of fails the diff whether its rows are read or not.
+        if held.count.is_some() && !holds_no_rows(&plan) {
+            prepared(conn, &clock, &query.rows)?;
+        }
+        prepared(conn, &clock, &query.in_order())?;
+        return Ok(Vec::new());
+    }
     // A sort has read every row before it gives the first, and holds them
     // in memory. So the rows are counted without it first, and kept by
     // nobody. No statement writes here: the ones that come sorted are the
@@ -1309,9 +1324,230 @@ fn asked(
     Ok(Ok(Asked { shape, deleted, inserted, updated, sides }))
 }
 
+/// The length of the header of a database.
+const HEADER: usize = 100;
+
+/// The fields of the header that say how a page is read: the page size, the
+/// two versions of the format, the reserved bytes and the fractions of a
+/// payload; the format of the schema; the text encoding. Two snapshots that
+/// differ in one of them can read one page as two things.
+const READ_BY: [std::ops::Range<usize>; 3] = [16..24, 44..48, 56..60];
+
+/// Where the two snapshots of a diff do not hold the same bytes, in pages of
+/// the first. It says of a page of the first snapshot whether the second can
+/// read anything else there.
+pub(crate) struct Changed {
+    /// What [`PageTable::changed_pages`] lists, in ascending order.
+    granules: Vec<u64>,
+    /// The page size of both databases.
+    page_size: u64,
+    /// The length both files have: that of the shorter.
+    common: u64,
+}
+
+impl Changed {
+    /// What changed between the two files, or nothing where no table can be
+    /// left alone for it: a file that is no database, two that do not read
+    /// a page in one way, and two that share no granule of the first.
+    pub(crate) fn between(first: &PageTable, second: &PageTable) -> Option<Changed> {
+        let header = |of: &PageTable| {
+            let mut bytes = [0_u8; HEADER];
+            (of.read_at(0, &mut bytes) == HEADER).then_some(bytes)
+        };
+        let (was, is) = (header(first)?, header(second)?);
+        if READ_BY.iter().any(|field| was.get(field.clone()) != is.get(field.clone())) {
+            return None;
+        }
+        let page_size = match u64::from(u16::from_be_bytes([was[16], was[17]])) {
+            1 => 65_536,
+            size => size,
+        };
+        if !(page_size.is_power_of_two() && page_size >= 512) {
+            return None;
+        }
+        let granules = first.changed_pages(second);
+        // Those past the end of the first are granules the second alone has.
+        let of_first = granules.partition_point(|index| *index < first.page_count());
+        if number(of_first) >= first.page_count() {
+            return None;
+        }
+        Some(Changed { granules, page_size, common: first.size().min(second.size()) })
+    }
+
+    /// Whether page `number` of the first snapshot, counted from 1 as SQLite
+    /// does, lies in a granule that is not shared or past the end of the
+    /// second. A number that is no page is taken for one that changed.
+    fn has(&self, number: i64) -> bool {
+        let granule = u64::try_from(PAGE_SIZE).unwrap_or(u64::MAX);
+        let Ok(number) = u64::try_from(number) else { return true };
+        let Some(end) = number.checked_mul(self.page_size) else { return true };
+        let Some(start) = end.checked_sub(self.page_size).filter(|_| number > 0) else {
+            return true;
+        };
+        if end > self.common {
+            return true;
+        }
+        let last = end.saturating_sub(1).checked_div(granule);
+        let (Some(first), Some(last)) = (start.checked_div(granule), last) else { return true };
+        let at = self.granules.partition_point(|index| *index < first);
+        self.granules.get(at).is_some_and(|index| *index <= last)
+    }
+}
+
+/// What a diff read and what it left alone. Not part of the stable API.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DiffReading {
+    /// The tables whose rows were compared.
+    pub tables_read: u64,
+    /// The tables that were not read, because the second snapshot has the
+    /// pages of each as the first has them.
+    pub tables_left_alone: u64,
+    /// Whether SQLite was asked which table owns which page.
+    pub mapped: bool,
+}
+
+/// One tree of the first snapshot, as its schema and `dbstat` tell of it.
+#[derive(Default)]
+struct Tree {
+    /// The root pages the schema gives objects of this name.
+    roots: Vec<i64>,
+    /// Whether `dbstat` listed a root of it. It then walked the whole tree.
+    walked: bool,
+    /// Whether one of its pages, overflow pages included, is among those
+    /// that changed.
+    touched: bool,
+}
+
+/// The name of the table that says which tree owns which page. It is no
+/// statement, so an object of the database can take the name.
+const PAGE_OWNERS: &str = "dbstat";
+
+/// The names and root pages of the schema of database `of`, or nothing where
+/// a row of it is not a text and an integer or NULL.
+fn roots(conn: &Connection, of: &str) -> rusqlite::Result<Option<BTreeMap<String, Vec<i64>>>> {
+    let mut stmt = conn.prepare(&format!("SELECT name, rootpage FROM {of}.sqlite_schema"))?;
+    let mut rows = stmt.query([])?;
+    let mut out: BTreeMap<String, Vec<i64>> = BTreeMap::new();
+    while let Some(row) = rows.next()? {
+        let (ValueRef::Text(name), root) = (row.get_ref(0)?, row.get_ref(1)?) else {
+            return Ok(None);
+        };
+        let Ok(name) = std::str::from_utf8(name) else { return Ok(None) };
+        let of_name = out.entry(name.to_owned()).or_default();
+        match root {
+            ValueRef::Integer(root) => of_name.push(root),
+            ValueRef::Null => {}
+            _ => return Ok(None),
+        }
+    }
+    Ok(Some(out))
+}
+
+/// The tables a diff can leave alone, because the second snapshot reads each
+/// from the bytes the first reads it from.
+///
+/// A table is left alone when its row of the schema and its root page are
+/// the same in both snapshots and no page of its tree in the first, overflow
+/// pages included, is among those that changed. The second snapshot then
+/// reads the same tree from the same bytes, and has the same rows. Which
+/// tree owns which page is asked of SQLite, by `dbstat`, which reads every
+/// page of the first snapshot once: the cost still follows the size of the
+/// database, and not the change.
+///
+/// Wherever that cannot be known the table is read, as every table was.
+pub(crate) struct Narrow<'a> {
+    changed: Option<&'a Changed>,
+    /// The trees of the first snapshot by name, once they were asked for,
+    /// and none where SQLite did not say.
+    trees: Option<Option<BTreeMap<String, Tree>>>,
+    /// The root pages of the second snapshot, by name.
+    second: BTreeMap<String, Vec<i64>>,
+    /// See [`DiffReading`].
+    pub(crate) reading: DiffReading,
+}
+
+impl<'a> Narrow<'a> {
+    /// What leaves alone the tables that none of `changed` is a page of, and
+    /// with none reads every table.
+    pub(crate) fn by(changed: Option<&'a Changed>) -> Narrow<'a> {
+        Narrow { changed, trees: None, second: BTreeMap::new(), reading: DiffReading::default() }
+    }
+
+    /// The trees of the first snapshot with what changed in each.
+    fn mapped(
+        &mut self,
+        conn: &Connection,
+        clock: &Clock,
+        changed: &Changed,
+    ) -> rusqlite::Result<Option<BTreeMap<String, Tree>>> {
+        let (Some(first), Some(second)) = (roots(conn, "main")?, roots(conn, SECOND)?) else {
+            return Ok(None);
+        };
+        // A table or a view of that name is what the query below would read.
+        if first.keys().any(|name| folded(name) == PAGE_OWNERS) {
+            return Ok(None);
+        }
+        self.second = second;
+        let mut trees: BTreeMap<String, Tree> = first
+            .into_iter()
+            .map(|(name, roots)| (name, Tree { roots, walked: false, touched: false }))
+            .collect();
+        let mut stmt =
+            prepared(conn, clock, &format!("SELECT name, pageno FROM main.{PAGE_OWNERS}"))?;
+        self.reading.mapped = true;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let (ValueRef::Text(name), ValueRef::Integer(page)) =
+                (row.get_ref(0)?, row.get_ref(1)?)
+            else {
+                return Ok(None);
+            };
+            let Ok(name) = std::str::from_utf8(name) else { return Ok(None) };
+            // Page 1 is of the schema, under a name no row of it has.
+            let Some(tree) = trees.get_mut(name) else { continue };
+            tree.walked |= tree.roots.contains(&page);
+            tree.touched |= changed.has(page);
+        }
+        Ok(Some(trees))
+    }
+
+    /// Whether the rows of table `name`, which both snapshots have under one
+    /// statement, are left unread.
+    fn leaves_alone(
+        &mut self,
+        conn: &Connection,
+        clock: &Clock,
+        name: &str,
+    ) -> rusqlite::Result<bool> {
+        let Some(changed) = self.changed else { return Ok(false) };
+        if self.trees.is_none() {
+            let trees = match self.mapped(conn, clock, changed) {
+                Ok(trees) => trees,
+                // An authorizer that `on_connect` left can refuse the
+                // question, a connection can be without the module, and a
+                // damaged database can fail it. Every table is then read.
+                Err(why) if ends_the_call(&why) && !refused(conn, &why)? => return Err(why),
+                Err(_) => None,
+            };
+            self.trees = Some(trees);
+        }
+        let Some(Some(trees)) = &self.trees else { return Ok(false) };
+        let (Some(tree), Some(second)) = (trees.get(name), self.second.get(name)) else {
+            return Ok(false);
+        };
+        Ok(tree.walked && !tree.touched && tree.roots.len() == 1 && tree.roots == *second)
+    }
+}
+
 /// Compares the database `main` of `conn`, the first snapshot, with its
 /// database [`SECOND`], as long as `held` lets it.
-pub(crate) fn compare(conn: &Connection, held: &mut Held<'_>) -> rusqlite::Result<Diff> {
+/// The tables `narrow` leaves alone are asked what every table is asked
+/// before its rows are read, and their rows are not read.
+pub(crate) fn compare(
+    conn: &Connection,
+    held: &mut Held<'_>,
+    narrow: &mut Narrow<'_>,
+) -> rusqlite::Result<Diff> {
     let Schemas { removed, added, matched } = schemas(conn, held)?;
     let listed = if may_have_tables(conn, &matched.after)? {
         listed(conn, &held.clock)?
@@ -1334,8 +1570,16 @@ pub(crate) fn compare(conn: &Connection, held: &mut Held<'_>) -> rusqlite::Resul
                     )));
                 }
             };
+        let alone = unchanged && narrow.leaves_alone(conn, &held.clock, name)?;
+        let count = if alone {
+            &mut narrow.reading.tables_left_alone
+        } else {
+            &mut narrow.reading.tables_read
+        };
+        *count = count.saturating_add(1);
         let mut answer = |query: Option<&Query>| {
-            query.map_or_else(|| Ok(Vec::new()), |query| rows(conn, query, shape.key.len(), held))
+            let keys = shape.key.len();
+            query.map_or_else(|| Ok(Vec::new()), |query| rows(conn, query, keys, held, !alone))
         };
         let deleted: Vec<_> =
             answer(deleted.as_ref())?.into_iter().map(|row: DiffRow| row.key).collect();
@@ -2017,6 +2261,104 @@ mod tests {
     use super::*;
     use crate::{ConnectHook, Db, Error, Options, Snapshot};
 
+    /// A file of `pages` pages of `page_size` bytes with the header of a
+    /// database, and nothing else of one.
+    fn file(page_size: usize, pages: usize) -> PageTable {
+        let mut image = [7_u8].repeat(page_size.checked_mul(pages).unwrap());
+        image[..HEADER].fill(0);
+        let field = if page_size == 65_536 { 1 } else { u16::try_from(page_size).unwrap() };
+        image[16..18].copy_from_slice(&field.to_be_bytes());
+        PageTable::from_bytes(&image).unwrap()
+    }
+
+    /// `first` with one byte written at `offset`.
+    fn written(first: &PageTable, offset: u64) -> PageTable {
+        let mut second = first.clone();
+        second.write_at(offset, &[1]).unwrap();
+        second
+    }
+
+    /// The pages of `first`, of 1 to `pages`, that changed.
+    fn pages_changed(first: &PageTable, second: &PageTable, pages: i64) -> Vec<i64> {
+        let changed = Changed::between(first, second).unwrap();
+        (1..=pages).filter(|page| changed.has(*page)).collect()
+    }
+
+    /// A granule that is not shared marks every page that lies in it, and a
+    /// page every granule it lies in.
+    #[test]
+    fn a_page_changed_when_a_granule_it_lies_in_is_not_shared() {
+        // Eight pages to a granule: the fourth granule is pages 25 to 32.
+        let small = file(512, 64);
+        let at = 3 * 4096 + 10;
+        assert_eq!(pages_changed(&small, &written(&small, at), 64), (25..=32).collect::<Vec<_>>());
+        // Four granules to a page, and the byte in the third of page 2.
+        let large = file(16_384, 4);
+        assert_eq!(pages_changed(&large, &written(&large, 16_384 + 2 * 4096 + 5), 4), [2]);
+        assert_eq!(pages_changed(&large, &written(&large, 16_384), 4), [2]);
+        assert_eq!(pages_changed(&large, &written(&large, 2 * 16_384 - 1), 4), [2]);
+        let largest = file(65_536, 3);
+        assert_eq!(pages_changed(&largest, &written(&largest, 3 * 65_536 - 1), 3), [3]);
+        // What is no page of the file has changed.
+        let changed = Changed::between(&small, &written(&small, at)).unwrap();
+        for page in [0, -1, i64::MIN, 65, i64::MAX] {
+            assert!(changed.has(page), "page {page}");
+        }
+    }
+
+    /// A file that was made longer has no granule in the part it gained, and
+    /// the walk of the two trees lists nothing there. The pages of the first
+    /// past the end of the second are not pages of the second all the same.
+    #[test]
+    fn a_page_past_the_end_of_the_shorter_file_changed() {
+        let shorter = file(512, 16);
+        let mut first = shorter.clone();
+        first.truncate(64 * 512).unwrap();
+        let second = written(&shorter, 4096 + 100);
+        assert_eq!(first.changed_pages(&second), [1]);
+        let past: Vec<i64> = (9..=64).collect();
+        assert_eq!(pages_changed(&first, &second, 64), past);
+        // And the other way, where the first is the shorter.
+        assert_eq!(pages_changed(&second, &first, 64), past);
+    }
+
+    /// Nothing is said of two files that do not read a page in one way, of a
+    /// file that is no database, and of two that share nothing.
+    #[test]
+    fn no_page_is_told_apart_where_no_table_can_be_left_alone() {
+        let first = file(4096, 8);
+        assert!(Changed::between(&first, &written(&first, 5000)).is_some());
+        // The page size, the versions of the format, the reserved bytes, the
+        // format of the schema and the text encoding. The counter of changes
+        // and the mode of auto-vacuum are free.
+        for (field, told) in [
+            (16, false),
+            (17, false),
+            (18, false),
+            (19, false),
+            (20, false),
+            (23, false),
+            (24, true),
+            (47, false),
+            (52, true),
+            (59, false),
+            (64, true),
+        ] {
+            let second = written(&first, field);
+            assert_eq!(Changed::between(&first, &second).is_some(), told, "byte {field}");
+            assert_eq!(Changed::between(&second, &first).is_some(), told, "byte {field}");
+        }
+        let short = PageTable::from_bytes(&[0; 99]).unwrap();
+        assert!(Changed::between(&short, &first).is_none());
+        assert!(Changed::between(&first, &short).is_none());
+        for size in [0, 3, 256, 513] {
+            let mut odd = first.clone();
+            odd.write_at(16, &u16::to_be_bytes(size)).unwrap();
+            assert!(Changed::between(&odd, &odd.clone()).is_none(), "a page size of {size}");
+        }
+        assert!(Changed::between(&first, &file(4096, 8)).is_none());
+    }
+
     /// What `setup` makes, and what `change` makes of it.
     fn two(opts: Options, setup: &str, change: &str) -> (Snapshot, Snapshot) {
         let fork = Db::new(opts).unwrap().fork().unwrap();
@@ -2257,7 +2599,8 @@ mod tests {
                 seen.push((values, content));
                 if seen.len() == last { Err(failure(STOP.to_owned())) } else { Ok(()) }
             };
-            let diff = compare(conn, &mut Held { clock, count: Some(&mut count) });
+            let diff =
+                compare(conn, &mut Held { clock, count: Some(&mut count) }, &mut Narrow::by(None));
             (diff.map_err(|why| why.to_string()), seen)
         };
         let (whole, all) = compared(fork.conn(), 0);
@@ -2338,7 +2681,7 @@ mod tests {
             joined: None,
         };
         assert!(prepared(fork.conn(), &up, &none.rows).is_err());
-        assert!(rows(fork.conn(), &none, 1, &mut Held { clock: up, count: None }).is_err());
+        assert!(rows(fork.conn(), &none, 1, &mut Held { clock: up, count: None }, true).is_err());
         // A table that is refused tells whether anything of it was read
         // after the last row of the table before, which is of its last
         // query.
@@ -2463,7 +2806,11 @@ mod tests {
         // With a count, a diff asks for the plan of each query.
         let whole = |conn: &Connection| {
             let mut count = |_, _| Ok(());
-            compare(conn, &mut Held { clock: Clock::new(), count: Some(&mut count) })
+            compare(
+                conn,
+                &mut Held { clock: Clock::new(), count: Some(&mut count) },
+                &mut Narrow::by(None),
+            )
         };
         let limits = PreviewLimits::default();
         let places = [

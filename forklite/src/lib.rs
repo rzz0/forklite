@@ -93,6 +93,9 @@ pub use diff::{
     Diff, DiffCoverage, DiffPreview, DiffRow, DiffSummary, NotCompared, PreviewLimits, PreviewRow,
     PreviewSchemaRow, SchemaRow, TableClass, TableCoverage, TableDiff, TablePreview, TableSummary,
 };
+// How many tables a diff read and left alone. Not part of the stable API.
+#[doc(hidden)]
+pub use diff::DiffReading;
 pub use policy::Policy;
 pub use rusqlite;
 
